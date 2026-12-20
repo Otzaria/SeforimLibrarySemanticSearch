@@ -195,7 +195,7 @@ mod with_a_set {
     }
 
     fn file_url(path: &Path) -> String {
-        format!("file://{}", path.display())
+        url::Url::from_file_path(path).unwrap().to_string()
     }
 
     fn open(vectors: &Path, fixture: &fixture::Fixture) -> Result<Engine> {

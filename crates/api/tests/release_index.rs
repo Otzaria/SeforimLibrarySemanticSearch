@@ -168,7 +168,7 @@ mod with_packages {
             model_path: fixture.model_path.clone(),
             model_json: None,
             line_text_version: None,
-            index_url: format!("file://{}", index.display()),
+            index_url: url::Url::from_file_path(index).unwrap().to_string(),
         };
         check_for_updates(&request, &Default::default(), &CancellationToken::new()).unwrap();
     }
