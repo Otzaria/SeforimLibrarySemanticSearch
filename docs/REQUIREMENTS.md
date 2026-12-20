@@ -35,6 +35,13 @@ it does on the others.
     be computed. The engine returns `(book.id, lineIndex)`; the host reads the text to show.
     The engine keeps its own state in plain files.
 
+## Scope
+
+The one goal of this repository is to separate the semantic engine from the Tantivy
+(lexical) engine, where they are tangled. The working engine (its index, deltas, retrain,
+set and generation files, and text recipe) stays as it is: change only what the separation
+requires, and do not redesign what already works.
+
 ## How we work
 
 - Use proven, ready-made solutions and established practice. Base a design on how mature
