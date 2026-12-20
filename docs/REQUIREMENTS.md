@@ -29,7 +29,10 @@ it does on the others.
    file pages counted, not only allocations), and must not strain the device's resources
    in any other way. Parallel threads are fine when they help.
 10. **No SQLite in the engine.**
-11. **The server builds, devices download.** The server builds the vectors and everything
+11. **The app uses the engine; the engine does not use the app.** The engine asks the host
+    for nothing and depends on nothing of it: it reports what it holds (such as the library
+    version its data is for), and the app compares and decides.
+12. **The server builds, devices download.** The server builds the vectors and everything
     else a device needs to use them, including the key file that ties vectors to lines.
     A device computes nothing from text: it downloads small incremental updates (the key
     file included) and never downloads more than the change needs.

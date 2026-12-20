@@ -11,8 +11,11 @@ redesign what already works.
 Among the requirements:
 
 - No SQLite in the engine (requirement 10).
+- The app uses the engine; the engine does not use the app. It asks the host for nothing:
+  it reports what it holds (such as its data's library version), and the app decides
+  (requirement 11).
 - The server builds the vectors and the key file; devices only download small
-  incremental updates and compute nothing from text (requirement 11).
+  incremental updates and compute nothing from text (requirement 12).
 - No dependency on any lexical search (requirement 8).
 - Installing the retrain update on a device uses at most a few hundred MB of real peak
   resident set, without straining the device (requirement 9).
