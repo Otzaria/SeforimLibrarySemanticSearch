@@ -18,6 +18,7 @@ mock-embedding = ["otzaria-semantic-search/mock-embedding"]
 
 [dependencies]
 otzaria-semantic-search = { path = "../engine" }
+line-keys = { path = "../line-keys" }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 thiserror = "2.0"

@@ -1,0 +1,11 @@
+[package]
+name = "line-keys"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "The key file that ties a vector set's keys to the library's lines: its format, the server's writer and delta builder, the device's reader, delta applier and resolver."
+
+[dependencies]
+otzaria-semantic-search = { path = "../engine" }
+memmap2 = "0.9"
+sha2 = "0.10"

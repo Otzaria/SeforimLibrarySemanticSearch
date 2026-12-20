@@ -472,15 +472,36 @@ impl Engine {
         Ok(result)
     }
 
-    /// The stored vector of a line, through the set's records: where the line was when the
-    /// set was built, so right while the host's library version is the set's.
+    /// The stored vector of a line: the book's slot holding the line's first window key in
+    /// the key file, wherever the line was when the set was built; without a key file, through
+    /// the set's records, right while the host's library version is the set's.
     fn line_vector(&self, book_id: u64, line_index: u64) -> Result<Vec<f32>> {
         let slots = self.coordinator.book_slots(&book_key(check_id(book_id)?))?;
-        let slot = slots
-            .slots
-            .iter()
-            .filter(|s| u64::from(s.hint) == line_index)
-            .min_by_key(|s| s.window)
+        let keys =
+            crate::resolver::key_file_for(&self.vectors_dir, slots.generation)?.and_then(|file| {
+                let index = file.find(i64::try_from(book_id).ok()?)?;
+                let block = file.block(index);
+                let line = usize::try_from(line_index)
+                    .ok()
+                    .filter(|&l| l < block.lines())?;
+                Some(block.keys[block.windows(line)].to_vec())
+            });
+        let by_key = keys.as_ref().and_then(|keys| {
+            keys.iter().find_map(|&key| {
+                slots
+                    .slots
+                    .iter()
+                    .find(|s| s.slot.key.column_value() == key)
+            })
+        });
+        let slot = by_key
+            .or_else(|| {
+                slots
+                    .slots
+                    .iter()
+                    .filter(|s| u64::from(s.hint) == line_index)
+                    .min_by_key(|s| s.window)
+            })
             .ok_or_else(|| {
                 Error::NotFound(format!(
                     "book {book_id} line {line_index} has no vector in this set"

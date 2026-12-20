@@ -100,6 +100,7 @@ name = "build-plan"
 version = "0.0.0"
 dependencies = [
  "host-sim",
+ "line-keys",
  "otzaria-semantic-search",
  "rayon",
  "seforim-text",
@@ -470,6 +471,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "key-delta"
+version = "0.0.0"
+dependencies = [
+ "host-sim",
+ "line-keys",
+ "otzaria-semantic-search",
+ "seforim-text",
+ "sha2",
+]
+
+[[package]]
 name = "keymap-spike"
 version = "0.0.0"
 dependencies = [
@@ -505,6 +517,15 @@ dependencies = [
  "cc",
  "pkg-config",
  "vcpkg",
+]
+
+[[package]]
+name = "line-keys"
+version = "0.1.0"
+dependencies = [
+ "memmap2",
+ "otzaria-semantic-search",
+ "sha2",
 ]
 
 [[package]]
@@ -951,6 +972,7 @@ checksum = "9774ba4a74de5f7b1c1451ed6cd5285a32eddb5cccb8cc655a4e50009e06477f"
 name = "seforim-semantic"
 version = "0.1.0"
 dependencies = [
+ "line-keys",
  "otzaria-semantic-search",
  "rustls",
  "serde",

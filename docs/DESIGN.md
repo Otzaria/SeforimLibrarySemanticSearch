@@ -59,38 +59,68 @@ Proven identical on all 12,725,971 windows of v44, both against the old build's 
 (`records.bin` byte-identical, `cmp`). Whole library: 41.5 s on the M4 (4 threads), 82 s on
 win-pc's two CPUs, under 210 MB.
 
-## S2. The key file: built by the server, downloaded incrementally
+## S2. The key file: built by the server, downloaded incrementally (built)
 
 Designed for small incremental updates from the start; it depends on nothing a published set
-does or does not record.
+does or does not record. Code: `crates/line-keys` (format, writer, reader, publishing, the
+device's rebuild, resolver; no SQLite), written by `tools/build-plan`, with the server's chores
+and checks in `tools/key-delta`. A crate of its own beside `crates/engine`, which stays as it
+is; it uses the engine only for the resolver ports and the set it plans against.
 
-- **What.** Per library version, every window's key, in reading order: books by `book.id`,
-  lines by `lineIndex`, windows by ordinal. Three parts:
-  - a header with the library version it is for, and a book table: `book.id`, first line,
-    line count;
-  - one `u8` per line: its window count;
-  - per window, its `u64` key (the 64 bits a published set stores of each key) and its `u8`
-    window ordinal (ordinals can skip: a window that cleans to nothing or repeats is dropped).
+- **What.** Per library version, every window's key: books by `book.id`, lines by `lineIndex`,
+  windows by ordinal. Little-endian, written in one forward pass:
 
-  A hit's record `(book, hint, window)` is checked by reading one entry, so no text and no
-  `anchor` are needed on the device.
-- **Built** in the same server pass that plans the vectors (S1), so it agrees with them by
-  construction.
-- **Size.** 12,725,971 × 9 B + 8,068,680 × 1 B + about 0.1 MB ≈ 123 MB, downloaded once with
-  a base (the base vector set is 3.5 GB). Keys are hashes and do not compress.
-- **Incremental updates.** The published key file keeps one self-contained block per book
-  (offsets relative to the block, so lines that shift stay inside it), and orders the blocks by
-  the release that last changed each book. Everything a device several versions behind lacks is
-  then one suffix of the file, fetched with one range request (S2a). The device rebuilds its
-  local file in one streaming pass (its unchanged books' blocks plus the downloaded ones),
-  checks it against the manifest's chunk hashes, and flips `CURRENT`. Memory stays bounded (R9).
-  The size for real updates is **to be measured** under the kept recipe.
+  | Part | Contents |
+  |---|---|
+  | header, 16 B | magic `OTZKEYS\0`, format version, library version |
+  | one block per book, self-contained (offsets relative to the block), 8-aligned, ordered by the release that last changed the book, then `book.id` | keys `u64` x windows (`ChunkKey::column_value`, the 64 bits a published set stores); marks `u32` per 64 lines (window index of lines 0, 64, ...); window count `u8` per line; window ordinal `u8` per window (ordinals can skip: a window that cleans to nothing or repeats is dropped) |
+  | book table, 32 B per book, by `book.id` | id, block offset, lines, windows, release |
+  | footer, 32 B | table offset, lines, windows, books, library version |
+  | trailer, 32 B | SHA-256 of every byte before it |
+
+  A line is a row in `(lineIndex, id)` order; the builder refuses a book whose recipe lines are
+  not exactly its rows (none in v42 or v44). A hit's record `(book, hint, window)` is checked by
+  reading one entry, so no text and no `anchor` are needed on the device. Opening reads the
+  table only (about 1-2 ms warm); each block is checked against its counts when first read,
+  the whole file by `verify` (0.45 s on the M4).
+- **Built** in the same server pass that plans the vectors (S1, `build-plan --keys`), so it
+  agrees with them by construction, or alone (`build-plan --keys-only`). With
+  `--previous-keys` it is published against the last release's file
+  (`line_keys::update::publish`): a book whose block is unchanged keeps its release, so its
+  block stays before this release's; changed and new books take this release.
+
+  | | v44 (Mac M4) | v42 (win-pc, 2 CPUs) |
+  |---|---|---|
+  | Books / lines / windows | 8,372 / 8,068,680 / 12,725,971 | 8,300 / 8,002,738 / 12,595,817 |
+  | File | 123,421,864 B | 122,177,680 B |
+  | `--keys-only` build | 40.9 s, 385 MB peak RSS (10 threads); 63.7 s, 219 MB (4 threads) | 158 s, 132 MB (2 threads) |
+
+  The 4- and 10-thread files are byte-identical.
+- **Incremental updates (S2a).** Everything a device at version `v` lacks is one suffix: from
+  the first block of a release after `v` (`KeyFile::suffix_start(v)`, or the manifest's
+  offset) to the end, which carries the new table, footer and trailer. The device rebuilds the
+  whole file in one streaming pass (`line_keys::update::rebuild`): its own blocks the new table
+  places before the suffix, copied in file order (each must be in its old file with the same
+  release), then the suffix as it is; the result is kept only if its trailer and the
+  manifest's per-8-MiB SHA-256 (`update::chunk_hashes`) match. Memory: one book and the tables.
+- **Measured, v42 to v44** (the real update; each side's key file built where its `seforim.db`
+  is, only the changed books' blocks moved between the machines; v44 rebuilt from them on
+  win-pc has the Mac file's SHA-256): 7,854 books unchanged, 418 changed, 100 added, 28
+  removed. **Suffix 28,977,832 B raw, 22,713,454 B with zstd -19 (23,828,732 B with zstd -3)**;
+  keys are hashes and barely compress. Rebuilt on win-pc (2 CPUs, `MemoryMax=4G`) in 0.45 s at
+  **8.8 MB peak RSS**, byte-identical to the published v44 file, chunk hashes matching. The
+  418 changed books are large (1,751,612 lines); 177,756 of their 2,814,820 windows are new,
+  so a per-line edit script against the old blocks would carry 3.5 MB raw (2.6 MB with zstd),
+  measured with an earlier build of this crate; that delivery was dropped for the suffix
+  (S2a), which needs no per-version deltas.
 - **In step with the host's library (R7).** Updates go by library version only: the engine
-  knows the version its data is for and fetches what it needs itself (S2a). The engine reports that version; the host compares it with its own `seforim.db`
-  version and, while they differ, decides what to do (wait, or filter the results). The engine
-  takes nothing per book from the host.
-- **Stored** in the existing set directory, as one more immutable file per generation; the
-  generation and `CURRENT` mechanism is unchanged.
+  knows the version its data is for and fetches what it needs itself (S2a). The engine reports
+  that version (`KeyFileResolver::library_version`); the host compares it with its own
+  `seforim.db` version and, while they differ, decides what to do (wait, or filter the
+  results). The engine takes nothing per book from the host.
+- **Stored** in the existing set directory, as one more immutable file per generation
+  (`gen-NNNNNN/keys.olk`); the generation and `CURRENT` mechanism is unchanged. The API's seam
+  (`resolver_for`, `live_keys_for`) opens it; putting it there on install is not wired yet.
 
 ## S2a. Updates: the engine fetches its own, in one suffix from any version
 
@@ -139,19 +169,53 @@ exactly what it lacks. The layout makes that need one contiguous range:
   packs plus roll-ups every 4 and 16 releases (cacheable forever, a few more requests, some
   vectors that died later are downloaded). Decided after measuring how many introduced vectors
   die later.
-- **To measure first:** real churn and that dead fraction per release, changed books' key
-  bytes, compression, GitHub behaviour under many parallel ranges, apply cost and peak memory
+- **To measure first:** real churn and that dead fraction per release (the key file's
+  changed books and their bytes for v42 to v44 are in S2), GitHub behaviour under many parallel ranges, apply cost and peak memory
   on the weak laptop and a low-end phone.
 
-## S3. Resolution on the device
+## S3. Resolution on the device (built)
 
-The engine implements `CandidateResolver` and `LiveKeySource` itself, over the key file
-(mmap), with today's algorithm: each record at its hint; else that book's lines nearest-first;
-else one pass over the whole array for the hits still unresolved, cached per generation; the
-same arrivals planning for filtered searches. No text is read and no key is recomputed: the
-keys come from the same server pass as the vectors.
+`line_keys::KeyFileResolver` implements `CandidateResolver` and `LiveKeySource` over the mapped
+key file, with today's algorithm (the plugin's `LiveResolver`): each record at its hint (the
+line holds the hit's key in any window; an alias record, its anchor in window 0); else the
+nearest line of that book that holds it; under a filter's plan, the admitted books the text
+arrived in; then each book's other lines of the text, nearest first, while `MAX_LINES_PER_HIT`
+(32) lasts; for hits still unresolved, one pass over the whole file (every window, in
+parallel), kept per value; then today's `finish_resolved_lines`: aliases beside their owners
+left out, lines ordered by occurrence-adjusted score, a line two hits share kept once for the
+better. No text is read and no key is recomputed. The API's `resolver_for` gives it for a
+generation with a key file, and `Engine::similar` finds a line's vector by its key there.
 
-**Measured against today** (win-pc, 2 CPUs under `MemoryMax=4G`; library v42, with its own
+- **Filters.** Admitted books are `book.id` lists: a filter's `book_paths` (`id:<n>`), or the
+  host's own mapping (`with_admission`); facets without one are refused. `plan` (made before a
+  filtered search, as today) finds the texts the admitted books hold that the set records in
+  none of them (`SegmentSet::book_occurrences`), their live slots (one pass over the set) and
+  the unreached ones; a planned search takes no whole-file pass.
+- **What a line carries.** `file_path = "id:<book.id>"`, `segment = lineIndex`,
+  `line_id = book.id << 32 | lineIndex`, `line_hash` = the line's window-0 key (0 without one),
+  the window; section, facets, title and reference empty, for the host.
+- **Compaction.** `book_keys` gives every line's window-0 key; `resolve_record` every line of the
+  book that holds a record's text, nearest first, its window-0 key as the (narrow) anchor.
+- **Not mirrored.** Arrivals for unfiltered searches (today's library plan); arrivals of short
+  lines through their alias with no slot of their own; today's caps and budgets that bound
+  recomputing keys from text; line ranges (`selected_slots` keeps the trait's refusal).
+- **Measured on the Mac** (v44 key file, published set v43, the 119 queries' top 100 through
+  the engine's own scan; resolve time only; a hit counts as resolved when a returned line holds
+  its text, since a line two hits share is returned once):
+
+  | | Lines | Hits with no line | Resolve: first, then p50 / p95 / max | Plan |
+  |---|---|---|---|---|
+  | Unfiltered | 12,709 | 45 (texts gone since v43) | 4.6 ms, then 2.2 / 9.3 / 18.6 ms | none |
+  | Talmud Bavli (1,966 books) | 13,115 | 172, none held by an admitted book | 0.5 ms, then 1.1 / 2.5 / 3.3 ms | 929 ms once: 263 arrived texts, 0 unreached |
+  | One Mishna Berura book | 11,395 | 0 | 0.8 ms, then 0.8 / 1.0 / 1.0 ms | 20 ms |
+
+  The first whole-file pass after opening, which also checks every block, took 136-177 ms.
+  Every resolved line of the first 20 queries (2,034 unfiltered, 2,058 Talmud, 1,901 Mishna
+  Berura) was checked against the text through the recipe: the window it names holds the hit's
+  key (or the alias's anchor), in every case. The resolver's own peak RSS was not separated
+  from the scan's mapped 3.5 GB segment.
+
+**Measured against today, by an earlier prototype** (win-pc, 2 CPUs under `MemoryMax=4G`; library v42, with its own
 Tantivy index and key file; the same 119 queries' top-100 hits from the published set, handed
 to both sides). With the published Daas set, today's `LiveResolver` does not use the `chunkKey`
 column (it holds another recipe's keys): it reads the text near each hint from `seforim.db`,
@@ -191,8 +255,8 @@ results through `(book.id, lineIndex)` (R8). Also `embed`, `query_tokens`, `info
 release index, resumable downloads into `incoming/` (HTTP ranges, `ureq` over rustls with ring),
 SHA-256 checks, then the existing install path. Its first version picks the smallest set of whole
 packages from a provisional release index; it moves to S2a's suffix layout when the server
-publishes it. Search resolves hits through one seam (`resolver::resolver_for`, today the engine's
-`NoResolver`) where the key-file resolver (S3) plugs in.
+publishes it. Search resolves hits through one seam (`resolver::resolver_for`): the key-file resolver (S3)
+for a generation with a key file, else the engine's `NoResolver`.
 
 ## S5. Kept as it is
 
@@ -218,7 +282,9 @@ computation, the semantic modules, and copy the three borrowed helpers into it.
 
 | Folder | What it does |
 |---|---|
-| `tools/build-plan` | the server's vector plan from `seforim.db` through the recipe (S1) |
+| `tools/build-plan` | the server's vector plan from `seforim.db` through the recipe (S1), and the key file (S2) |
+| `crates/line-keys` | the key file: format, writer, reader, publishing, the device's rebuild, resolver (S2, S3) |
+| `tools/key-delta` | the server's key file chores (digests, subsets, merges, publish, suffix, rebuild) and a resolve check over a vector set |
 | `tools/host-sim` | the stand-in host that reads `seforim.db` for the tools and spikes |
 | `spikes/recipe_identity` | every window of the library through the recipe; `compare.py` against the old plan |
 | `spikes/recipe_closure` | the identifier closure of the old code from given roots |

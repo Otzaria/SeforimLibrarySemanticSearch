@@ -84,6 +84,15 @@ impl Library {
         Ok(ids)
     }
 
+    /// The book's rows.
+    pub fn line_count(&self, book_id: i64) -> Result<u32, Error> {
+        let n: i64 = self
+            .conn
+            .prepare_cached("SELECT count(*) FROM line WHERE bookId = ?1")?
+            .query_row([book_id], |r| r.get(0))?;
+        Ok(n as u32)
+    }
+
     /// The book's windows: its notes read whole, its rows streamed into the recipe. `None`
     /// for a book with no text.
     pub fn for_each_window(

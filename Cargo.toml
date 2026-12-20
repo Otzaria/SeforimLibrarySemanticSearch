@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/seforim-text", "crates/engine", "crates/api", "tools/host-sim", "tools/build-plan", "spikes/recipe_identity", "spikes/keymap"]
+members = ["crates/seforim-text", "crates/engine", "crates/api", "crates/line-keys", "tools/host-sim", "tools/build-plan", "tools/key-delta", "spikes/recipe_identity", "spikes/keymap"]
 exclude = ["spikes/keys"]
 
 [profile.release]

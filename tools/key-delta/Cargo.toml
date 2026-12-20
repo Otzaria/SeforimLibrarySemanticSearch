@@ -1,0 +1,13 @@
+[package]
+name = "key-delta"
+version = "0.0.0"
+edition = "2021"
+publish = false
+description = "The server's key file chores: per-book digests, subsets and merges, deltas, and a resolve check over a vector set."
+
+[dependencies]
+otzaria-semantic-search = { path = "../../crates/engine" }
+line-keys = { path = "../../crates/line-keys" }
+seforim-text = { path = "../../crates/seforim-text" }
+host-sim = { path = "../host-sim" }
+sha2 = "0.10"
