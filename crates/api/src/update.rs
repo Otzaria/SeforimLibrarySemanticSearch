@@ -11,12 +11,12 @@
 use crate::catalog::{self, CatalogFile, CatalogProfile};
 use crate::engine::{install, InstallFiles, ModelSpec, LINE_TEXT_VERSION};
 use crate::error::{Error, Result};
-use crate::http::{upd, HttpClient, HttpRequest, HttpsClient};
+use crate::http::{upd, HttpClient, HttpRequest, HttpResponse, HttpsClient};
 use crate::locator::{Candidate, Locator, VectorsFamily, VectorsFile, VectorsRelease};
 use crate::model::{self, Installed};
 use crate::release_assets::{self, Extras};
 use otzaria_semantic_search::cancellation::CancellationToken;
-use otzaria_semantic_search::errors::{SemanticSearchError, VectorStoreError};
+use otzaria_semantic_search::errors::{ArtifactError, SemanticSearchError, VectorStoreError};
 use otzaria_semantic_search::semantic::keyed_set::{self, KeyedSet};
 use otzaria_semantic_search::semantic::official_index::readable_store_for;
 use otzaria_semantic_search::semantic::segment_set::{self, ReleaseManifest, SetInfo};
@@ -165,7 +165,12 @@ fn fetch_into(
         .send(&request)
         .map_err(|e| net(format!("GET {url}: {e}")))?;
     if !(200..300).contains(&response.status) {
-        return Err(upd(format!("GET {url}: HTTP {}", response.status)));
+        let message = format!("GET {url}: HTTP {}", response.status);
+        return Err(if is_transient(&response) {
+            net(message)
+        } else {
+            upd(message)
+        });
     }
     if offset > 0 && response.status != 206 {
         offset = 0; // the server sent the whole file
@@ -212,6 +217,22 @@ fn sha256_of(path: &Path) -> Result<String> {
         .iter()
         .map(|b| format!("{b:02x}"))
         .collect())
+}
+
+/// `SemanticDownloadClient`: a timeout, a throttle (GitHub's rate limit included) or a server
+/// error is the network's, not the file's.
+fn is_transient(response: &HttpResponse) -> bool {
+    let header = |name: &str| {
+        response
+            .headers
+            .iter()
+            .find(|(n, _)| n.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.as_str())
+    };
+    let rate_limited = matches!(response.status, 403 | 429)
+        && (header("retry-after").is_some_and(|v| v.trim().parse::<u64>().is_ok())
+            || header("x-ratelimit-remaining") == Some("0"));
+    rate_limited || matches!(response.status, 408 | 429) || response.status >= 500
 }
 
 /// A file to fetch: where, how big, and its SHA-256.
@@ -565,10 +586,20 @@ fn opens(vectors_dir: &Path, info: &SetInfo) -> bool {
             .is_ok_and(|file| file.library_version() == info.library_version)
 }
 
-/// `_isBrokenDelta`: a delta that failed for anything but the network or a cancel is replaced
-/// by the base.
+/// `_isBrokenDelta`: a delta is replaced by the base unless it failed for the network (offline,
+/// throttled), a cancel, the disk's free space, or another install holding the set.
 fn is_broken_delta(error: &Error) -> bool {
-    !matches!(error, Error::Cancelled | Error::Network(_))
+    match error {
+        Error::Cancelled | Error::Network(_) => false,
+        Error::Engine(SemanticSearchError::Artifact(artifact)) => {
+            !matches!(artifact, ArtifactError::InsufficientSpace { .. })
+                && !matches!(
+                    artifact,
+                    ArtifactError::Io { source, .. } if source.kind() == std::io::ErrorKind::WouldBlock
+                )
+        }
+        _ => true,
+    }
 }
 
 struct Job<'a> {
@@ -922,5 +953,76 @@ impl Drop for Update {
     fn drop(&mut self) {
         self.cancel();
         let _ = self.wait();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn artifact(error: ArtifactError) -> Error {
+        Error::Engine(SemanticSearchError::Artifact(error))
+    }
+
+    /// `_isBrokenDelta`'s exclusions: the network, a cancel, the disk's free space and a set
+    /// another install holds give no base; anything else does.
+    #[test]
+    fn a_delta_gives_way_to_the_base_as_the_app_s_does() {
+        let io = |kind| ArtifactError::Io {
+            context: "locking".into(),
+            source: std::io::Error::from(kind),
+        };
+        for kept in [
+            Error::Cancelled,
+            Error::Network("offline".into()),
+            artifact(ArtifactError::InsufficientSpace {
+                needed: 10,
+                available: 1,
+            }),
+            artifact(io(std::io::ErrorKind::WouldBlock)),
+        ] {
+            assert!(!is_broken_delta(&kept), "{kept}");
+        }
+        for broken in [
+            upd("a key delta that does not apply"),
+            artifact(io(std::io::ErrorKind::PermissionDenied)),
+            artifact(ArtifactError::DeltaDoesNotApply {
+                field: "delta.quantizer",
+                reason: "another quantizer".into(),
+            }),
+        ] {
+            assert!(is_broken_delta(&broken), "{broken}");
+        }
+    }
+
+    /// `SemanticDownloadClient`: what a download's status says is the network's.
+    #[test]
+    fn a_throttle_a_timeout_or_a_server_error_is_the_network_s() {
+        let response = |status, headers: &[(&str, &str)]| HttpResponse {
+            status,
+            headers: headers
+                .iter()
+                .map(|(n, v)| (n.to_string(), v.to_string()))
+                .collect(),
+            body: Box::new(std::io::empty()),
+        };
+        for transient in [
+            response(408, &[]),
+            response(429, &[]),
+            response(500, &[]),
+            response(503, &[]),
+            response(403, &[("Retry-After", "30")]),
+            response(403, &[("X-RateLimit-Remaining", "0")]),
+        ] {
+            assert!(is_transient(&transient), "{}", transient.status);
+        }
+        for refused in [
+            response(404, &[]),
+            response(403, &[]),
+            response(403, &[("X-RateLimit-Remaining", "12")]),
+            response(410, &[]),
+        ] {
+            assert!(!is_transient(&refused), "{}", refused.status);
+        }
     }
 }

@@ -639,6 +639,37 @@ mod with_fixture {
         }
     }
 
+    /// A delta that cannot install because another install holds the set (`vectorsBusy`) is
+    /// not broken: the check fails, to be tried again, and does not download the base.
+    #[test]
+    fn a_busy_set_does_not_send_a_delta_to_the_base() {
+        let (_scratch, fixture, vectors, engine) = installed("busy");
+        fixture.publish_base(31);
+        fixture.publish_delta(30, 31);
+        let lock = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(vectors.join(".lock"))
+            .unwrap();
+        lock.try_lock().unwrap();
+        fixture.github.clear_log();
+        let error = run(&request(&vectors, &fixture, 31)).unwrap_err();
+        assert!(error.to_string().contains("another install"), "{error}");
+        let base = format!("/releases/download/{}/", fixture::release_tag(31));
+        let fetched: Vec<String> = fixture
+            .github
+            .log()
+            .into_iter()
+            .filter(|l| l.contains(&base) && !l.ends_with(".manifest.json"))
+            .collect();
+        assert!(fetched.is_empty(), "{fetched:?}");
+        lock.unlock().unwrap();
+        let outcome = run(&request(&vectors, &fixture, 31)).unwrap();
+        assert_eq!(outcome.packages[0].release_tag, fixture::delta_tag(31));
+        assert!(engine.reload().unwrap().reloaded);
+    }
+
     #[test]
     fn over_http_resuming_a_partial_download() {
         let scratch = Scratch::new("resume");
