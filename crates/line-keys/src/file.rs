@@ -16,9 +16,8 @@
 //! ```
 //!
 //! Little-endian, written in one forward pass, so the writer hashes as it goes and needs memory
-//! for one book only. Because blocks are ordered by release, everything a device at library
-//! version `v` lacks is one suffix: from the first block of a later release to the end, which
-//! carries the table and footer too ([`crate::update`]).
+//! for one book only. Blocks are ordered by release so that a key delta ([`crate::delta`]) can
+//! copy every book it does not name in the old file's order and append the rest.
 
 use memmap2::Mmap;
 use sha2::{Digest, Sha256};
@@ -325,19 +324,6 @@ impl KeyFile {
         &self.books
     }
 
-    /// Where the blocks of releases after `version` start: what a device whose file is for
-    /// `version` downloads is the file from here to its end.
-    pub fn suffix_start(&self, version: u32) -> u64 {
-        self.books
-            .iter()
-            .filter(|b| b.release > version)
-            .map(|b| b.offset)
-            .min()
-            .unwrap_or_else(|| {
-                self.len_bytes() - (self.books.len() * ENTRY + FOOTER + TRAILER) as u64
-            })
-    }
-
     /// The table index of book `id`.
     pub fn find(&self, id: i64) -> Option<usize> {
         self.books.binary_search_by_key(&id, |b| b.id).ok()
@@ -522,6 +508,11 @@ impl KeyFileWriter {
     fn pad(&mut self, start: u64) -> Result<(), Error> {
         let pad = (self.offset - start).next_multiple_of(8) - (self.offset - start);
         self.write(&[0u8; 8][..pad as usize])
+    }
+
+    /// Removes what was written.
+    pub fn abandon(mut self) {
+        self.abandon_tmp();
     }
 
     fn abandon_tmp(&mut self) {

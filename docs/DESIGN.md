@@ -63,7 +63,7 @@ win-pc's two CPUs, under 210 MB.
 
 Designed for small incremental updates from the start; it depends on nothing a published set
 does or does not record. Code: `crates/line-keys` (format, writer, reader, publishing, the
-device's rebuild, resolver; no SQLite), written by `tools/build-plan`, with the server's chores
+key delta and its applier, resolver; no SQLite), written by `tools/build-plan`, with the server's chores
 and checks in `tools/key-delta`. A crate of its own beside `crates/engine`, which stays as it
 is; it uses the engine only for the resolver ports and the set it plans against.
 
@@ -96,29 +96,43 @@ is; it uses the engine only for the resolver ports and the set it plans against.
   | `--keys-only` build | 40.9 s, 385 MB peak RSS (10 threads); 63.7 s, 219 MB (4 threads) | 158 s, 132 MB (2 threads) |
 
   The 4- and 10-thread files are byte-identical.
-- **Incremental updates (S2a).** Each release package carries a key delta for its library
-  versions: removed books, and for each added or changed book an edit script against its
-  previous key list (runs copied from the old list, plus the new lines' window counts and keys).
-  The device applies it in one streaming pass into the next generation's file, checks the
-  result's SHA-256, then flips `CURRENT`.
+- **Incremental updates (S2a).** The package for library version N-1 -> N carries a key delta
+  (`keys.kdelta`, `line_keys::delta`); a base carries the whole key file (`keys.olk`); the
+  release index lists either as the package's `keys` file, with its size and SHA-256
+  (`key-delta pack` writes it into the package). The server publishes each version's file
+  against the last one, so books keep their order, and the delta holds: a header (from and to
+  library versions, SHA-256 of the old and new files); in `book.id` order, removed books by id
+  and, for each added or changed book, its line and window counts and an edit script against
+  its previous lines: runs copied from the old lines `(old line, count)` and the new lines with
+  their windows (count, ordinals only when not 0, 1, 2, ..., keys); varints throughout; a
+  SHA-256 trailer. An unchanged book costs nothing; an unchanged line inside a changed book
+  costs only its share of a copied run, however far it moved. The device (`crates/api`
+  update) checks the download against the index, applies the delta in one streaming pass (the
+  books it does not name copied in the old file's order, then the added and changed ones), keeps
+  the result only when the delta's, the old file's and the new file's SHA-256 all match, and
+  only then calls the engine's install, which flips `CURRENT`; a failed install takes the new
+  key file back. Memory: the delta's own keys and one block.
 - **Measured, v42 to v44** (the real update; each side's key file built where its `seforim.db`
   is, only the changed books' blocks moved between the machines; v44 rebuilt from them on
   win-pc has the Mac file's SHA-256): 7,854 books unchanged, 418 changed, 100 added, 28
-  removed. **Suffix 28,977,832 B raw, 22,713,454 B with zstd -19 (23,828,732 B with zstd -3)**;
-  keys are hashes and barely compress. Rebuilt on win-pc (2 CPUs, `MemoryMax=4G`) in 0.45 s at
-  **8.8 MB peak RSS**, byte-identical to the published v44 file, chunk hashes matching. The
-  418 changed books are large (1,751,612 lines); 177,756 of their 2,814,820 windows are new,
-  so the per-line edit script carries 3.5 MB raw (2.6 MB with zstd), applied in 0.40 s at
-  11 MB peak RSS, byte-identical (measured with an earlier build of this crate). Shipping the
-  changed books whole would be 22.7 MB (zstd), eight times more.
+  removed. The 418 changed books are large (1,751,612 lines); 177,756 of their 2,814,820
+  windows are new. **The key delta is 3.5 MB raw (3,503,022 B), 2.6 MB with zstd -19
+  (2,644,769 B)**, applied on win-pc (2 CPUs, `MemoryMax=4G`) in 0.40 s at **11 MB peak RSS**,
+  byte-identical (measured with an earlier build of this crate). Shipping the changed and added
+  books whole would be 28,977,832 B raw, 22,713,454 B with zstd -19: keys are hashes and barely
+  compress, so eight times more.
 - **In step with the host's library (R7).** Updates go by library version only: the engine
   knows the version its data is for and fetches what it needs itself (S2a). The engine reports
   that version (`KeyFileResolver::library_version`); the host compares it with its own
   `seforim.db` version and, while they differ, decides what to do (wait, or filter the
   results). The engine takes nothing per book from the host.
-- **Stored** in the existing set directory, as one more immutable file per generation
-  (`gen-NNNNNN/keys.olk`); the generation and `CURRENT` mechanism is unchanged. The API's seam
-  (`resolver_for`, `live_keys_for`) opens it; putting it there on install is not wired yet.
+- **Stored** in the existing set directory, one immutable file per library version
+  (`keys/v<N>.olk`), written by the update before the engine's install and pruned after it to
+  the new version's and the previous one's. Not inside a generation's directory: the engine's
+  install creates and flips that directory itself, and a compaction makes a new generation of
+  the same version, which keeps resolving through the same file. The API's seam
+  (`resolver_for`, `live_keys_for`) opens the file of the version a generation is for (its
+  `set.json`).
 
 ## S2a. Updates: simple, incremental, cheap for the server and the user
 
@@ -219,8 +233,10 @@ results through `(book.id, lineIndex)` (R8). Also `embed`, `query_tokens`, `info
 `Engine::check_for_updates` runs S2a on its own thread (poll `progress`, `cancel`, `wait`): the
 release index, resumable downloads into `incoming/` (HTTP ranges, `ureq` over rustls with ring),
 SHA-256 checks, then the existing install path. It picks the cheapest chain of packages, or the
-base, from the release index (its format is provisional until the server publishes one). Search resolves hits through one seam (`resolver::resolver_for`): the key-file resolver (S3)
-for a generation with a key file, else the engine's `NoResolver`.
+base, from the release index (its format is provisional until the server publishes one). A package's key file or key delta (S2) is written into `keys/v<N>.olk` before
+the install. Search resolves hits through one seam (`resolver::resolver_for`): the key-file
+resolver (S3) over the key file of the version a generation is for, else the engine's
+`NoResolver`.
 
 ## S5. Kept as it is
 
@@ -247,8 +263,8 @@ computation, the semantic modules, and copy the three borrowed helpers into it.
 | Folder | What it does |
 |---|---|
 | `tools/build-plan` | the server's vector plan from `seforim.db` through the recipe (S1), and the key file (S2) |
-| `crates/line-keys` | the key file: format, writer, reader, publishing, the device's rebuild, resolver (S2, S3) |
-| `tools/key-delta` | the server's key file chores (digests, subsets, merges, publish, suffix, rebuild) and a resolve check over a vector set |
+| `crates/line-keys` | the key file: format, writer, reader, publishing, the key delta and its applier, resolver (S2, S3) |
+| `tools/key-delta` | the server's key file chores (digests, subsets, merges, publish, the key file or key delta into a package, delta, apply) and a resolve check over a vector set |
 | `tools/host-sim` | the stand-in host that reads `seforim.db` for the tools and spikes |
 | `spikes/recipe_identity` | every window of the library through the recipe; `compare.py` against the old plan |
 | `spikes/recipe_closure` | the identifier closure of the old code from given roots |

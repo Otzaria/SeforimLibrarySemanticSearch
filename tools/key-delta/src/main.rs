@@ -7,16 +7,17 @@
 //!                                                base without `drop`'s ids, with part's books
 //!                                                (all of this version)
 //! key-delta publish <previous|-> <fresh> <out>   the published file (blocks by release)
-//! key-delta suffix <published> <version> <out>   what a device at `version` downloads
-//! key-delta rebuild <old> <suffix> <start> <out> [<published>]
-//!                                                the device's side, checked against the
-//!                                                published file's chunk hashes when given
+//! key-delta pack <package dir> <published> [<previous published>]
+//!                                                into a release package: the key file
+//!                                                (a base) or the key delta from the previous
+//! key-delta delta <old> <new> <out>              the key delta from old to new
+//! key-delta apply <old> <delta> <out>            the device's side: old + delta -> new
 //! key-delta verify <file>
 //! key-delta resolve --keys <file> --vectors <set> --queries <f32> [--k 100] [--filter <ids>]
 //!                   [--seforim-db <db> --check <n>]
 //! ```
 
-use line_keys::{book_key, update, KeyFile, KeyFileResolver, KeyFileWriter};
+use line_keys::{book_key, delta, KeyFile, KeyFileResolver, KeyFileWriter};
 use otzaria_semantic_search::cancellation::CancellationToken;
 use otzaria_semantic_search::semantic::oxv::occurrence::ALIAS_WINDOW;
 use otzaria_semantic_search::semantic::oxv::scan::ScanRequest;
@@ -157,62 +158,59 @@ fn run(args: &[String]) -> Result<()> {
             let fresh = open(arg(2)?)?;
             let t = Instant::now();
             let p =
-                update::publish(previous.as_ref(), &fresh, Path::new(arg(3)?)).map_err(|e| e.0)?;
+                delta::publish(previous.as_ref(), &fresh, Path::new(arg(3)?)).map_err(|e| e.0)?;
             println!(
                 "published in {:.2} s: {} books unchanged, {} changed, {} added, {} removed; \
-                 {} bytes, this release's blocks from byte {}, SHA-256 {}",
+                 {} bytes, SHA-256 {}",
                 t.elapsed().as_secs_f64(),
                 p.unchanged,
                 p.changed,
                 p.added,
                 p.removed,
                 p.file.bytes,
-                p.release_start,
                 hex(&p.file.sha256)
             );
         }
-        "suffix" => {
-            let file = open(arg(1)?)?;
-            let version: u32 = arg(2)?.parse().map_err(|_| "the version is a number")?;
-            let start = file.suffix_start(version);
-            let bytes = std::fs::read(arg(1)?).map_err(|e| e.to_string())?;
-            std::fs::write(arg(3)?, &bytes[start as usize..]).map_err(|e| e.to_string())?;
-            println!(
-                "suffix from byte {start}: {} bytes",
-                bytes.len() as u64 - start
-            );
-        }
-        "rebuild" => {
-            let start: u64 = arg(3)?.parse().map_err(|_| "the start is a number")?;
-            let chunks = args
-                .get(5)
-                .map(|p| update::chunk_hashes(Path::new(p)))
-                .transpose()
-                .map_err(|e| e.0)?;
-            let t = Instant::now();
-            let r = update::rebuild(
-                Path::new(arg(1)?),
-                Path::new(arg(2)?),
-                start,
-                chunks.as_deref(),
-                Path::new(arg(4)?),
-            )
-            .map_err(|e| e.0)?;
-            println!(
-                "rebuilt in {:.2} s: library {}, {} books ({} bytes) kept, {} bytes downloaded, \
-                 {} bytes, SHA-256 {}{}",
-                t.elapsed().as_secs_f64(),
-                r.library_version,
-                r.kept_books,
-                r.kept_bytes,
-                r.downloaded_bytes,
-                r.bytes,
-                hex(&r.sha256),
-                if chunks.is_some() {
-                    ", chunk hashes match"
-                } else {
-                    ""
+        "pack" => {
+            let package = Path::new(arg(1)?);
+            let keys = open(arg(2)?)?;
+            keys.verify().map_err(|e| e.0)?;
+            let out = match args.get(3) {
+                None => {
+                    let out = package.join(line_keys::FILE_NAME);
+                    std::fs::copy(arg(2)?, &out).map_err(|e| e.to_string())?;
+                    out
                 }
+                Some(previous) => {
+                    let out = package.join(line_keys::DELTA_FILE_NAME);
+                    let s = delta::build(&open(previous)?, &keys, &out).map_err(|e| e.0)?;
+                    println!("{s:?}");
+                    out
+                }
+            };
+            let sha = delta::sha256_of(&out).map_err(|e| e.0)?;
+            let size = std::fs::metadata(&out).map_err(|e| e.to_string())?.len();
+            println!("{}: {size} bytes, SHA-256 {}", out.display(), hex(&sha));
+        }
+        "delta" => {
+            let (old, new) = (open(arg(1)?)?, open(arg(2)?)?);
+            let t = Instant::now();
+            let s = delta::build(&old, &new, Path::new(arg(3)?)).map_err(|e| e.0)?;
+            println!("{s:?}");
+            println!("built in {:.2} s", t.elapsed().as_secs_f64());
+        }
+        "apply" => {
+            let t = Instant::now();
+            let a = delta::apply(Path::new(arg(1)?), Path::new(arg(2)?), Path::new(arg(3)?))
+                .map_err(|e| e.0)?;
+            println!(
+                "applied in {:.2} s: library {}, {} books copied, {} rebuilt, {} bytes, SHA-256 {}",
+                t.elapsed().as_secs_f64(),
+                a.library_version,
+                a.copied_books,
+                a.rebuilt_books,
+                a.file.bytes,
+                hex(&a.file.sha256)
             );
         }
         "verify" => {

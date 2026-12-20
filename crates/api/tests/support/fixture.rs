@@ -138,18 +138,82 @@ fn index_file(out: &Path, path: &Path) -> serde_json::Value {
     })
 }
 
-/// `out/index.json`: each `(from, to)` names `out/release-v<to>`, with relative URLs.
+/// The server's key file for `out/release-v<version>`, built from its segment's records
+/// (`lines` as given to [`release`]) and published against `previous`'s, at
+/// `out/keys-v<version>.olk`; into the package goes the key file itself (no `previous`) or the
+/// key delta from `previous`.
+pub fn keys(out: &Path, version: u32, lines: &[(u64, &str)], previous: Option<u32>) {
+    use line_keys::{delta, KeyFile, KeyFileWriter};
+    use otzaria_semantic_search::semantic::oxv::reader::Segment;
+    let dir = out.join(format!("release-v{version}"));
+    let segment = Segment::open(&dir.join("segment.oxv")).unwrap();
+    let fresh = out.join(format!("keys-v{version}.fresh"));
+    let mut w = KeyFileWriter::create(&fresh, version).unwrap();
+    let mut ids: Vec<u64> = lines.iter().map(|(b, _)| *b).collect();
+    ids.dedup();
+    for id in ids {
+        let count = lines.iter().filter(|(b, _)| *b == id).count();
+        let mut windows: Vec<Vec<(u8, u64)>> = vec![Vec::new(); count];
+        if let Some(book) = segment
+            .books()
+            .iter()
+            .find(|b| *b.name == *format!("id:{id}"))
+        {
+            for slot in book.slots.clone() {
+                let window = segment.slot_window(slot);
+                assert_ne!(window, u8::MAX, "the fixture has no short lines");
+                windows[segment.hint(slot) as usize]
+                    .push((window, segment.key(slot).column_value()));
+            }
+        }
+        for line in &mut windows {
+            line.sort_unstable();
+        }
+        let counts: Vec<u8> = windows.iter().map(|l| l.len() as u8).collect();
+        let keys: Vec<u64> = windows.iter().flatten().map(|w| w.1).collect();
+        let ordinals: Vec<u8> = windows.iter().flatten().map(|w| w.0).collect();
+        w.add_book(id as i64, version, &counts, &keys, &ordinals)
+            .unwrap();
+    }
+    w.finish().unwrap();
+    let published = out.join(format!("keys-v{version}.olk"));
+    let fresh_file = KeyFile::open(&fresh).unwrap();
+    match previous {
+        None => {
+            delta::publish(None, &fresh_file, &published).unwrap();
+            std::fs::copy(&published, dir.join(line_keys::FILE_NAME)).unwrap();
+        }
+        Some(previous) => {
+            let old = KeyFile::open(&out.join(format!("keys-v{previous}.olk"))).unwrap();
+            delta::publish(Some(&old), &fresh_file, &published).unwrap();
+            let new = KeyFile::open(&published).unwrap();
+            delta::build(&old, &new, &dir.join(line_keys::DELTA_FILE_NAME)).unwrap();
+        }
+    }
+    std::fs::remove_file(fresh).unwrap();
+}
+
+/// `out/index.json`: each `(from, to)` names `out/release-v<to>`, with relative URLs, and its
+/// key file or key delta when [`keys`] put one there.
 pub fn index(out: &Path, latest: u32, packages: &[(Option<u32>, u32)]) -> PathBuf {
     let packages: Vec<_> = packages
         .iter()
         .map(|(from, to)| {
             let dir = out.join(format!("release-v{to}"));
-            serde_json::json!({
+            let mut package = serde_json::json!({
                 "from": from,
                 "to": to,
                 "manifest": index_file(out, &dir.join("release.json")),
                 "segment": index_file(out, &dir.join("segment.oxv")),
-            })
+            });
+            let keys = dir.join(match from {
+                None => line_keys::FILE_NAME,
+                Some(_) => line_keys::DELTA_FILE_NAME,
+            });
+            if keys.exists() {
+                package["keys"] = index_file(out, &keys);
+            }
+            package
         })
         .collect();
     let path = out.join("index.json");

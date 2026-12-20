@@ -61,6 +61,7 @@ fn package(from: Option<u32>, to: u32, size: u64) -> IndexPackage {
         segment: file(size),
         ivf_index: None,
         ivf_rotation: None,
+        keys: None,
     }
 }
 
@@ -499,5 +500,125 @@ mod with_a_set {
         let engine = open(&vectors, &fixture).unwrap();
         assert_eq!(engine.library_version().unwrap(), fixture::LIBRARY_VERSION);
         assert_eq!(std::fs::read_dir(&incoming).unwrap().count(), 0);
+    }
+
+    /// A base and its key file, then the next version's package and its key delta: the update
+    /// writes each version's key file before the install, and searches resolve over it.
+    #[test]
+    fn key_files_ride_in_the_packages() {
+        let scratch = Scratch::new("keys");
+        let fixture = fixture::write(&scratch.0.join("fixture"));
+        let out = fixture.index.parent().unwrap();
+        fixture::keys(out, 30, &fixture::LINES, None);
+        fixture::index(out, 30, &[(None, 30)]);
+        let vectors = scratch.0.join("vectors");
+        let check = update_request(&vectors, &fixture, file_url(&fixture.index));
+        Engine::check_for_updates(check.clone()).wait().unwrap();
+        let read = |p: PathBuf| std::fs::read(p).unwrap();
+        assert_eq!(
+            read(vectors.join("keys/v30.olk")),
+            read(out.join("keys-v30.olk"))
+        );
+
+        let engine = open(&vectors, &fixture).unwrap();
+        let query = SearchRequest {
+            k: 5,
+            ..SearchRequest::new("ויאמר אלהים יהי אור")
+        };
+        let result = engine.search(&query).unwrap();
+        assert!(result.semantic_available, "{:?}", result.fallback_reason);
+        assert_eq!(result.hits.len(), 5);
+        assert_eq!((result.hits[0].book_id, result.hits[0].line_index), (1, 2));
+        let like = engine
+            .similar(&SimilarRequest {
+                k: 3,
+                ..SimilarRequest::new(1, 2)
+            })
+            .unwrap();
+        assert_eq!(like.hits.len(), 3);
+        assert!(like
+            .hits
+            .iter()
+            .all(|h| (h.book_id, h.line_index) != (1, 2)));
+
+        // v31 drops the first line: its package carries the key delta from v30.
+        fixture::release(out, &fixture.model_path, 31, &fixture::LINES[1..]);
+        fixture::keys(out, 31, &fixture::LINES[1..], Some(30));
+        fixture::index(out, 31, &[(None, 30), (Some(30), 31)]);
+        let newer = Engine::check_for_updates(check).wait().unwrap();
+        assert_eq!((newer.from, newer.to), (Some(30), Some(31)));
+        assert_eq!(newer.packages[0].from, Some(30));
+        assert_eq!(
+            read(vectors.join("keys/v31.olk")),
+            read(out.join("keys-v31.olk"))
+        );
+        assert!(vectors.join("keys/v30.olk").exists());
+        assert!(engine.reload().unwrap().reloaded);
+        let result = engine.search(&query).unwrap();
+        assert_eq!((result.hits[0].book_id, result.hits[0].line_index), (1, 1));
+        assert!(result
+            .hits
+            .iter()
+            .all(|h| h.book_id != 1 || h.line_index < 2));
+
+        // A compaction (a new generation of v31) keeps resolving through v31's key file.
+        assert!(engine.retire_previous().unwrap().retired);
+        let compacted = engine
+            .compact(&CompactPolicy {
+                force: Some(true),
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(compacted.compacted && compacted.reloaded);
+        let result = engine.search(&query).unwrap();
+        assert_eq!((result.hits[0].book_id, result.hits[0].line_index), (1, 1));
+    }
+
+    #[test]
+    fn a_bad_key_delta_installs_nothing() {
+        let scratch = Scratch::new("bad-keys");
+        let fixture = fixture::write(&scratch.0.join("fixture"));
+        let out = fixture.index.parent().unwrap();
+        fixture::keys(out, 30, &fixture::LINES, None);
+        fixture::index(out, 30, &[(None, 30)]);
+        let vectors = scratch.0.join("vectors");
+        let request = update_request(&vectors, &fixture, file_url(&fixture.index));
+        check_for_updates(&request, &snapshot(), &CancellationToken::new()).unwrap();
+
+        fixture::release(out, &fixture.model_path, 31, &fixture::LINES[1..]);
+        fixture::keys(out, 31, &fixture::LINES[1..], Some(30));
+        let rewrite = |edit: &dyn Fn(&mut serde_json::Value)| {
+            fixture::index(out, 31, &[(None, 30), (Some(30), 31)]);
+            let mut index: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&fixture.index).unwrap()).unwrap();
+            edit(&mut index);
+            std::fs::write(&fixture.index, index.to_string()).unwrap();
+        };
+        let installs_nothing = |what: &str| {
+            let error =
+                check_for_updates(&request, &snapshot(), &CancellationToken::new()).unwrap_err();
+            assert!(
+                matches!(&error, Error::Update(m) if m.contains(what)),
+                "{error}"
+            );
+            let info = Engine::vectors_info(&vectors).unwrap().unwrap();
+            assert_eq!(info.library_version, 30);
+            assert!(!vectors.join("keys/v31.olk").exists());
+        };
+
+        // The index's SHA-256 of the key delta is not the file's.
+        rewrite(&|index| {
+            index["packages"][1]["keys"]["sha256"] = serde_json::json!("00".repeat(32));
+        });
+        installs_nothing("SHA-256");
+
+        // The index vouches for the file, but the key delta inside is damaged.
+        let path = out.join("release-v31").join(line_keys::DELTA_FILE_NAME);
+        let mut bytes = std::fs::read(&path).unwrap();
+        let at = bytes.len() / 2;
+        bytes[at] ^= 1;
+        std::fs::write(&path, &bytes).unwrap();
+        rewrite(&|_| {});
+        installs_nothing("key file");
     }
 }

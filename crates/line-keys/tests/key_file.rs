@@ -2,7 +2,7 @@
 //! library versions written by the server's writer, the delta between them built and applied,
 //! and a scan's hits resolved over the result.
 
-use line_keys::{update, KeyFile, KeyFileResolver, KeyFileWriter};
+use line_keys::{delta, KeyFile, KeyFileResolver, KeyFileWriter};
 use otzaria_semantic_search::cancellation::CancellationToken;
 use otzaria_semantic_search::semantic::chunk_key::ChunkKey;
 use otzaria_semantic_search::semantic::oxv::occurrence::ALIAS_WINDOW;
@@ -214,25 +214,21 @@ fn publish(
     version: u32,
     books: &[(i64, Vec<Line>)],
     previous: Option<&str>,
-) -> update::Published {
+) -> delta::Published {
     let fresh = dir.at(&format!("{name}.fresh"));
     write(&fresh, version, books);
     let fresh = KeyFile::open(&fresh).unwrap();
     let previous = previous.map(|p| KeyFile::open(&dir.at(p)).unwrap());
-    update::publish(previous.as_ref(), &fresh, &dir.at(name)).unwrap()
+    delta::publish(previous.as_ref(), &fresh, &dir.at(name)).unwrap()
 }
 
-/// The device's download: the published file from `start` to its end.
-fn suffix(dir: &Dir, name: &str, start: u64) -> PathBuf {
-    let bytes = std::fs::read(dir.at(name)).unwrap();
-    let path = dir.at(&format!("{name}.suffix-{start}"));
-    std::fs::write(&path, &bytes[start as usize..]).unwrap();
-    path
+fn bytes(dir: &Dir, name: &str) -> Vec<u8> {
+    std::fs::read(dir.at(name)).unwrap()
 }
 
 #[test]
-fn a_device_rebuilds_any_later_release_from_one_suffix() {
-    let dir = Dir::new("suffix");
+fn a_delta_turns_one_release_into_the_next_byte_for_byte() {
+    let dir = Dir::new("delta");
     let p1 = publish(&dir, "k41", 41, &library_v1(), None);
     assert_eq!(
         (p1.unchanged, p1.changed, p1.added, p1.removed),
@@ -248,11 +244,10 @@ fn a_device_rebuilds_any_later_release_from_one_suffix() {
         (p3.unchanged, p3.changed, p3.added, p3.removed),
         (3, 1, 1, 0)
     );
-
-    let k42 = KeyFile::open(&dir.at("k42")).unwrap();
-    k42.verify().unwrap();
-    // Unchanged books keep their release and come first; book 1 changed, book 4 is new.
+    let open = |name: &str| KeyFile::open(&dir.at(name)).unwrap();
     let release = |f: &KeyFile, id| f.books()[f.find(id).unwrap()].release;
+    let k42 = open("k42");
+    k42.verify().unwrap();
     assert_eq!(
         (
             release(&k42, 1),
@@ -262,60 +257,62 @@ fn a_device_rebuilds_any_later_release_from_one_suffix() {
         ),
         (42, 41, 42, 41)
     );
-    assert_eq!(k42.suffix_start(41), p2.release_start);
-    let k43 = KeyFile::open(&dir.at("k43")).unwrap();
-    assert_eq!(release(&k43, 1), 42);
-    assert_eq!(release(&k43, 4), 43);
 
-    // One version behind, and two: one suffix each, byte for byte the published file.
-    for (old, start) in [("k42", k43.suffix_start(42)), ("k41", k43.suffix_start(41))] {
-        let s = suffix(&dir, "k43", start);
-        let chunks = update::chunk_hashes(&dir.at("k43")).unwrap();
-        let out = dir.at(&format!("rebuilt-from-{old}"));
-        let r = update::rebuild(&dir.at(old), &s, start, Some(&chunks), &out).unwrap();
-        assert_eq!(r.library_version, 43);
-        assert_eq!(
-            std::fs::read(&out).unwrap(),
-            std::fs::read(dir.at("k43")).unwrap()
-        );
-        assert_eq!(r.downloaded_bytes + 16 + r.kept_bytes, r.bytes);
-    }
-    // Starting earlier than needed works too; a suffix that leaves a gap does not.
-    let s = suffix(&dir, "k43", 16);
-    update::rebuild(&dir.at("k42"), &s, 16, None, &dir.at("full")).unwrap();
-    let late = k43.suffix_start(42) + 8;
-    let s = suffix(&dir, "k43", late);
-    assert!(update::rebuild(&dir.at("k42"), &s, late, None, &dir.at("gap")).is_err());
-    assert!(!dir.at("gap").exists() && !dir.at("gap.tmp").exists());
+    let s = delta::build(&open("k41"), &k42, &dir.at("d42")).unwrap();
+    assert_eq!((s.removed, s.added, s.changed), (1, 1, 1));
+    // Only the inserted and edited lines of book 1, and book 4, carry keys.
+    assert_eq!(s.new_lines, 3 + 2 + 3);
+    assert_eq!(s.new_windows, 2 + 1 + 4 + 3);
+    assert_eq!(s.copied_lines, 200 - 2);
+    assert_eq!(s.bytes, bytes(&dir, "d42").len() as u64);
+    assert_eq!(s.sha256, delta::sha256_of(&dir.at("d42")).unwrap());
+    assert!(s.bytes < 300, "{s:?}");
+    let a = delta::apply(&dir.at("k41"), &dir.at("d42"), &dir.at("a42")).unwrap();
+    assert_eq!(
+        (a.library_version, a.copied_books, a.rebuilt_books),
+        (42, 2, 2)
+    );
+    assert_eq!(bytes(&dir, "a42"), bytes(&dir, "k42"));
 
-    // Not onto a file that lacks what the suffix assumes, and not from damaged bytes.
-    let start = k43.suffix_start(42);
-    let s = suffix(&dir, "k43", start);
-    let other = dir.at("other");
-    write(&other, 42, &library_v3());
-    assert!(update::rebuild(&other, &s, start, None, &dir.at("bad")).is_err());
-    let mut bytes = std::fs::read(&s).unwrap();
-    bytes[3] ^= 1;
-    std::fs::write(&s, &bytes).unwrap();
-    assert!(update::rebuild(&dir.at("k42"), &s, start, None, &dir.at("bad")).is_err());
-    assert!(!dir.at("bad").exists());
+    // A chain: the applied file takes the next delta.
+    delta::build(&k42, &open("k43"), &dir.at("d43")).unwrap();
+    delta::apply(&dir.at("a42"), &dir.at("d43"), &dir.at("a43")).unwrap();
+    assert_eq!(bytes(&dir, "a43"), bytes(&dir, "k43"));
+
+    // Only between consecutive published files, and only forward.
+    assert!(delta::build(&open("k41"), &open("k43"), &dir.at("x")).is_err());
+    assert!(delta::build(&k42, &open("k41"), &dir.at("x")).is_err());
+    // An unpublished file is all new books: a valid, larger delta.
+    let fresh = KeyFile::open(&dir.at("k43.fresh")).unwrap();
+    let all = delta::build(&k42, &fresh, &dir.at("d43-fresh")).unwrap();
+    assert_eq!(all.changed + all.added, 5);
+    delta::apply(&dir.at("k42"), &dir.at("d43-fresh"), &dir.at("a43-fresh")).unwrap();
+    assert_eq!(bytes(&dir, "a43-fresh"), bytes(&dir, "k43.fresh"));
+
+    // Not onto another file, and not from a damaged delta; neither leaves a file behind.
+    assert!(delta::apply(&dir.at("k42"), &dir.at("d42"), &dir.at("bad")).is_err());
+    let mut damaged = bytes(&dir, "d42");
+    let at = damaged.len() - 40;
+    damaged[at] ^= 1;
+    std::fs::write(dir.at("d42"), &damaged).unwrap();
+    assert!(delta::apply(&dir.at("k41"), &dir.at("d42"), &dir.at("bad")).is_err());
+    assert!(!dir.at("bad").exists() && !dir.at("bad.tmp").exists());
 }
 
 #[test]
-fn an_unchanged_library_downloads_only_the_table() {
+fn an_unchanged_library_has_an_empty_delta() {
     let dir = Dir::new("same");
     publish(&dir, "a", 41, &library_v1(), None);
     let p = publish(&dir, "b", 42, &library_v1(), Some("a"));
     assert_eq!(p.unchanged, 4);
-    let b = KeyFile::open(&dir.at("b")).unwrap();
-    let start = b.suffix_start(41);
-    assert_eq!(b.len_bytes() - start, 4 * 32 + 32 + 32);
-    let s = suffix(&dir, "b", start);
-    update::rebuild(&dir.at("a"), &s, start, None, &dir.at("c")).unwrap();
-    assert_eq!(
-        std::fs::read(dir.at("c")).unwrap(),
-        std::fs::read(dir.at("b")).unwrap()
+    let (a, b) = (
+        KeyFile::open(&dir.at("a")).unwrap(),
+        KeyFile::open(&dir.at("b")).unwrap(),
     );
+    let s = delta::build(&a, &b, &dir.at("d")).unwrap();
+    assert_eq!(s.bytes, 88 + 32);
+    delta::apply(&dir.at("a"), &dir.at("d"), &dir.at("c")).unwrap();
+    assert_eq!(bytes(&dir, "c"), bytes(&dir, "b"));
 }
 
 fn resolver(dir: &Dir) -> KeyFileResolver {

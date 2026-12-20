@@ -1,8 +1,11 @@
 //! Where a search's hits are tied to the host's lines.
 //!
-//! [`resolver_for`] and [`live_keys_for`] are the one seam: the key file of the set's
-//! generation (`gen-NNNNNN/keys.olk`, S2) resolves its hits ([`line_keys::KeyFileResolver`]);
-//! a generation without one gets the engine's `NoResolver`, whose hits resolve to nothing.
+//! [`resolver_for`] and [`live_keys_for`] are the one seam: the key file of the library version
+//! a generation of the set is for (`keys/v<N>.olk`, S2) resolves its hits
+//! ([`line_keys::KeyFileResolver`]); without one, the engine's `NoResolver`, whose hits resolve
+//! to nothing. Key files are kept by library version, not inside a generation, so a compaction
+//! (a new generation of the same version) keeps its key file, and an update writes the next
+//! version's before the engine's install flips `CURRENT`.
 
 use line_keys::{KeyFile, KeyFileResolver};
 use otzaria_semantic_search::cancellation::CancellationToken;
@@ -16,16 +19,32 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-/// Where generation `generation` of the set at `vectors_dir` keeps its key file.
-pub fn key_file_path(vectors_dir: &Path, generation: u64) -> PathBuf {
-    vectors_dir
-        .join(format!("gen-{generation:06}"))
-        .join(line_keys::FILE_NAME)
+/// The set's directory of key files.
+pub fn keys_dir(vectors_dir: &Path) -> PathBuf {
+    vectors_dir.join("keys")
 }
 
-/// The key file of generation `generation`, `None` when it has none.
+/// Where the set at `vectors_dir` keeps the key file of library version `library_version`.
+pub fn key_file_path(vectors_dir: &Path, library_version: u32) -> PathBuf {
+    keys_dir(vectors_dir).join(format!("v{library_version}.olk"))
+}
+
+/// The library version generation `generation` of the set is for, from its `set.json`.
+fn library_version_of(vectors_dir: &Path, generation: u64) -> Option<u32> {
+    let set = vectors_dir
+        .join(format!("gen-{generation:06}"))
+        .join("set.json");
+    let document: serde_json::Value = serde_json::from_slice(&std::fs::read(set).ok()?).ok()?;
+    u32::try_from(document.get("library_version")?.as_u64()?).ok()
+}
+
+/// The key file of the library version generation `generation` is for, `None` when the set
+/// has none.
 pub fn key_file_for(vectors_dir: &Path, generation: u64) -> crate::Result<Option<Arc<KeyFile>>> {
-    let path = key_file_path(vectors_dir, generation);
+    let Some(version) = library_version_of(vectors_dir, generation) else {
+        return Ok(None);
+    };
+    let path = key_file_path(vectors_dir, version);
     if !path.exists() {
         return Ok(None);
     }
@@ -50,8 +69,8 @@ pub fn resolver_for(
     })
 }
 
-/// The live keys a compaction re-anchors records on: the key file of the generation `CURRENT`
-/// names; `None` (records kept as they are) without one.
+/// The live keys a compaction re-anchors records on: the key file of the library version
+/// `CURRENT` is for; `None` (records kept as they are) without one.
 pub fn live_keys_for(vectors_dir: &Path) -> crate::Result<Option<Box<dyn LiveKeySource>>> {
     let Some(info) = segment_set::info(vectors_dir)? else {
         return Ok(None);
@@ -147,11 +166,17 @@ mod tests {
     use otzaria_semantic_search::semantic::resolve::RecordRef;
 
     #[test]
-    fn a_generation_with_a_key_file_resolves_through_it() {
+    fn a_generation_whose_version_has_a_key_file_resolves_through_it() {
         let dir = std::env::temp_dir().join(format!("api-resolver-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("gen-000003")).unwrap();
-        let mut w = line_keys::KeyFileWriter::create(&key_file_path(&dir, 3), 44).unwrap();
+        std::fs::create_dir_all(keys_dir(&dir)).unwrap();
+        std::fs::write(
+            dir.join("gen-000003/set.json"),
+            r#"{"generation": 3, "library_version": 44}"#,
+        )
+        .unwrap();
+        let mut w = line_keys::KeyFileWriter::create(&key_file_path(&dir, 44), 44).unwrap();
         w.add_book(12, 44, &[1, 0, 1], &[7, 9], &[0, 0]).unwrap();
         w.finish().unwrap();
 

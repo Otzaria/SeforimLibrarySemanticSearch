@@ -14,7 +14,7 @@
 //! With `--keys`, the same pass writes the key file (`line-keys`): every book of the library
 //! by id, and every window's key by line and ordinal; with `--previous-keys`, published against
 //! the last release's file, so a book it holds unchanged keeps its place before this release's
-//! (`line_keys::update::publish`). `--keys-only` writes the key file alone.
+//! (`line_keys::delta::publish`). `--keys-only` writes the key file alone.
 //!
 //! ```text
 //! build-plan --seforim-db seforim.db --library-version 44 --model model.json --out plan \
@@ -197,19 +197,17 @@ fn write_keys(
         return Ok(());
     };
     let open = |p: &Path| line_keys::KeyFile::open(p).map_err(|e| format!("{}: {e}", p.display()));
-    let published = line_keys::update::publish(Some(&open(previous)?), &open(&fresh)?, path)
-        .map_err(|e| e.0)?;
+    let published =
+        line_keys::delta::publish(Some(&open(previous)?), &open(&fresh)?, path).map_err(|e| e.0)?;
     std::fs::remove_file(&fresh).map_err(|e| e.to_string())?;
     report_keys(path, &published.file);
     println!(
-        "  against {}: {} books unchanged, {} changed, {} added, {} removed; this release's \
-         blocks from byte {}",
+        "  against {}: {} books unchanged, {} changed, {} added, {} removed",
         previous.display(),
         published.unchanged,
         published.changed,
         published.added,
-        published.removed,
-        published.release_start
+        published.removed
     );
     Ok(())
 }

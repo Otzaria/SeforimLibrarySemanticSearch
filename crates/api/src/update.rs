@@ -40,6 +40,9 @@ pub struct IndexPackage {
     pub ivf_index: Option<IndexFile>,
     #[serde(default)]
     pub ivf_rotation: Option<IndexFile>,
+    /// The key file (a base) or the key delta from `from` (S2).
+    #[serde(default)]
+    pub keys: Option<IndexFile>,
 }
 
 /// A file of a package; `url` absolute or relative to the index.
@@ -57,6 +60,7 @@ impl IndexPackage {
             Some(&self.segment),
             self.ivf_index.as_ref(),
             self.ivf_rotation.as_ref(),
+            self.keys.as_ref(),
         ]
         .into_iter()
         .flatten()
@@ -319,6 +323,74 @@ fn download(
     Ok(done)
 }
 
+/// A key file written for an install, and whether it was not there before.
+struct Staged {
+    path: PathBuf,
+    new: bool,
+}
+
+/// Writes `keys/v<to>.olk` from a package's `keys` file: a base's key file as it is, checked
+/// whole, or a delta's key delta applied to `keys/v<from>.olk`, the result checked against
+/// the SHA-256 the delta names. The download itself was checked against the index.
+fn stage_keys(vectors_dir: &Path, package: &IndexPackage, keys: &Path) -> Result<Staged> {
+    let dir = crate::resolver::keys_dir(vectors_dir);
+    fs::create_dir_all(&dir).map_err(|e| upd(format!("cannot create {}: {e}", dir.display())))?;
+    let path = crate::resolver::key_file_path(vectors_dir, package.to);
+    let new = !path.exists();
+    let bad = |e: line_keys::Error| upd(format!("the package's key file: {e}"));
+    match package.from {
+        None => {
+            let file = line_keys::KeyFile::open(keys).map_err(bad)?;
+            file.verify().map_err(bad)?;
+            if file.library_version() != package.to {
+                return Err(upd(format!(
+                    "the package's key file is for library {}, not {}",
+                    file.library_version(),
+                    package.to
+                )));
+            }
+            drop(file);
+            fs::rename(keys, &path)
+                .or_else(|_| fs::copy(keys, &path).map(drop))
+                .map_err(|e| upd(format!("cannot write {}: {e}", path.display())))?;
+        }
+        Some(from) => {
+            let old = crate::resolver::key_file_path(vectors_dir, from);
+            if !old.exists() {
+                return Err(upd(format!(
+                    "no key file for library {from} to apply the key delta to; install a base"
+                )));
+            }
+            let applied = line_keys::delta::apply(&old, keys, &path).map_err(bad)?;
+            if applied.library_version != package.to {
+                let _ = fs::remove_file(&path);
+                return Err(upd(format!(
+                    "the package's key delta reaches library {}, not {}",
+                    applied.library_version, package.to
+                )));
+            }
+        }
+    }
+    Ok(Staged { path, new })
+}
+
+/// Removes the key files of every library version but `keep`.
+fn prune_keys(vectors_dir: &Path, keep: &[Option<u32>]) {
+    let keep: Vec<PathBuf> = keep
+        .iter()
+        .flatten()
+        .map(|&v| crate::resolver::key_file_path(vectors_dir, v))
+        .collect();
+    let Ok(entries) = fs::read_dir(crate::resolver::keys_dir(vectors_dir)) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if !keep.contains(&entry.path()) {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+}
+
 /// One whole check: index, plan, downloads, installs. Progress and cancel are shared with
 /// the caller.
 pub fn check_for_updates(
@@ -366,11 +438,18 @@ pub fn check_for_updates(
         let segment = get(&package.segment)?;
         let ivf_index = package.ivf_index.as_ref().map(&mut get).transpose()?;
         let ivf_rotation = package.ivf_rotation.as_ref().map(&mut get).transpose()?;
+        let keys = package.keys.as_ref().map(&mut get).transpose()?;
         if cancel.is_cancelled() {
             return Err(Error::Cancelled);
         }
         set(&|p| p.phase = UpdatePhase::Install);
-        let report = install(&InstallFiles {
+        // The key file of the version the package reaches, written before the install flips
+        // `CURRENT`, and taken back if the install fails.
+        let staged = keys
+            .as_deref()
+            .map(|keys| stage_keys(&request.vectors_dir, package, keys))
+            .transpose()?;
+        let installed = install(&InstallFiles {
             vectors_dir: &request.vectors_dir,
             model_path: &request.model_path,
             model_json: request.model_json.as_deref(),
@@ -380,9 +459,21 @@ pub fn check_for_updates(
             published_sha256: Some(package.manifest.sha256.to_ascii_lowercase()),
             ivf_index: ivf_index.as_deref(),
             ivf_rotation: ivf_rotation.as_deref(),
-        })?;
+        });
+        let report = match installed {
+            Ok(report) => report,
+            Err(error) => {
+                if let Some(Staged { path, new: true }) = &staged {
+                    let _ = fs::remove_file(path);
+                }
+                return Err(error);
+            }
+        };
+        if staged.is_some() {
+            prune_keys(&request.vectors_dir, &[Some(package.to), version]);
+        }
         // The install took the segment (and the IVF files); the rest is ours to remove.
-        for leftover in [Some(manifest), ivf_index, ivf_rotation]
+        for leftover in [Some(manifest), ivf_index, ivf_rotation, keys]
             .into_iter()
             .flatten()
         {
