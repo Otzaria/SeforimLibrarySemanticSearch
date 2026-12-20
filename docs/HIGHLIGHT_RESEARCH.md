@@ -1,0 +1,136 @@
+# Semantic-result highlighting: how professional systems do it, and what Otzaria should do
+
+Date: 2026-12-20. Read-only research; no repository was changed.
+Convention: every factual claim carries a URL. Lines marked **[inference]** are my own reasoning, not a source's.
+
+---
+
+## 1. Findings per system
+
+### OpenSearch (neural search, "semantic" highlighter)
+- **What:** whole sentences; matching sentences wrapped in `<em>`. https://opensearch.org/blog/introducing-semantic-highlighting-in-opensearch/
+- **How:** a BERT-based cross-encoder (query + document encoded together), trained as a sentence-level classifier for extractive QA. https://opensearch.org/blog/introducing-semantic-highlighting-in-opensearch/ — Model card: ~0.1B params; tokens mean-pooled per sentence, then a linear head gives a relevance probability per sentence; threshold 0.5 with a backoff (alpha 0.05) that forces at least one sentence; input clamped to 512 tokens, longer docs split with stride 128; the document is pre-split into words tagged with sentence IDs. https://huggingface.co/opensearch-project/opensearch-semantic-highlighter-v1
+- **Cost:** P50 latency, semantic search alone vs with highlighting: k=1 21 ms vs 38 ms; k=10 26 ms vs 180 ms; k=50 24 ms vs 806 ms. Local CPU k=1 180 ms vs remote GPU 40 ms. Accuracy on MultiSpanQA: P 66.4 / R 79.2 / F1 72.2; may drop out of domain. https://opensearch.org/blog/introducing-semantic-highlighting-in-opensearch/ — Out-of-domain F1 reported ~0.46 by a competitor. https://milvus.io/blog/zilliz-trained-and-open-sourced-bilingual-semantic-highlighting-model-for-production-ai.md
+- **Batching:** 3.3 cut inference calls from N per query to 1; e.g. short docs k=50, 8 clients: 3,162 ms -> 219 ms; long docs k=10, 1 client: 209 -> 123 ms (remote models only). https://opensearch.org/blog/batch-processing-semantic-highlighting-in-opensearch-3-3
+- **Where:** server (in-cluster CPU or remote GPU endpoint). https://opensearch.org/blog/introducing-semantic-highlighting-in-opensearch/
+
+### Milvus / Zilliz ("Semantic Highlighter")
+- **What:** highlighted fragments plus confidence scores in a separate `highlight` field, on top-K hits only; does not change ranking; a `threshold` drops low-confidence highlights. https://milvus.io/api-reference/pymilvus/v2.6.x/MilvusClient/Highlighter/SemanticHighlighter.md , https://docs.zilliz.com/reference/python/python/Highlighter-SemanticHighlighter
+- **How:** hosted model `zilliz/semantic-highlight-bilingual-v1` (EN/ZH), built on a BGE-M3 reranker (0.6B params, 8,192-token context), trained on >1M LLM-labelled samples; example output is per-sentence scores. https://milvus.io/blog/zilliz-trained-and-open-sourced-bilingual-semantic-highlighting-model-for-production-ai.md
+- **Cost:** no measured latency published (goal stated only). Same source.
+- **Where:** server (Zilliz Cloud model deployment). https://docs.zilliz.com/reference/python/python/Highlighter-SemanticHighlighter
+
+### Azure AI Search (semantic captions and highlights)
+- **What:** a caption = verbatim passage (often <200 words) with highlighted key phrases inside it (`<em>` default); optional extractive answers. https://learn.microsoft.com/en-us/azure/search/semantic-search-overview , https://learn.microsoft.com/en-us/azure/search/semantic-how-to-query-request
+- **How:** top 50 results only; a summarization step builds a ≤2,048-token summary string per doc from configured fields, then machine-reading-comprehension models pick passages; models adapted from Bing; no generation. https://learn.microsoft.com/en-us/azure/search/semantic-search-overview
+- **Cost:** premium, billed per query; ~10 concurrent semantic queries per replica, throttled beyond. https://learn.microsoft.com/en-us/azure/search/semantic-how-to-query-request
+- **Where:** server (Microsoft-hosted models). https://learn.microsoft.com/en-us/azure/search/semantic-search-overview
+
+### Google Vertex AI Search
+- **What:** snippets (short, with `<b>` hit highlighting), extractive answers (0–5 per result, verbatim paragraph/table/list), extractive segments (0–10, longer, optional score −1..1, up to 3 neighbours each side). https://docs.cloud.google.com/generative-ai-app-builder/docs/snippets
+- **How:** not documented beyond "verbatim". Same source.
+- **Cost:** scores and adjacent segments "can increase latency"; some features Enterprise-only. Same source.
+- **Where:** server.
+
+### Cohere Rerank 5 ("Context Focus" / `relevant_spans`)
+- **What:** character spans `[start, end)` in Unicode code points plus a score per span, per document, in the same rerank call; `threshold` and `max_spans`; omitted when nothing passes. https://docs.cohere.com/reference/rerank , https://docs.cohere.com/v2/docs/rerank
+- **How:** cross-encoder reranker (`rerank-v5.0-pro` / `-fast`), 100+ languages. https://docs.cohere.com/v2/docs/rerank
+- **Cost:** no separate cost/latency documented. Same source.
+- **Where:** server (API).
+- Note the output contract: offsets + score, not HTML. This is the same shape as our candidate `highlights(...)`.
+
+### Naver Provence / XProvence (context pruning = sentence highlighting)
+- **What:** per-sentence keep/drop. **How:** cross-encoder reranker with an extra token-level head; labels are sentences mapped to tokens; a sentence is dropped if most of its tokens are predicted 0; the rerank score and the mask come from one forward pass ("zero-cost" inside reranking). Provence: DeBERTa-v3, 0.4B. https://huggingface.co/blog/nadiinchi/provence
+- XProvence: BGE-M3 base, 568M params, trained on 16 languages; **Hebrew is not among them** (claimed 100+ via transfer); licence CC BY-NC-ND (non-commercial). https://huggingface.co/naver/xprovence-reranker-bgem3-v2 , https://arxiv.org/abs/2601.18886
+- **Where:** server (RAG pipelines).
+
+### Lucene-based commercial engine (`semantic_text` + semantic highlighter)
+- **What:** the most relevant stored fragments (chunks) of a `semantic_text` field, ordered by score with `"order": "score"` and `number_of_fragments`. (the vendor's documentation)
+- **How:** "based on their semantic similarity to the query" (same highlighting page). The docs do not say whether stored chunk embeddings are reused; **[inference]** since chunks are embedded at index time, chunk-level selection by stored vectors is the natural design — chunk-level, not sentence/word-level.
+- **Where:** server.
+
+### Vespa
+- **Lexical:** dynamic snippets and bolding are built "based on the query keywords" (juniper). https://docs.vespa.ai/en/querying/document-summaries.html
+- **Semantic, chunk level:** `select-elements-by` returns only the best-scoring array elements (chunks) chosen by a rank function, e.g. `top(3, chunk_scores)` over per-chunk closeness/elementwise BM25; `closest(field)` returns the label of the closest chunk. Uses stored chunk embeddings, no extra inference. https://docs.vespa.ai/en/working-with-chunks.html , https://blog.vespa.ai/vespa-newsletter-june-2025/
+- **Semantic, token level (ColBERT):** MaxSim is explainable; a demo with a small quantized ColBERT model "runs entirely in the browser" and highlights the words contributing most to MaxSim; doc vectors binarized (128 dims -> 16 bytes per token, 32x smaller). https://blog.vespa.ai/announcing-colbert-embedder-in-vespa/ — Long-context ColBERT exposes a per-context-window MaxSim as a match feature. https://blog.vespa.ai/announcing-long-context-colbert-in-vespa/ , https://pyvespa.readthedocs.io/en/stable/examples/colbert_standalone_long_context_Vespa-cloud.html
+- **Where:** server (chunks); browser/client (ColBERT demo).
+
+### Weaviate
+- No highlighting/snippet feature found in its docs; `autocut` only truncates the result list at score jumps. https://docs.weaviate.io/weaviate/api/graphql/additional-operators
+- Older `qna-transformers` module returned one extractive answer with `startPosition`/`endPosition` character offsets, computed by best-effort case-insensitive string matching, "not guaranteed". https://docs.weaviate.io/weaviate/modules/qna-transformers
+- **Where:** server.
+
+### Qdrant
+- No highlighting feature found; it returns payloads, and users build highlighting on the client (e.g. an app issue asking for match highlights over Qdrant chunks). https://github.com/engram-app/Engram/issues/612 , https://github.com/qdrant/qdrant/issues/2955
+- Its multi-vector course computes per-token MaxSim contributions client-side in NumPy for ColPali heatmaps. https://qdrant.tech/course/multi-vector-search/module-2/visual-interpretability/
+
+### Pinecone
+- No highlighting feature found; search returns IDs, scores and requested fields; rerank is a second pass producing scores. https://docs.pinecone.io/guides/search/rerank-results — **[inference]** highlighting is left to the application.
+
+### Late interaction (ColBERT) in general
+- Per query token, the max-similar document token is what counts toward the score; heatmaps show which tokens drive a match. Caveats: special/marker tokens and stop words show structural, not content, matches; ColBERT is "not a complete answer" to explainability; example model English-only. https://jina.ai/news/ai-explainability-made-easy-how-late-interaction-makes-jina-colbert-transparent/
+- **Cost [inference]:** needs a second (multi-vector) model or per-token document vectors; for on-device that is an extra model download, or token vectors stored per line (far bigger than one 256-dim vector).
+
+### Research on snippet sentence selection (bi-encoder vs cross-encoder)
+- DeepQSE (EMNLP 2022): P@1 English — Poly-Encoder (bi-encoder) 64.45; DeepQSE (cross-encoder) 77.05; two-stage Efficient-DeepQSE 77.03. Latency: 31.91 ms vs 3.09 ms (Poly-Encoder 0.19 ms). Stage 1 uses sentence representations **computed offline and cached**, only the query is encoded at query time; top K=20 go to a cross-encoder stage. https://ar5iv.labs.arxiv.org/html/2210.08809
+- Implication **[inference]:** a bi-encoder clause pick (what Otzaria does) is the cheaper, ~10–13 point weaker class in this benchmark; quality gains come from a cross-encoder stage, not from tuning the bi-encoder.
+
+### Token-importance by perturbation (txtai `explain`)
+- Runs the similarity query and scores each token's contribution; console has `.highlight`. https://dev.to/neuml/model-explainability-2998 , https://medium.com/neuml/insights-from-the-txtai-console-d307c28e149e — **[inference]** removal-based attribution costs ~one inference per token: far more than our 6 clause inferences.
+
+### Late chunking (one pass, pooled per span)
+- Embed the whole text once, then mean-pool token outputs per chunk; works with mean-pooling models without training. https://arxiv.org/abs/2409.04701 , https://github.com/jina-ai/late-chunking
+- Applicability **[inference, from our code]:** Daas-P256 is loaded with `Pooling::InGraph` and a `sentence_embedding` output (`otzaria-semantic-search/src/semantic/embedding.rs`), so token states are not exposed; this needs a new ONNX export. Not a simple change.
+
+### On-device / mobile
+- The only on-device semantic highlighting found is Vespa's in-browser ColBERT demo. https://blog.vespa.ai/announcing-colbert-embedder-in-vespa/ — Every production sentence-level highlighter above runs server-side with 0.1B–0.6B cross-encoders. No Hebrew sentence-highlighter model was found (OpenSearch: English training; Zilliz: EN/ZH; XProvence: 16 languages without Hebrew). Sources above.
+
+---
+
+## 2. How today's Otzaria approach compares
+
+Today (`otzaria_search_engine/rust/src/semantic_highlight.rs` and `api/search_engine.rs`): split long lines into clauses (4–20 words, 14-word windows step 10), preselect ≤6 clauses (first + highest word overlap), embed each with Daas-P256, mark the cosine-nearest, widen ≤3 words to include query words, emit HTML with `<mark>`. Only visible lines. Verified in code: `embed_passages` calls `runtime.embed_one` in a loop although `embed_batch` exists (`otzaria-semantic-search/src/semantic/engine.rs:722`, `embedding.rs:382`).
+
+**In line with practice:**
+- Unit = sentence/clause span inside the hit: same unit as OpenSearch, Milvus, Provence, Azure captions (all sentence/passage level, not word level).
+- Two-stage cheap-then-model selection = the DeepQSE / Efficient-DeepQSE pattern (cheap preselect, then model on few candidates).
+- Highlight only top/visible hits = OpenSearch/Milvus/Azure (top-K only).
+- Lazy, cached, bounded per call = the cost discipline everyone applies.
+
+**Better than practice for our constraints:**
+- Runs on device with the already-loaded 256-dim model: zero extra download, Hebrew-capable by construction. No public sentence highlighter supports Hebrew or fits a weak phone (0.1B–0.6B cross-encoders, 40–180 ms per hit even on server CPU/GPU).
+- Query-word widening adds a lexical cue the pure semantic highlighters lack (Azure and Vertex do mix phrase/term bolding with semantic captions).
+
+**Worse than practice:**
+- Quality class: bi-encoder clause pick, the class DeepQSE measured ~13 P@1 points under a cross-encoder. Accepted trade-off on device.
+- **No abstain / threshold:** always marks the nearest clause. Milvus (`threshold`), OpenSearch (0.5 + backoff), Cohere (`threshold`, span omitted) all return "nothing" when weak.
+- **Engine emits HTML:** every API surveyed for spans returns offsets + score (Cohere: code-point offsets; Weaviate: character offsets; Milvus: fragments + scores). HTML belongs to the app.
+- **One inference per clause, sequential:** OpenSearch's move from N calls to 1 is its largest measured win.
+
+---
+
+## 3. Recommendation (clear-gain items only)
+
+**Keep the method; move it behind the engine function.** No surveyed alternative gives a clear gain on weak devices:
+- Cross-encoder / Provence-style: no Hebrew model, 0.1–0.6B params, needs a second model on device: rejected.
+- ColBERT token MaxSim: second model or huge per-token storage: rejected.
+- Precomputed clause vectors shipped from the server (the DeepQSE stage-1 trick): **[inference]** with ~4 clauses per long line at 256 bytes (int8) each, storage grows several times beyond the one-vector-per-window index: rejected for downloads.
+- Late chunking: needs a new ONNX export exposing token states: not simple; maybe later.
+
+**Concrete shape (each item has a cited precedent):**
+1. `highlights(query_vector, query_terms, [(line_text, window)]) -> Vec<Option<(start, end, score)>>` in the engine; the app applies `<mark>`. Pass the query vector the search already computed (no re-embedding). Precedent: Cohere `relevant_spans` (start/end/score), Milvus fragments+scores.
+   - **Pin the offset unit in the API.** Rust slices are UTF-8 bytes; Dart strings index UTF-16 units; Cohere specifies Unicode code points. Hebrew letters are 2 bytes in UTF-8 and niqqud are combining marks **[inference]**: return UTF-16 offsets (or chars) and test with niqqud and cantillation, or the marks will land mid-letter.
+2. **Abstain with `None`** when the best clause is not clearly better: e.g. `best_cos - second_cos < margin` or `best_cos < floor`. Precedent: Milvus/OpenSearch/Cohere thresholds. Gain: no misleading mark on lines where the match is diffuse. Cost: zero.
+3. **One batched inference per call** (all chosen clauses of all visible lines -> `embed_batch`, padded to a similar length since clauses are 4–20 words). Precedent: OpenSearch batch, 209 -> 123 ms at k=10 on long docs, much more at k=50. Gain on weak CPUs **[inference]:** fewer session runs and better SIMD use; must be measured on the weakest device (padding waste is small because clause lengths are bounded).
+
+Nothing else is recommended.
+
+---
+
+## 4. Open questions to measure
+1. Batched vs sequential clause embedding: ms per screen of hits (e.g. 10 visible long lines × ≤6 clauses) on the weakest laptop and phone; check padding overhead.
+2. Abstain threshold: on a small labelled Hebrew set (query, line, correct clause), choose margin/floor; report how often the top clause is right, and how often `None` would have been better.
+3. Preselection recall: how often the clause chosen with all clauses embedded falls outside the 6 preselected (justifies or retunes the cap of 6).
+4. Win rate vs trivial baselines: a lexical-overlap-only pick and "first clause" — if the model pick does not beat them clearly on the labelled set, the inference is not earning its cost.
+5. Offset correctness: round-trip tests of returned offsets in Dart on lines with niqqud, cantillation, parentheses and dashes.
+6. (Optional, later) late chunking: if a model export with token outputs is ever produced, compare one pass per line vs ≤6 clause passes on quality and ms.
