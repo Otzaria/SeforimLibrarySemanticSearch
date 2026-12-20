@@ -18,7 +18,8 @@ use std::sync::{Arc, Mutex};
 pub const INDEX_FORMAT: &str = "otzaria-vectors-index";
 pub const INDEX_FORMAT_VERSION: u32 = 1;
 
-/// The release index the server publishes beside its packages.
+/// The release index the server publishes beside its packages ([`crate::release_index`]
+/// writes it).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ReleaseIndex {
     pub format: String,
@@ -30,24 +31,38 @@ pub struct ReleaseIndex {
 /// One package: a base (`from` absent) or a delta from `from`, both reaching `to`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct IndexPackage {
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub from: Option<u32>,
     pub to: u32,
-    /// `release.json`; its SHA-256 is the published manifest digest.
+    /// The release manifest; its SHA-256 is the published manifest digest.
     pub manifest: IndexFile,
     pub segment: IndexFile,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ivf_index: Option<IndexFile>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ivf_rotation: Option<IndexFile>,
     /// The key file (a base) or the key delta from `from` (S2).
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub keys: Option<IndexFile>,
 }
 
-/// A file of a package; `url` absolute or relative to the index.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// A file of a package as downloaded: at `url`, or the concatenation of `parts` in order
+/// (a host's per-file size limit); `size` and `sha256` are of the whole download, before
+/// `compression` (`zstd`) is undone. URLs are absolute or relative to the index.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct IndexFile {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub url: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub parts: Vec<IndexPart>,
+    pub size: u64,
+    pub sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compression: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IndexPart {
     pub url: String,
     pub size: u64,
     pub sha256: String,
@@ -132,53 +147,98 @@ pub struct UpdateOutcome {
     pub downloaded_bytes: u64,
 }
 
-/// The cheapest packages (by bytes) from `current` to `latest`: a base from anywhere, a delta
-/// only from its own `from`. Empty when already there; `None` when unreachable.
+/// The longest chain of deltas taken instead of a base, and its largest share of the base's
+/// bytes; as Otzaria's own updater (`kSemanticDeltaChainLimits`).
+pub const MAX_DELTA_STEPS: usize = 8;
+pub const MAX_DELTA_SHARE: (u64, u64) = (1, 2);
+
+/// What to download from `current` to `latest`: the cheapest chain of deltas from `current`
+/// when it is at most [`MAX_DELTA_STEPS`] long and [`MAX_DELTA_SHARE`] of the cheapest base
+/// (with the deltas after it), else that base. Empty when already there; `None` when
+/// unreachable.
 pub fn plan(index: &ReleaseIndex, current: Option<u32>) -> Option<Vec<IndexPackage>> {
     if current.is_some_and(|v| v >= index.latest) {
         return Some(Vec::new());
     }
-    // Dijkstra over library versions; tiny graphs.
-    let mut best: BTreeMap<Option<u32>, (u64, Vec<usize>)> = BTreeMap::new();
-    best.insert(current, (0, Vec::new()));
-    let mut done: Vec<Option<u32>> = Vec::new();
-    loop {
-        let (&state, (cost, path)) = best
-            .iter()
-            .filter(|(s, _)| !done.contains(s))
-            .min_by_key(|(_, (cost, _))| *cost)
-            .map(|(s, v)| (s, v.clone()))?;
-        if state == Some(index.latest) {
-            return Some(path.iter().map(|&i| index.packages[i].clone()).collect());
-        }
-        done.push(state);
-        for (i, package) in index.packages.iter().enumerate() {
-            let applies = match package.from {
-                None => true,
-                Some(from) => state == Some(from),
-            };
-            if !applies || state.is_some_and(|s| package.to <= s) {
-                continue;
-            }
-            let next = Some(package.to);
-            let total = cost + package.bytes();
-            if best.get(&next).is_none_or(|(c, _)| total < *c) {
-                let mut p = path.clone();
-                p.push(i);
-                best.insert(next, (total, p));
-            }
-        }
-    }
+    let base = index
+        .packages
+        .iter()
+        .enumerate()
+        .filter(|(_, p)| p.from.is_none() && current.is_none_or(|v| p.to > v))
+        .filter_map(|(i, p)| {
+            let (cost, mut path) = delta_chain(index, p.to, usize::MAX)?;
+            path.insert(0, i);
+            Some((cost + p.bytes(), path))
+        })
+        .min_by_key(|(cost, _)| *cost);
+    let deltas = current.and_then(|v| delta_chain(index, v, MAX_DELTA_STEPS));
+    let (num, den) = MAX_DELTA_SHARE;
+    let path = match (deltas, base) {
+        (Some(d), Some(b)) if d.0 * den <= b.0 * num => d.1,
+        (Some(d), None) => d.1,
+        (_, Some(b)) => b.1,
+        (None, None) => return None,
+    };
+    Some(path.iter().map(|&i| index.packages[i].clone()).collect())
 }
 
+/// The cheapest chain of at most `max_steps` deltas from `from` to `latest`: its bytes and
+/// the packages' places in the index.
+pub(crate) fn delta_chain(
+    index: &ReleaseIndex,
+    from: u32,
+    max_steps: usize,
+) -> Option<(u64, Vec<usize>)> {
+    // Bellman-Ford by steps; tiny graphs.
+    let mut best: BTreeMap<u32, (u64, Vec<usize>)> = BTreeMap::from([(from, (0, Vec::new()))]);
+    for _ in 0..max_steps.min(index.packages.len()) {
+        let mut next = best.clone();
+        for (&at, (cost, path)) in &best {
+            for (i, p) in index.packages.iter().enumerate() {
+                if p.from != Some(at) || p.to <= at {
+                    continue;
+                }
+                let total = cost + p.bytes();
+                if next.get(&p.to).is_none_or(|(c, _)| total < *c) {
+                    let mut path = path.clone();
+                    path.push(i);
+                    next.insert(p.to, (total, path));
+                }
+            }
+        }
+        if next == best {
+            break;
+        }
+        best = next;
+    }
+    best.remove(&index.latest)
+}
+
+/// `url` against the index's own URL; `..` steps up from the index's directory, so a package
+/// may name a file of a sibling release (`../<tag>/<asset>`).
 fn resolve_url(index_url: &str, url: &str) -> String {
     if url.contains("://") {
         return url.to_string();
     }
-    match index_url.rfind('/') {
-        Some(at) => format!("{}/{}", &index_url[..at], url.trim_start_matches('/')),
-        None => url.to_string(),
+    let Some(at) = index_url.rfind('/') else {
+        return url.to_string();
+    };
+    let mut base = &index_url[..at];
+    let mut rest = url.trim_start_matches('/');
+    loop {
+        if let Some(r) = rest.strip_prefix("./") {
+            rest = r;
+        } else if let Some(r) = rest.strip_prefix("../") {
+            rest = r;
+            match base.rfind('/') {
+                Some(up) if !base[..up].ends_with('/') => base = &base[..up],
+                _ => {}
+            }
+        } else {
+            break;
+        }
     }
+    format!("{base}/{rest}")
 }
 
 fn file_path(url: &str) -> Option<PathBuf> {
@@ -283,18 +343,23 @@ fn sha256_of(path: &Path) -> Result<String> {
         .collect())
 }
 
-/// A verified copy of `file` in `incoming`, downloaded or resumed as needed.
-fn download(
+fn checked_sha(sha256: &str, url: &str) -> Result<String> {
+    let sha = sha256.to_ascii_lowercase();
+    if sha.len() != 64 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(upd(format!("the index gives {url} a bad SHA-256")));
+    }
+    Ok(sha)
+}
+
+/// A verified copy of the file at `url` in `incoming`, downloaded or resumed as needed.
+fn fetch_verified(
     index_url: &str,
-    file: &IndexFile,
+    file: &IndexPart,
     incoming: &Path,
     progress: &Mutex<Progress>,
     cancel: &CancellationToken,
 ) -> Result<PathBuf> {
-    let sha = file.sha256.to_ascii_lowercase();
-    if sha.len() != 64 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Err(upd(format!("the index gives {} a bad SHA-256", file.url)));
-    }
+    let sha = checked_sha(&file.sha256, &file.url)?;
     let done = incoming.join(format!("dl-{sha}"));
     let part = incoming.join(format!("dl-{sha}.part"));
     let add = |n: u64| {
@@ -321,6 +386,144 @@ fn download(
     }
     fs::rename(&part, &done).map_err(upd)?;
     Ok(done)
+}
+
+/// What `file` stands for in `incoming`: downloaded (each part on its own, resumable), joined,
+/// checked against the whole file's SHA-256, and decompressed.
+fn download(
+    index_url: &str,
+    file: &IndexFile,
+    incoming: &Path,
+    progress: &Mutex<Progress>,
+    cancel: &CancellationToken,
+) -> Result<PathBuf> {
+    let whole = IndexPart {
+        url: file.url.clone(),
+        size: file.size,
+        sha256: file.sha256.clone(),
+    };
+    let zstd = match file.compression.as_deref() {
+        None => false,
+        Some("zstd") => true,
+        Some(other) => {
+            return Err(upd(format!(
+                "{} is compressed with {other}, which this build does not read",
+                file.url
+            )))
+        }
+    };
+    if file.parts.is_empty() && !zstd {
+        return fetch_verified(index_url, &whole, incoming, progress, cancel);
+    }
+    let sha = checked_sha(&file.sha256, &file.url)?;
+    let out = incoming.join(format!("dl-{sha}.out"));
+    if out.exists() {
+        progress
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .bytes_done += file.size;
+        return Ok(out);
+    }
+    let pieces = if file.parts.is_empty() {
+        vec![fetch_verified(
+            index_url, &whole, incoming, progress, cancel,
+        )?]
+    } else {
+        file.parts
+            .iter()
+            .map(|part| fetch_verified(index_url, part, incoming, progress, cancel))
+            .collect::<Result<Vec<_>>>()?
+    };
+    join(&pieces, &sha, zstd, &out, cancel)?;
+    for piece in pieces {
+        let _ = fs::remove_file(piece);
+    }
+    Ok(out)
+}
+
+/// Hashes what passes through it.
+struct Hashing<R> {
+    inner: R,
+    hasher: Sha256,
+}
+
+impl<R: Read> Read for Hashing<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        self.hasher.update(&buf[..n]);
+        Ok(n)
+    }
+}
+
+/// `pieces` in order into `out`, decompressed when `zstd`; kept only when their SHA-256 is
+/// `sha`.
+fn join(
+    pieces: &[PathBuf],
+    sha: &str,
+    zstd: bool,
+    out: &Path,
+    cancel: &CancellationToken,
+) -> Result<()> {
+    let mut chained: Box<dyn Read> = Box::new(std::io::empty());
+    for piece in pieces {
+        chained = Box::new(chained.chain(File::open(piece).map_err(upd)?));
+    }
+    let mut source = Hashing {
+        inner: chained,
+        hasher: Sha256::new(),
+    };
+    let partial = out.with_extension("out.part");
+    let mut sink = File::create(&partial).map_err(upd)?;
+    let copy = |from: &mut dyn Read, to: &mut File| -> Result<()> {
+        let mut buf = vec![0u8; 1 << 20];
+        loop {
+            if cancel.is_cancelled() {
+                return Err(Error::Cancelled);
+            }
+            let n = from
+                .read(&mut buf)
+                .map_err(|e| upd(format!("{}: {e}", out.display())))?;
+            if n == 0 {
+                return Ok(());
+            }
+            to.write_all(&buf[..n]).map_err(upd)?;
+        }
+    };
+    let copied = if zstd {
+        zstd::stream::read::Decoder::new(&mut source)
+            .map_err(upd)
+            .and_then(|mut decoder| {
+                copy(&mut decoder, &mut sink)?;
+                // Whatever follows the last frame still counts towards the digest.
+                std::io::copy(&mut decoder.finish(), &mut std::io::sink()).map_err(upd)?;
+                Ok(())
+            })
+    } else {
+        copy(&mut source, &mut sink)
+    };
+    let actual: String = source
+        .hasher
+        .finalize()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let checked = copied.and_then(|()| {
+        if actual == sha {
+            Ok(())
+        } else {
+            Err(upd(format!(
+                "{} downloaded whole has SHA-256 {actual}, the index says {sha}",
+                out.display()
+            )))
+        }
+    });
+    let kept = checked
+        .and_then(|()| sink.sync_all().map_err(upd))
+        .and_then(|()| fs::rename(&partial, out).map_err(upd));
+    if kept.is_err() {
+        let _ = fs::remove_file(&partial);
+    }
+    kept
 }
 
 /// A key file written for an install, and whether it was not there before.
@@ -577,6 +780,26 @@ impl Drop for Update {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn urls_resolve_against_the_index() {
+        let index = "https://github.com/o/r/releases/download/vectors-index/index.json";
+        let resolve = |url| super::resolve_url(index, url);
+        assert_eq!(
+            resolve("../v44/a.oxv.zst"),
+            "https://github.com/o/r/releases/download/v44/a.oxv.zst"
+        );
+        assert_eq!(
+            resolve("a.json"),
+            "https://github.com/o/r/releases/download/vectors-index/a.json"
+        );
+        assert_eq!(resolve("https://x/y"), "https://x/y");
+        assert_eq!(resolve("../../../../../../a"), "https://github.com/a");
+        assert_eq!(
+            super::resolve_url("file:///mirror/idx/index.json", "../v44/a"),
+            "file:///mirror/v44/a"
+        );
+    }
+
     /// A TLS handshake starts (and fails on a closed connection) instead of panicking for want
     /// of a crypto provider.
     #[test]

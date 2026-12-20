@@ -712,15 +712,18 @@ impl OfficialSemanticIndex {
             return Ok(Vec::new());
         }
         cancel.checkpoint()?;
+        let inputs: Vec<String> = texts
+            .iter()
+            .map(|text| {
+                self.text_recipe
+                    .passage_text(&self.normalization.apply(text))
+                    .into_owned()
+            })
+            .collect();
+        let inputs: Vec<&str> = inputs.iter().map(String::as_str).collect();
         let embed = |runtime: &EmbeddingRuntime| {
-            let mut vectors = Vec::with_capacity(texts.len());
-            for text in texts {
-                cancel.checkpoint()?;
-                let normalized = self.normalization.apply(text);
-                let input = self.text_recipe.passage_text(&normalized);
-                vectors.push(runtime.embed_one(&input)?);
-            }
-            Ok(vectors)
+            cancel.checkpoint()?;
+            Ok(runtime.embed_batch(&inputs)?)
         };
         match &self.passage {
             Some(passage) => passage.with_runtime(cancel, embed),

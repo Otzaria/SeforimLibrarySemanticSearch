@@ -50,9 +50,8 @@ fn errors_name_the_problem() {
 
 fn package(from: Option<u32>, to: u32, size: u64) -> IndexPackage {
     let file = |size| IndexFile {
-        url: String::new(),
         size,
-        sha256: String::new(),
+        ..IndexFile::default()
     };
     IndexPackage {
         from,
@@ -303,7 +302,7 @@ mod with_a_set {
         // The server publishes v31; the open engine moves to it on reload.
         let out = fixture.index.parent().unwrap();
         fixture::release(out, &fixture.model_path, 31, &fixture::LINES[1..]);
-        fixture::index(out, 31, &[(None, 30), (None, 31)]);
+        fixture::index(out, 31, &[(None, 31)]);
         let newer = Engine::check_for_updates(check).wait().unwrap();
         assert_eq!((newer.from, newer.to), (Some(30), Some(31)));
         assert_eq!(engine.library_version().unwrap(), 30);
@@ -392,6 +391,41 @@ mod with_a_set {
         let like_two = similar(Some(vec![2]));
         assert_eq!(like_two.hits.len(), 2);
         assert!(like_two.hits.iter().all(|h| h.book_id == 2));
+    }
+
+    #[test]
+    fn highlights_point_at_the_clause_nearest_the_query() {
+        let scratch = Scratch::new("highlights");
+        let fixture = fixture::write(&scratch.0.join("fixture"));
+        let vectors = scratch.0.join("vectors");
+        Engine::check_for_updates(update_request(&vectors, &fixture, file_url(&fixture.index)))
+            .wait()
+            .unwrap();
+        let engine = open(&vectors, &fixture).unwrap();
+        // The fixture's normalization keeps points, which the query's strips: plain text here.
+        let line = "אמר רבי יוחנן הלכה כרבי מאיר׃ ואמר רבי אלעזר בן עזריה בשמו \
+                    (כדאיתא בברכות דף ב) ועוד אמרו חכמים זכרונם לברכה – שכל המקיים";
+        let clause = "ועוד אמרו חכמים זכרונם לברכה – שכל המקיים";
+        let query = "ועוד אמרו חכמים זכרונם לברכה";
+        let texts = vec![line.to_string(), fixture::LINES[0].1.to_string()];
+        let found = engine
+            .highlights(&HighlightRequest::new(query, texts.clone()))
+            .unwrap();
+        let span = found[0].expect("a clear clause");
+        let units: Vec<u16> = line.encode_utf16().collect();
+        assert_eq!(
+            String::from_utf16(&units[span.start..span.end]).unwrap(),
+            clause
+        );
+        assert!(span.score >= HIGHLIGHT_MIN_SCORE);
+        assert_eq!(found[1], None, "a short line");
+
+        let vector = engine.embed(&[query], false).unwrap().remove(0);
+        let by_vector = HighlightRequest {
+            query_vector: Some(vector),
+            ..HighlightRequest::new(query, texts)
+        };
+        assert_eq!(engine.highlights(&by_vector).unwrap(), found);
     }
 
     #[test]
@@ -613,7 +647,7 @@ mod with_a_set {
         installs_nothing("SHA-256");
 
         // The index vouches for the file, but the key delta inside is damaged.
-        let path = out.join("release-v31").join(line_keys::DELTA_FILE_NAME);
+        let path = out.join("keys-v31.kdelta");
         let mut bytes = std::fs::read(&path).unwrap();
         let at = bytes.len() / 2;
         bytes[at] ^= 1;
