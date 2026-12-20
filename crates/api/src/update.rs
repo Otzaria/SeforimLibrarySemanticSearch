@@ -10,6 +10,7 @@ use crate::engine::{explicit_model, install, InstallFiles, ModelSpec, LINE_TEXT_
 use crate::error::{Error, Result};
 use crate::model::{self, Installed};
 use otzaria_semantic_search::cancellation::CancellationToken;
+use otzaria_semantic_search::semantic::keyed_set::{self, KeyedSet};
 use otzaria_semantic_search::semantic::recipe::EmbeddingTextRecipe;
 use otzaria_semantic_search::semantic::segment_set::{self, ReleaseManifest};
 use otzaria_semantic_search::semantic::versioning::{ModelIdentity, ModelPackage};
@@ -22,7 +23,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 pub const INDEX_FORMAT: &str = "otzaria-vectors-index";
-pub const INDEX_FORMAT_VERSION: u32 = 1;
+pub const INDEX_FORMAT_VERSION: u32 = 2;
 
 /// The release index the server publishes beside its packages ([`crate::release_index`]
 /// writes it).
@@ -78,14 +79,16 @@ pub struct IndexPackage {
     pub identity: Option<String>,
     /// The release manifest; its SHA-256 is the published manifest digest.
     pub manifest: IndexFile,
-    pub segment: IndexFile,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub ivf_index: Option<IndexFile>,
+    /// The IVF index: the vectors, by key.
+    pub ivf_index: IndexFile,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ivf_rotation: Option<IndexFile>,
     /// The key file (a base) or the key delta from `from` (S2).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub keys: Option<IndexFile>,
+    /// The key extras (a base) or their delta from `from`: alias pairs and book hashes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_extras: Option<IndexFile>,
 }
 
 /// A file of a package as downloaded: at `url`, or the concatenation of `parts` in order
@@ -114,10 +117,10 @@ impl IndexPackage {
     fn files(&self) -> impl Iterator<Item = &IndexFile> {
         [
             Some(&self.manifest),
-            Some(&self.segment),
-            self.ivf_index.as_ref(),
+            Some(&self.ivf_index),
             self.ivf_rotation.as_ref(),
             self.keys.as_ref(),
+            self.key_extras.as_ref(),
         ]
         .into_iter()
         .flatten()
@@ -677,12 +680,45 @@ fn stage_keys(vectors_dir: &Path, package: &IndexPackage, keys: &Path) -> Result
     Ok(Staged { path, new })
 }
 
-/// Removes the key files of every library version but `keep`.
+/// Writes `keys/v<to>.oka` from a package's key extras: a base's file as it is, checked, or
+/// a delta applied to `keys/v<from>.oka`, the result checked against the SHA-256 it names.
+fn stage_extras(vectors_dir: &Path, package: &IndexPackage, extras: &Path) -> Result<Staged> {
+    let path = crate::resolver::extras_path(vectors_dir, package.to);
+    let new = !path.exists();
+    let bad = |e: line_keys::Error| upd(format!("the package's key extras: {e}"));
+    let read = match package.from {
+        None => line_keys::Extras::read(extras).map_err(bad)?,
+        Some(from) => {
+            let old = crate::resolver::extras_path(vectors_dir, from);
+            let old = line_keys::Extras::read(&old).map_err(|e| {
+                upd(format!(
+                    "no key extras for library {from} to apply the delta to ({e}); install a base"
+                ))
+            })?;
+            line_keys::extras::apply_delta(&old, extras).map_err(bad)?
+        }
+    };
+    if read.library_version != package.to {
+        return Err(upd(format!(
+            "the package's key extras are for library {}, not {}",
+            read.library_version, package.to
+        )));
+    }
+    read.write(&path).map_err(bad)?;
+    Ok(Staged { path, new })
+}
+
+/// Removes the key files and extras of every library version but `keep`.
 fn prune_keys(vectors_dir: &Path, keep: &[Option<u32>]) {
     let keep: Vec<PathBuf> = keep
         .iter()
         .flatten()
-        .map(|&v| crate::resolver::key_file_path(vectors_dir, v))
+        .flat_map(|&v| {
+            [
+                crate::resolver::key_file_path(vectors_dir, v),
+                crate::resolver::extras_path(vectors_dir, v),
+            ]
+        })
         .collect();
     let Ok(entries) = fs::read_dir(crate::resolver::keys_dir(vectors_dir)) else {
         return;
@@ -834,7 +870,7 @@ pub fn check_for_updates(
     let set =
         |f: &dyn Fn(&mut Progress)| f(&mut progress.lock().unwrap_or_else(|e| e.into_inner()));
     set(&|p| p.phase = UpdatePhase::Index);
-    let set_info = segment_set::info(&request.vectors_dir)?;
+    let set_info = keyed_set::info(&request.vectors_dir)?;
     let current = set_info.as_ref().map(|info| info.library_version);
     let installed_family = set_info
         .as_ref()
@@ -935,44 +971,56 @@ pub fn check_for_updates(
         set(&|p| p.phase = UpdatePhase::Download);
         let mut get = |file: &IndexFile| download(index_url, file, &incoming, progress, cancel);
         let manifest = get(&package.manifest)?;
-        let segment = get(&package.segment)?;
-        let ivf_index = package.ivf_index.as_ref().map(&mut get).transpose()?;
+        let ivf_index = get(&package.ivf_index)?;
         let ivf_rotation = package.ivf_rotation.as_ref().map(&mut get).transpose()?;
         let keys = package.keys.as_ref().map(&mut get).transpose()?;
+        let extras = package.key_extras.as_ref().map(&mut get).transpose()?;
         if cancel.is_cancelled() {
             return Err(Error::Cancelled);
         }
         set(&|p| p.phase = UpdatePhase::Install);
         // The key file of the version the package reaches, written before the install flips
         // `CURRENT`, and taken back if the install fails.
-        let staged = keys
-            .as_deref()
-            .map(|keys| stage_keys(&request.vectors_dir, package, keys))
-            .transpose()?;
-        let installed = install(&InstallFiles {
-            vectors_dir: &request.vectors_dir,
-            model: spec,
-            line_text_version: request.line_text_version.unwrap_or(LINE_TEXT_VERSION),
-            manifest: &manifest,
-            segment: &segment,
-            published_sha256: Some(package.manifest.sha256.to_ascii_lowercase()),
-            ivf_index: ivf_index.as_deref(),
-            ivf_rotation: ivf_rotation.as_deref(),
-        });
-        let report = match installed {
+        let mut staged = Vec::new();
+        let written = (|| {
+            if let Some(keys) = keys.as_deref() {
+                staged.push(stage_keys(&request.vectors_dir, package, keys)?);
+            }
+            if let Some(extras) = extras.as_deref() {
+                staged.push(stage_extras(&request.vectors_dir, package, extras)?);
+            }
+            install(&InstallFiles {
+                vectors_dir: &request.vectors_dir,
+                model: spec,
+                line_text_version: request.line_text_version.unwrap_or(LINE_TEXT_VERSION),
+                manifest: &manifest,
+                published_sha256: Some(package.manifest.sha256.to_ascii_lowercase()),
+                ivf_index: &ivf_index,
+                ivf_rotation: ivf_rotation.as_deref(),
+            })
+        })();
+        let report = match written {
             Ok(report) => report,
             Err(error) => {
-                if let Some(Staged { path, new: true }) = &staged {
-                    let _ = fs::remove_file(path);
+                for Staged { path, new } in &staged {
+                    if *new {
+                        let _ = fs::remove_file(path);
+                    }
                 }
                 return Err(error);
             }
         };
-        if staged.is_some() {
+        if !staged.is_empty() {
             prune_keys(&request.vectors_dir, &[Some(package.to), version]);
         }
-        // The install took the segment (and the IVF files); the rest is ours to remove.
-        for leftover in [Some(manifest), ivf_index, ivf_rotation, keys]
+        // The new generation's key directory, built now rather than at the next open.
+        if let Ok(set) = KeyedSet::open_without_recovery(&request.vectors_dir) {
+            if let Err(error) = line_keys::DirectorySource::new().directory(&set) {
+                log::warn!("The key directory is built at the next open: {}", error.0);
+            }
+        }
+        // The install took the IVF files; the rest is ours to remove.
+        for leftover in [Some(manifest), Some(ivf_index), ivf_rotation, keys, extras]
             .into_iter()
             .flatten()
         {

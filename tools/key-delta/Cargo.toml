@@ -11,3 +11,4 @@ line-keys = { path = "../../crates/line-keys" }
 seforim-text = { path = "../../crates/seforim-text" }
 host-sim = { path = "../host-sim" }
 sha2 = "0.10"
+serde_json = "1"

@@ -1,0 +1,784 @@
+//! The key directory: what a device derives from the key file, the key extras and its
+//! generation's IVF indexes, to find a key's lines and a line's code without reading text.
+//!
+//! Built on the device after every install, compaction or retrain (`gen-N/keys.okd`), in
+//! bounded memory, and mapped. Windows are numbered by their **ordinal**: their place in the
+//! key file, books in table order. Little-endian, every section 8-aligned:
+//!
+//! | part | contents |
+//! |---|---|
+//! | header, 256 B | magic `OTZKDIR\0`, version, bucket bits (20), the binding (SHA-256 of the key file's and the extras' SHA-256 and every index's id and count), counts, section offsets, CRC-32 |
+//! | buckets | `u32` × (2^20 + 1): where each key prefix's entries start |
+//! | entries | `u64` per window, sorted by key: bits 12–43 of its key above its ordinal |
+//! | codes | `u32` per window: the position of the code its line uses — its key's newest, or for a short line its alias owner's (bit 31 set) — or `u32::MAX` |
+//! | dead | a bit per position: no line uses the code, or a newer one holds its key |
+//! | alias owners, alias ordinals | the short lines that borrow each owner's code, sorted by owner key |
+//!
+//! An entry matches a key by 52 bits (its bucket and its 32); the key file's own key at the
+//! entry's ordinal settles it, so no other key is ever taken for one. Full keys in the entries
+//! would cost 51 MB more on the real library and save that one read, which a resolution
+//! makes anyway to name the line.
+
+use crate::book_id;
+use crate::extras::Extras;
+use crate::file::{bad, Error, KeyFile};
+use memmap2::Mmap;
+use otzaria_semantic_search::semantic::ivf::layout::IvfLayout;
+use otzaria_semantic_search::semantic::keyed_set::{Admitted, KeyCatalog};
+use otzaria_semantic_search::semantic::oxv::occurrence::ALIAS_WINDOW;
+use otzaria_semantic_search::semantic::resolve::BookSet;
+use sha2::{Digest, Sha256};
+use std::fs::File;
+use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
+use std::path::Path;
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+
+pub const MAGIC: [u8; 8] = *b"OTZKDIR\0";
+pub const VERSION: u32 = 1;
+const BUCKET_BITS: u32 = 20;
+const HEADER: usize = 256;
+/// A window whose line uses no code.
+pub const NONE: u32 = u32::MAX;
+/// Set in a window's code when it is a short line's borrowed one.
+pub const ALIAS: u32 = 1 << 31;
+/// Memory a build holds for one pass's keys, by default.
+pub const DEFAULT_BUDGET: usize = 64 << 20;
+const ADMITTED_CACHE: usize = 8;
+
+/// One index of the generation a directory is built for.
+#[derive(Clone, Copy)]
+pub struct Source<'a> {
+    pub id: &'a str,
+    pub layout: &'a IvfLayout,
+}
+
+/// What ties a directory to its inputs.
+pub fn binding(keys: &KeyFile, extras: &Extras, sources: &[Source<'_>]) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(b"okd-binding\n");
+    hasher.update(keys.sha256());
+    hasher.update(extras.sha256());
+    for source in sources {
+        hasher.update(source.id.as_bytes());
+        hasher.update(source.layout.ntotal().to_le_bytes());
+    }
+    hasher.finalize().into()
+}
+
+/// What a build wrote.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DirectorySummary {
+    pub bytes: u64,
+    pub windows: u64,
+    pub positions: u64,
+    /// Windows whose line uses a code, their own or an owner's.
+    pub with_code: u64,
+    pub aliases: u64,
+    pub dead: u64,
+    pub passes: u32,
+}
+
+/// The window bases of `keys`' books in table order, the total last.
+fn window_bases(keys: &KeyFile) -> Vec<u32> {
+    let mut bases = Vec::with_capacity(keys.books().len() + 1);
+    let mut at = 0u32;
+    for book in keys.books() {
+        bases.push(at);
+        at += book.windows;
+    }
+    bases.push(at);
+    bases
+}
+
+/// The line of window index `window` in a block.
+fn line_of(block: &crate::file::BookBlock<'_>, window: usize) -> usize {
+    let mark = block
+        .marks
+        .partition_point(|&m| m as usize <= window)
+        .saturating_sub(1);
+    let mut line = mark * 64;
+    let mut end = block.marks.get(mark).map_or(0, |&m| m as usize) + block.counts[line] as usize;
+    while end <= window {
+        line += 1;
+        end += block.counts[line] as usize;
+    }
+    line
+}
+
+/// Every id of `layout`, in position order, through `f(position, id)`.
+fn for_each_id(layout: &IvfLayout, mut f: impl FnMut(u32, u64)) -> Result<(), Error> {
+    let mut file = File::open(layout.path())?;
+    let mut buffer = vec![0u8; 8 << 16];
+    let mut position = 0u32;
+    for list in 0..layout.nlist() {
+        let range = layout.ids_range(list);
+        let mut at = range.start;
+        while at < range.end {
+            let take = (range.end - at).min(buffer.len());
+            file.seek(SeekFrom::Start(at as u64))?;
+            file.read_exact(&mut buffer[..take])?;
+            for chunk in buffer[..take].chunks_exact(8) {
+                f(
+                    position,
+                    u64::from_le_bytes(chunk.try_into().expect("8 bytes")),
+                );
+                position += 1;
+            }
+            at += take;
+        }
+    }
+    Ok(())
+}
+
+/// Owner keys and their newest positions: open addressing, the key as its own hash.
+struct OwnerTable {
+    keys: Vec<u64>,
+    positions: Vec<u32>,
+    mask: usize,
+}
+
+impl OwnerTable {
+    fn new(owners: &[u64]) -> Self {
+        let capacity = (owners.len() * 2).next_power_of_two().max(16);
+        let mut table = Self {
+            keys: vec![u64::MAX; capacity],
+            positions: vec![NONE; capacity],
+            mask: capacity - 1,
+        };
+        for &owner in owners {
+            let slot = table.slot(owner);
+            table.keys[slot] = owner;
+        }
+        table
+    }
+
+    fn slot(&self, key: u64) -> usize {
+        let mut slot = (key ^ (key >> 29)) as usize & self.mask;
+        while self.keys[slot] != u64::MAX && self.keys[slot] != key {
+            slot = (slot + 1) & self.mask;
+        }
+        slot
+    }
+
+    fn offer(&mut self, key: u64, position: u32) {
+        let slot = self.slot(key);
+        if self.keys[slot] == key {
+            self.positions[slot] = position;
+        }
+    }
+
+    fn position(&self, key: u64) -> u32 {
+        let slot = self.slot(key);
+        if self.keys[slot] == key {
+            self.positions[slot]
+        } else {
+            NONE
+        }
+    }
+}
+
+/// Build the directory of `sources` over `keys` and `extras` at `out` (through a temporary
+/// file beside it), holding about `budget` bytes of keys at once.
+pub fn build(
+    keys: &KeyFile,
+    extras: &Extras,
+    sources: &[Source<'_>],
+    out: &Path,
+    budget: usize,
+) -> Result<DirectorySummary, Error> {
+    let bases = window_bases(keys);
+    let windows = u64::from(bases[bases.len() - 1]);
+    if windows != keys.windows() || windows >= u64::from(NONE) {
+        return Err(bad("the key file's windows do not fit the directory"));
+    }
+    let mut segment_bases = Vec::with_capacity(sources.len());
+    let mut positions = 0u64;
+    for source in sources {
+        segment_bases.push(positions as u32);
+        positions += source.layout.ntotal();
+    }
+    if positions >= u64::from(ALIAS) {
+        return Err(bad(
+            "the generation holds more codes than a directory numbers",
+        ));
+    }
+
+    // Each alias owner's newest code.
+    let mut owners: Vec<u64> = extras.aliases.iter().map(|&(_, owner)| owner).collect();
+    owners.sort_unstable();
+    owners.dedup();
+    let mut table = OwnerTable::new(&owners);
+    for (source, &base) in sources.iter().zip(&segment_bases) {
+        for_each_id(source.layout, |position, id| {
+            table.offer(id, base + position)
+        })?;
+    }
+    // (short, owner, owner's position), sorted by short.
+    let resolved: Vec<(u64, u64, u32)> = extras
+        .aliases
+        .iter()
+        .map(|&(short, owner)| (short, owner, table.position(owner)))
+        .filter(|&(_, _, position)| position != NONE)
+        .collect();
+    drop(table);
+
+    let per_record = 16 + 12;
+    let total = (windows + positions) as usize * per_record / 2;
+    let group_bits = (total
+        .div_ceil(budget.max(1))
+        .next_power_of_two()
+        .trailing_zeros())
+    .min(8);
+    let groups = 1u64 << group_bits;
+    let group_of = |key: u64| {
+        if group_bits == 0 {
+            0
+        } else {
+            key >> (64 - group_bits)
+        }
+    };
+
+    let partial = out.with_extension("okd.partial");
+    let mut file = BufWriter::with_capacity(1 << 20, File::create(&partial)?);
+    let buckets_at = HEADER as u64;
+    let buckets_len = 4 * ((1u64 << BUCKET_BITS) + 1);
+    let entries_at = (buckets_at + buckets_len).div_ceil(8) * 8;
+    file.seek(SeekFrom::Start(entries_at))?;
+
+    let mut codes = vec![NONE; windows as usize];
+    let mut live = vec![0u64; (positions as usize).div_ceil(64)];
+    let mut counts = vec![0u32; 1 << BUCKET_BITS];
+    let mut alias_inverse: Vec<(u64, u32)> = Vec::new();
+    let mut ids_buffer: Vec<(u64, u32)> = Vec::new();
+    let mut wins: Vec<(u64, u32)> = Vec::new();
+    for group in 0..groups {
+        wins.clear();
+        for (book, &base) in bases[..bases.len() - 1].iter().enumerate() {
+            let block = keys.block(book);
+            if block.keys.len() as u32 != keys.books()[book].windows {
+                return Err(bad(format!(
+                    "book {} disagrees with its counts",
+                    keys.books()[book].id
+                )));
+            }
+            for (j, &key) in block.keys.iter().enumerate() {
+                if group_of(key) == group {
+                    wins.push((key, base + j as u32));
+                }
+            }
+        }
+        wins.sort_unstable();
+        ids_buffer.clear();
+        for (source, &base) in sources.iter().zip(&segment_bases) {
+            for_each_id(source.layout, |position, id| {
+                if group_of(id) == group {
+                    ids_buffer.push((id, base + position));
+                }
+            })?;
+        }
+        ids_buffer.sort_unstable();
+        let start = resolved.partition_point(|r| group_of(r.0) < group);
+        let end = start + resolved[start..].partition_point(|r| group_of(r.0) == group);
+        let aliases = &resolved[start..end];
+        let (mut j, mut a, mut i) = (0usize, 0usize, 0usize);
+        while i < wins.len() {
+            let key = wins[i].0;
+            let run_end = i + wins[i..].partition_point(|w| w.0 == key);
+            while j < ids_buffer.len() && ids_buffer[j].0 < key {
+                j += 1;
+            }
+            let mut newest = None;
+            while j < ids_buffer.len() && ids_buffer[j].0 == key {
+                newest = Some(ids_buffer[j].1);
+                j += 1;
+            }
+            while a < aliases.len() && aliases[a].0 < key {
+                a += 1;
+            }
+            let owners_end = a + aliases[a..].partition_point(|r| r.0 == key);
+            let owners = &aliases[a..owners_end];
+            for &(_, ordinal) in &wins[i..run_end] {
+                let code = match (newest, owners) {
+                    (Some(position), _) => position,
+                    (None, []) => NONE,
+                    (None, [(_, owner, position)]) => {
+                        alias_inverse.push((*owner, ordinal));
+                        position | ALIAS
+                    }
+                    (None, owners) => {
+                        let (owner, position) = nearest_owner(keys, &bases, ordinal, owners);
+                        alias_inverse.push((owner, ordinal));
+                        position | ALIAS
+                    }
+                };
+                codes[ordinal as usize] = code;
+                if code != NONE {
+                    let position = (code & !ALIAS) as usize;
+                    live[position / 64] |= 1 << (position % 64);
+                }
+                let fp = (key >> 12) as u32;
+                file.write_all(&((u64::from(fp) << 32) | u64::from(ordinal)).to_le_bytes())?;
+                counts[(key >> (64 - BUCKET_BITS)) as usize] += 1;
+            }
+            i = run_end;
+        }
+    }
+    drop(wins);
+    drop(ids_buffer);
+
+    let codes_at = entries_at + 8 * windows;
+    for code in &codes {
+        file.write_all(&code.to_le_bytes())?;
+    }
+    let dead_at = (codes_at + 4 * windows).div_ceil(8) * 8;
+    file.seek(SeekFrom::Start(dead_at))?;
+    let mut dead = 0u64;
+    for (word, bits) in live.iter().enumerate() {
+        let valid = (positions - 64 * word as u64).min(64);
+        let mask = if valid == 64 {
+            u64::MAX
+        } else {
+            (1u64 << valid) - 1
+        };
+        let gone = !bits & mask;
+        dead += u64::from(gone.count_ones());
+        file.write_all(&gone.to_le_bytes())?;
+    }
+    let with_code = codes.iter().filter(|&&code| code != NONE).count() as u64;
+    drop(codes);
+    alias_inverse.sort_unstable();
+    let owners_at = dead_at + 8 * live.len() as u64;
+    for &(owner, _) in &alias_inverse {
+        file.write_all(&owner.to_le_bytes())?;
+    }
+    let ordinals_at = owners_at + 8 * alias_inverse.len() as u64;
+    for &(_, ordinal) in &alias_inverse {
+        file.write_all(&ordinal.to_le_bytes())?;
+    }
+    let end = ordinals_at + 4 * alias_inverse.len() as u64;
+    file.seek(SeekFrom::Start(buckets_at))?;
+    let mut at = 0u32;
+    for count in &counts {
+        file.write_all(&at.to_le_bytes())?;
+        at += count;
+    }
+    file.write_all(&at.to_le_bytes())?;
+
+    let mut header = vec![0u8; HEADER];
+    header[..8].copy_from_slice(&MAGIC);
+    header[8..12].copy_from_slice(&VERSION.to_le_bytes());
+    header[12..16].copy_from_slice(&BUCKET_BITS.to_le_bytes());
+    header[24..56].copy_from_slice(&binding(keys, extras, sources));
+    header[56..64].copy_from_slice(&windows.to_le_bytes());
+    header[64..72].copy_from_slice(&positions.to_le_bytes());
+    header[72..80].copy_from_slice(&(alias_inverse.len() as u64).to_le_bytes());
+    header[80..84].copy_from_slice(&(keys.books().len() as u32).to_le_bytes());
+    for (k, offset) in [
+        buckets_at,
+        entries_at,
+        codes_at,
+        dead_at,
+        owners_at,
+        ordinals_at,
+        end,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        header[88 + 8 * k..96 + 8 * k].copy_from_slice(&offset.to_le_bytes());
+    }
+    let crc = crc32fast::hash(&header[..HEADER - 4]);
+    header[HEADER - 4..].copy_from_slice(&crc.to_le_bytes());
+    file.seek(SeekFrom::Start(0))?;
+    file.write_all(&header)?;
+    let file = file.into_inner().map_err(|e| Error(e.to_string()))?;
+    file.set_len(end)?;
+    file.sync_all()?;
+    drop(file);
+    std::fs::rename(&partial, out)?;
+    Ok(DirectorySummary {
+        bytes: end,
+        windows,
+        positions,
+        with_code,
+        aliases: alias_inverse.len() as u64,
+        dead,
+        passes: groups as u32,
+    })
+}
+
+/// Of a short line's `owners`, the one held in window 0 by its nearest neighbour line —
+/// −1, +1, −2, +2 in its book — as the server chose it; the first when none is.
+fn nearest_owner(
+    keys: &KeyFile,
+    bases: &[u32],
+    ordinal: u32,
+    owners: &[(u64, u64, u32)],
+) -> (u64, u32) {
+    let book = bases.partition_point(|&base| base <= ordinal) - 1;
+    let block = keys.block(book);
+    let line = line_of(&block, (ordinal - bases[book]) as usize) as i64;
+    for d in [-1i64, 1, -2, 2] {
+        let near = line + d;
+        if near < 0 || near as usize >= block.lines() {
+            continue;
+        }
+        if let Some(first) = block.first_key(near as usize) {
+            if let Some(&(_, owner, position)) = owners.iter().find(|r| r.1 == first) {
+                return (owner, position);
+            }
+        }
+    }
+    (owners[0].1, owners[0].2)
+}
+
+enum Data {
+    Mapped(Mmap),
+    Owned(Vec<u64>),
+}
+
+impl Data {
+    fn bytes(&self) -> &[u8] {
+        match self {
+            Self::Mapped(map) => map,
+            // SAFETY: a `u64` buffer viewed as its bytes.
+            Self::Owned(words) => unsafe {
+                std::slice::from_raw_parts(words.as_ptr().cast::<u8>(), words.len() * 8)
+            },
+        }
+    }
+}
+
+/// A key directory, open: lookups by key, by window and by position.
+pub struct KeyDirectory {
+    data: Data,
+    keys: Arc<KeyFile>,
+    bases: Vec<u32>,
+    windows: usize,
+    positions: usize,
+    aliases: usize,
+    /// Section offsets: buckets, entries, codes, dead, alias owners, alias ordinals.
+    at: [usize; 6],
+    /// Each position's first window, once asked for.
+    ordinals: OnceLock<Vec<u32>>,
+    admitted: Mutex<Vec<(Vec<u32>, Arc<Admitted>)>>,
+}
+
+impl std::fmt::Debug for KeyDirectory {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("KeyDirectory")
+            .field("windows", &self.windows)
+            .field("positions", &self.positions)
+            .field("aliases", &self.aliases)
+            .finish_non_exhaustive()
+    }
+}
+
+fn word(b: &[u8], at: usize) -> u64 {
+    u64::from_le_bytes(b[at..at + 8].try_into().expect("8 bytes"))
+}
+
+impl KeyDirectory {
+    /// The directory at `path`, when it is the one of `keys`, `extras` and `sources`.
+    pub fn open(
+        path: &Path,
+        keys: Arc<KeyFile>,
+        extras: &Extras,
+        sources: &[Source<'_>],
+    ) -> Result<Self, Error> {
+        let file = File::open(path)?;
+        // SAFETY: a directory is written once, under a temporary name, and renamed.
+        let map = unsafe { Mmap::map(&file)? };
+        Self::from_data(Data::Mapped(map), keys, extras, sources)
+    }
+
+    /// The directory at `path` if it is the one of these inputs, else one built there; in
+    /// memory when it cannot be written.
+    pub fn open_or_build(
+        path: &Path,
+        keys: Arc<KeyFile>,
+        extras: &Extras,
+        sources: &[Source<'_>],
+    ) -> Result<Self, Error> {
+        if let Ok(directory) = Self::open(path, Arc::clone(&keys), extras, sources) {
+            return Ok(directory);
+        }
+        match build(&keys, extras, sources, path, DEFAULT_BUDGET) {
+            Ok(_) => Self::open(path, keys, extras, sources),
+            Err(error) => {
+                log::warn!("{}: built in memory ({error})", path.display());
+                let scratch = std::env::temp_dir().join(format!(
+                    "otzaria-keys-{}-{}.okd",
+                    std::process::id(),
+                    crc32fast::hash(path.to_string_lossy().as_bytes())
+                ));
+                build(&keys, extras, sources, &scratch, DEFAULT_BUDGET)?;
+                let bytes = std::fs::read(&scratch)?;
+                let _ = std::fs::remove_file(&scratch);
+                let mut words = vec![0u64; bytes.len().div_ceil(8)];
+                for (word, chunk) in words.iter_mut().zip(bytes.chunks(8)) {
+                    let mut eight = [0u8; 8];
+                    eight[..chunk.len()].copy_from_slice(chunk);
+                    *word = u64::from_le_bytes(eight);
+                }
+                Self::from_data(Data::Owned(words), keys, extras, sources)
+            }
+        }
+    }
+
+    fn from_data(
+        data: Data,
+        keys: Arc<KeyFile>,
+        extras: &Extras,
+        sources: &[Source<'_>],
+    ) -> Result<Self, Error> {
+        let b = data.bytes();
+        if b.len() < HEADER || b[..8] != MAGIC {
+            return Err(bad("no key directory header"));
+        }
+        let crc = u32::from_le_bytes(b[HEADER - 4..HEADER].try_into().expect("4 bytes"));
+        if crc32fast::hash(&b[..HEADER - 4]) != crc
+            || u32::from_le_bytes(b[8..12].try_into().expect("4")) != VERSION
+            || u32::from_le_bytes(b[12..16].try_into().expect("4")) != BUCKET_BITS
+        {
+            return Err(bad("a key directory of another version, or damaged"));
+        }
+        if b[24..56] != binding(&keys, extras, sources) {
+            return Err(bad("a key directory of other inputs"));
+        }
+        let (windows, positions, aliases) = (
+            word(b, 56) as usize,
+            word(b, 64) as usize,
+            word(b, 72) as usize,
+        );
+        let at: Vec<usize> = (0..7).map(|k| word(b, 88 + 8 * k) as usize).collect();
+        let fits = at[0] == HEADER
+            && at[1] >= at[0] + 4 * ((1 << BUCKET_BITS) + 1)
+            && at[2] == at[1] + 8 * windows
+            && at[3] >= at[2] + 4 * windows
+            && at[4] == at[3] + 8 * positions.div_ceil(64)
+            && at[5] == at[4] + 8 * aliases
+            && at[6] == at[5] + 4 * aliases
+            && at[6] == b.len()
+            && at.iter().take(5).all(|offset| offset % 8 == 0)
+            && windows as u64 == keys.windows();
+        if !fits {
+            return Err(bad(
+                "the key directory's sections are not where its header says",
+            ));
+        }
+        let bases = window_bases(&keys);
+        let directory = Self {
+            data,
+            keys,
+            bases,
+            windows,
+            positions,
+            aliases,
+            at: at[..6].try_into().expect("6 offsets"),
+            ordinals: OnceLock::new(),
+            admitted: Mutex::default(),
+        };
+        if directory.buckets()[1 << BUCKET_BITS] as usize != windows {
+            return Err(bad("the key directory's buckets do not count its entries"));
+        }
+        Ok(directory)
+    }
+
+    fn slice<T>(&self, section: usize, len: usize) -> &[T] {
+        let b = self.data.bytes();
+        // SAFETY: checked at open: in bounds, 8-aligned for 8-byte sections and 4-aligned for
+        // the rest; every bit pattern is an integer; the target is little-endian.
+        unsafe { std::slice::from_raw_parts(b.as_ptr().add(self.at[section]).cast::<T>(), len) }
+    }
+
+    fn buckets(&self) -> &[u32] {
+        self.slice(0, (1 << BUCKET_BITS) + 1)
+    }
+
+    fn entries(&self) -> &[u64] {
+        self.slice(1, self.windows)
+    }
+
+    /// Each window's code: a position, [`ALIAS`] set for a borrowed one, or [`NONE`].
+    pub fn codes(&self) -> &[u32] {
+        self.slice(2, self.windows)
+    }
+
+    fn dead(&self) -> &[u64] {
+        self.slice(3, self.positions.div_ceil(64))
+    }
+
+    fn alias_owners(&self) -> &[u64] {
+        self.slice(4, self.aliases)
+    }
+
+    fn alias_ordinals(&self) -> &[u32] {
+        self.slice(5, self.aliases)
+    }
+
+    pub fn key_file(&self) -> &Arc<KeyFile> {
+        &self.keys
+    }
+
+    /// The table index of the book window `ordinal` is in, and its index in the book.
+    pub fn book_of(&self, ordinal: u32) -> (usize, usize) {
+        let book = self.bases.partition_point(|&base| base <= ordinal) - 1;
+        (book, (ordinal - self.bases[book]) as usize)
+    }
+
+    /// Book `book`'s first window ordinal.
+    pub fn base(&self, book: usize) -> u32 {
+        self.bases[book]
+    }
+
+    /// `(book, line, window)` of window `ordinal`.
+    pub fn place(&self, ordinal: u32) -> (usize, u32, u8) {
+        let (book, at) = self.book_of(ordinal);
+        let block = self.keys.block(book);
+        (book, line_of(&block, at) as u32, block.ordinals[at])
+    }
+
+    /// The windows that hold `key`, by ordinal, ascending.
+    pub fn windows_of(&self, key: u64) -> impl Iterator<Item = u32> + '_ {
+        let bucket = (key >> (64 - BUCKET_BITS)) as usize;
+        let buckets = self.buckets();
+        let entries = &self.entries()[buckets[bucket] as usize..buckets[bucket + 1] as usize];
+        let fp = u64::from((key >> 12) as u32);
+        let start = entries.partition_point(|&entry| entry >> 32 < fp);
+        entries[start..]
+            .iter()
+            .take_while(move |&&entry| entry >> 32 == fp)
+            .map(|&entry| entry as u32)
+            .filter(move |&ordinal| {
+                let (book, at) = self.book_of(ordinal);
+                self.keys.block(book).keys.get(at) == Some(&key)
+            })
+    }
+
+    /// The short lines' windows that borrow `owner`'s code, by ordinal, ascending.
+    pub fn aliases_of(&self, owner: u64) -> &[u32] {
+        let owners = self.alias_owners();
+        let start = owners.partition_point(|&o| o < owner);
+        let end = start + owners[start..].partition_point(|&o| o == owner);
+        &self.alias_ordinals()[start..end]
+    }
+
+    /// The code line `line` of book table index `book` uses: its first window's that has
+    /// one, as a position of the generation.
+    pub fn line_code(&self, book: usize, line: usize) -> Option<u32> {
+        let block = self.keys.block(book);
+        if line >= block.lines() {
+            return None;
+        }
+        let base = self.bases[book] as usize;
+        block
+            .windows(line)
+            .map(|at| self.codes()[base + at])
+            .find(|&code| code != NONE)
+            .map(|code| code & !ALIAS)
+    }
+
+    /// The table indices of the books `books` names, sorted.
+    pub fn books_of(&self, books: &BookSet) -> Vec<u32> {
+        let mut out: Vec<u32> = books
+            .0
+            .iter()
+            .filter_map(|key| book_id(key))
+            .filter_map(|id| self.keys.find(id))
+            .map(|index| index as u32)
+            .collect();
+        out.sort_unstable();
+        out.dedup();
+        out
+    }
+
+    fn admitted_of(&self, books: Vec<u32>) -> Arc<Admitted> {
+        {
+            let cache = self.admitted.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some((_, admitted)) = cache.iter().find(|(b, _)| *b == books) {
+                return Arc::clone(admitted);
+            }
+        }
+        let codes = self.codes();
+        let mut pairs = Vec::new();
+        for &book in &books {
+            let block = self.keys.block(book as usize);
+            let base = self.bases[book as usize] as usize;
+            for (at, &window) in block.ordinals.iter().enumerate() {
+                let code = codes[base + at];
+                if code == NONE {
+                    continue;
+                }
+                let role = if code & ALIAS != 0 {
+                    ALIAS_WINDOW
+                } else {
+                    window
+                };
+                pairs.push((code & !ALIAS, role));
+            }
+        }
+        let admitted = Arc::new(Admitted::new(pairs));
+        let mut cache = self.admitted.lock().unwrap_or_else(PoisonError::into_inner);
+        if cache.len() == ADMITTED_CACHE {
+            cache.remove(0);
+        }
+        cache.push((books, Arc::clone(&admitted)));
+        admitted
+    }
+}
+
+impl KeyCatalog for KeyDirectory {
+    fn role(&self, key: u64) -> Option<u8> {
+        let mut role: Option<u8> = None;
+        for ordinal in self.windows_of(key) {
+            let (book, at) = self.book_of(ordinal);
+            let window = self.keys.block(book).ordinals[at];
+            role = Some(role.map_or(window, |r| r.min(window)));
+            if window == 0 {
+                return role;
+            }
+        }
+        role.or_else(|| (!self.aliases_of(key).is_empty()).then_some(ALIAS_WINDOW))
+    }
+
+    fn admit(&self, books: &BookSet) -> Arc<Admitted> {
+        self.admitted_of(self.books_of(books))
+    }
+
+    fn is_live(&self, position: u32) -> bool {
+        let position = position as usize;
+        position < self.positions && self.dead()[position / 64] & (1 << (position % 64)) == 0
+    }
+
+    fn ordinal(&self, position: u32) -> Option<u32> {
+        let ordinals = self.ordinals.get_or_init(|| {
+            let mut first = vec![NONE; self.positions];
+            for (ordinal, &code) in self.codes().iter().enumerate() {
+                if code != NONE {
+                    let slot = &mut first[(code & !ALIAS) as usize];
+                    if *slot == NONE {
+                        *slot = ordinal as u32;
+                    }
+                }
+            }
+            first
+        });
+        ordinals
+            .get(position as usize)
+            .copied()
+            .filter(|&o| o != NONE)
+    }
+
+    fn windows(&self) -> u64 {
+        self.windows as u64
+    }
+
+    fn key_file_sha256(&self) -> [u8; 32] {
+        self.keys.sha256()
+    }
+
+    fn books(&self) -> u32 {
+        self.keys.books().len() as u32
+    }
+}

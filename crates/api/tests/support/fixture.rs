@@ -1,12 +1,15 @@
 //! A tiny release package and the stub model it was built with (mock embedding only).
 
+use otzaria_semantic_search::distribution::assemble::release_with_ivf;
 use otzaria_semantic_search::distribution::builder::{build, BuildRequest};
 use otzaria_semantic_search::distribution::corpus::{
     CorpusIdentity, CorpusLine, CorpusLineRecord, JsonlCorpus,
 };
 use otzaria_semantic_search::semantic::chunker::ChunkerConfig;
 use otzaria_semantic_search::semantic::embedding::mock;
+use otzaria_semantic_search::semantic::ivf::fixture::index_of_segment;
 use otzaria_semantic_search::semantic::model_package::validate_model;
+use otzaria_semantic_search::semantic::oxv::reader::Segment;
 use otzaria_semantic_search::semantic::versioning::{ModelIdentity, ModelPackage, TextIdentity};
 use std::path::{Path, PathBuf};
 
@@ -26,6 +29,8 @@ pub const LINES: [(u64, &str); 5] = [
 
 pub struct Fixture {
     pub model_path: PathBuf,
+    /// `release-v30/`; only some test binaries read it.
+    #[allow(dead_code)]
     pub package_dir: PathBuf,
     /// `index.json` offering `package_dir` as the latest base.
     pub index: PathBuf,
@@ -49,8 +54,8 @@ pub fn model_identity(model_path: &Path) -> ModelIdentity {
     }
 }
 
-/// Writes `model/` (graph, tokenizer, model.json), `release-v30/` (release.json,
-/// segment.oxv) and `index.json` under `out`.
+/// Writes `model/` (graph, tokenizer, model.json), `release-v30/` (release.json, the IVF
+/// index, the key file and key extras) and `index.json` under `out`.
 pub fn write(out: &Path) -> Fixture {
     std::fs::create_dir_all(out).unwrap();
     let model_path = mock::write_stub_onnx_package(&out.join("model"));
@@ -60,6 +65,7 @@ pub fn write(out: &Path) -> Fixture {
     )
     .unwrap();
     let package_dir = release(out, &model_path, LIBRARY_VERSION, &LINES);
+    keys(out, LIBRARY_VERSION, &LINES, None);
     let index = index(out, LIBRARY_VERSION, &[(None, LIBRARY_VERSION)]);
     Fixture {
         model_path,
@@ -132,16 +138,26 @@ pub fn release_as(
         &JsonlCorpus::load(&identity_path, &lines_path).unwrap(),
     )
     .unwrap();
+    // What devices download: the segment's IVF index, ids its slots' keys.
+    let segment = Segment::open(&package_dir.join("segment.oxv")).unwrap();
+    let index = package_dir.join(format!("{}.ivf.faiss", hex(&segment.segment_id())));
+    index_of_segment(&segment, None, 2, &index).unwrap();
+    let release = package_dir.join("release.json");
+    release_with_ivf(&release, &index, None, &release).unwrap();
     package_dir
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 /// The server's key file for `out/release-v<version>`, built from its segment's records
 /// (`lines` as given to [`release`]) and published against `previous`'s, at
-/// `out/keys-v<version>.olk`; into the package goes the key file itself (no `previous`), else
-/// the key delta from `previous` goes to `out/keys-v<version>.kdelta` (see [`index`]).
+/// `out/keys-v<version>.olk`, and its key extras at `out/keys-v<version>.oka`; into the
+/// package go the key file and extras themselves (no `previous`), else their deltas from
+/// `previous` go to `out/keys-v<version>.kdelta` and `.okadelta` (see [`index`]).
 pub fn keys(out: &Path, version: u32, lines: &[(u64, &str)], previous: Option<u32>) {
-    use line_keys::{delta, KeyFile, KeyFileWriter};
-    use otzaria_semantic_search::semantic::oxv::reader::Segment;
+    use line_keys::{delta, Extras, KeyFile, KeyFileWriter};
     let dir = out.join(format!("release-v{version}"));
     let segment = Segment::open(&dir.join("segment.oxv")).unwrap();
     let fresh = out.join(format!("keys-v{version}.fresh"));
@@ -175,16 +191,37 @@ pub fn keys(out: &Path, version: u32, lines: &[(u64, &str)], previous: Option<u3
     w.finish().unwrap();
     let published = out.join(format!("keys-v{version}.olk"));
     let fresh_file = KeyFile::open(&fresh).unwrap();
+    let hashes = lines
+        .iter()
+        .map(|(book, _)| (*book as i64, 1000 + *book))
+        .collect();
+    let extras = Extras::new(version, Vec::new(), hashes);
+    extras
+        .write(&out.join(format!("keys-v{version}.oka")))
+        .unwrap();
     match previous {
         None => {
             delta::publish(None, &fresh_file, &published).unwrap();
             std::fs::copy(&published, dir.join(line_keys::FILE_NAME)).unwrap();
+            extras
+                .write(&dir.join(line_keys::extras::FILE_NAME))
+                .unwrap();
         }
         Some(previous) => {
             let old = KeyFile::open(&out.join(format!("keys-v{previous}.olk"))).unwrap();
             delta::publish(Some(&old), &fresh_file, &published).unwrap();
             let new = KeyFile::open(&published).unwrap();
             delta::build(&old, &new, &out.join(format!("keys-v{version}.kdelta"))).unwrap();
+            let old = Extras::read(&out.join(format!("keys-v{previous}.oka"))).unwrap();
+            line_keys::extras::build_delta(
+                &old,
+                &extras,
+                &out.join(format!("keys-v{version}.okadelta")),
+            )
+            .unwrap();
+            for name in [line_keys::FILE_NAME, line_keys::extras::FILE_NAME] {
+                let _ = std::fs::remove_file(dir.join(name));
+            }
         }
     }
     std::fs::remove_file(fresh).unwrap();
@@ -192,7 +229,7 @@ pub fn keys(out: &Path, version: u32, lines: &[(u64, &str)], previous: Option<u3
 
 /// `out/index.json` through the server's writer: each `(from, to)` names `out/release-v<to>`.
 /// The builder makes bases only, so a delta here is that base's vectors with the key delta
-/// [`keys`] left beside it; the engine installs a base's vectors alike.
+/// and key extras delta [`keys`] left beside it; the engine installs a base's vectors alike.
 pub fn index(out: &Path, latest: u32, packages: &[(Option<u32>, u32)]) -> PathBuf {
     use seforim_semantic::release_index;
     let packages = packages
@@ -206,6 +243,9 @@ pub fn index(out: &Path, latest: u32, packages: &[(Option<u32>, u32)]) -> PathBu
                 let delta = format!("keys-v{to}.kdelta");
                 package.from = from;
                 package.keys = Some(release_index::index_file(&out.join(&delta), delta).unwrap());
+                let extras = format!("keys-v{to}.okadelta");
+                package.key_extras =
+                    Some(release_index::index_file(&out.join(&extras), extras).unwrap());
             }
             package
         })

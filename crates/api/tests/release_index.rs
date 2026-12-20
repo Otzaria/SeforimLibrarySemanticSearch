@@ -13,10 +13,10 @@ fn package(from: Option<u32>, to: u32, size: u64, keys: bool) -> IndexPackage {
         to,
         identity: None,
         manifest: file(0),
-        segment: file(size),
-        ivf_index: None,
+        ivf_index: file(size),
         ivf_rotation: None,
         keys: keys.then(|| file(0)),
+        key_extras: None,
     }
 }
 
@@ -194,7 +194,7 @@ mod with_packages {
         assert_eq!(read.latest, 30);
         let base = &read.packages[0];
         assert_eq!((base.from, base.to), (None, 30));
-        for file in [&base.manifest, &base.segment, base.keys.as_ref().unwrap()] {
+        for file in [&base.manifest, &base.ivf_index, base.keys.as_ref().unwrap()] {
             let local = out.join(&file.url);
             assert_eq!(file.size, std::fs::metadata(&local).unwrap().len());
             assert_eq!(file.sha256, sha256(&local));
@@ -225,23 +225,28 @@ mod with_packages {
         );
     }
 
-    /// The segment published as GitHub does: zstd-compressed, in parts, the index in a release
-    /// of its own beside the package's, its URLs `../<tag>/<asset>`.
+    /// The IVF index published as GitHub does: zstd-compressed, in parts, the release index
+    /// in a release of its own beside the package's, its URLs `../<tag>/<asset>`.
     #[test]
-    fn a_compressed_segment_in_parts_installs() {
+    fn a_compressed_index_in_parts_installs() {
         let scratch = Scratch::new("parts");
         let fixture = fixture::write(&scratch.0.join("fixture"));
         let out = fixture.index.parent().unwrap();
         std::fs::remove_file(&fixture.index).unwrap();
-        let dir = &fixture.package_dir;
-        let segment = dir.join("segment.oxv");
+        let dir = &out.join("release-v30");
+        let segment = std::fs::read_dir(dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .find(|p| p.to_string_lossy().ends_with(".ivf.faiss"))
+            .unwrap();
         let compressed = zstd::encode_all(&std::fs::read(&segment).unwrap()[..], 19).unwrap();
         let half = compressed.len() / 2;
         let parts: Vec<PathBuf> = [&compressed[..half], &compressed[half..]]
             .iter()
             .enumerate()
             .map(|(i, bytes)| {
-                let part = dir.join(format!("v30-base.oxv.zst.part-00{i}"));
+                let part = dir.join(format!("v30-base.ivf.faiss.zst.part-00{i}"));
                 std::fs::write(&part, bytes).unwrap();
                 part
             })
@@ -254,13 +259,13 @@ mod with_packages {
         std::fs::remove_file(&segment).unwrap();
 
         let (written, _) = from_dir(out, "../", false).unwrap();
-        let file = &written.packages[0].segment;
+        let file = &written.packages[0].ivf_index;
         assert_eq!(file.compression.as_deref(), Some("zstd"));
         assert_eq!(file.size, compressed.len() as u64);
         assert_eq!(file.parts.len(), 2);
         assert_eq!(
             file.parts[0].url,
-            "../release-v30/v30-base.oxv.zst.part-000"
+            "../release-v30/v30-base.ivf.faiss.zst.part-000"
         );
         assert!(file.url.is_empty());
         let index = out.join("vectors-index").join("index.json");
@@ -312,18 +317,21 @@ mod with_packages {
         refused("a base carries the key file only");
         std::fs::remove_file(&delta).unwrap();
 
-        // A segment that is not the manifest's, then none.
-        let segment = v31.join("segment.oxv");
-        let bytes = std::fs::read(&segment).unwrap();
-        std::fs::write(&segment, &bytes[1..]).unwrap();
+        // An IVF index that is not the manifest's, then none, then two.
+        let index = std::fs::read_dir(&v31)
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .find(|p| p.to_string_lossy().ends_with(".ivf.faiss"))
+            .unwrap();
+        let bytes = std::fs::read(&index).unwrap();
+        std::fs::write(&index, &bytes[1..]).unwrap();
         refused("is not the file its manifest names");
-        std::fs::remove_file(&segment).unwrap();
-        refused("segment.oxv");
-        std::fs::write(&segment, &bytes).unwrap();
-
-        // An IVF index the manifest does not name.
+        std::fs::remove_file(&index).unwrap();
+        refused("the manifest names a .ivf.faiss file and there is none");
+        std::fs::write(&index, &bytes).unwrap();
         std::fs::write(v31.join("x.ivf.faiss"), b"index").unwrap();
-        refused("1 .ivf.faiss files, and the manifest names 0");
+        refused("2 .ivf.faiss files, and the manifest names 1");
         std::fs::remove_file(v31.join("x.ivf.faiss")).unwrap();
 
         assert_eq!(from_dir(out, "", false).unwrap().0.latest, 31);

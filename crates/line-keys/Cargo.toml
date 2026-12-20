@@ -9,3 +9,5 @@ description = "The key file that ties a vector set's keys to the library's lines
 otzaria-semantic-search = { path = "../engine" }
 memmap2 = "0.9"
 sha2 = "0.10"
+crc32fast = "1"
+log = "0.4"

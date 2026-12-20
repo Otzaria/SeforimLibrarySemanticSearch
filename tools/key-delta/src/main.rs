@@ -8,19 +8,34 @@
 //!                                                (all of this version)
 //! key-delta publish <previous|-> <fresh> <out>   the published file (blocks by release)
 //! key-delta pack <package dir> <published> [<previous published>]
-//!                                                into a release package: the key file
-//!                                                (a base) or the key delta from the previous
+//!                [--extras <extras> [--previous-extras <extras>]]
+//!                                                into a release package: the key file and
+//!                                                key extras (a base) or their deltas from
+//!                                                the previous
 //! key-delta delta <old> <new> <out>              the key delta from old to new
 //! key-delta apply <old> <delta> <out>            the device's side: old + delta -> new
 //! key-delta verify <file>
-//! key-delta resolve --keys <file> --vectors <set> --queries <f32> [--k 100] [--filter <ids>]
+//! key-delta extras --set <segment set> --version <n> --out <file>
+//!                                                the key extras of the server's set: alias
+//!                                                pairs and book hashes
+//! key-delta extras-delta <old> <new> <out>       the key extras delta from old to new
+//! key-delta directory --vectors <keyed set>      build the open generation's key directory
+//! key-delta install --vectors <keyed set> --manifest <release.json> --index <ivf> [--rotation <rot>]
+//!                                                install a release's index into a keyed set
+//! key-delta synthetic-retrain --vectors <keyed set> --out <dir>
+//!                                                a retrain release of shifted centroids and
+//!                                                spread lists, to measure its install
+//! key-delta retrain --vectors <keyed set> --release <id.retrain.json> [--budget <bytes>]
+//! key-delta resolve --vectors <keyed set> --queries <f32> [--k 100] [--filter <ids>]
 //!                   [--seforim-db <db> --check <n>]
 //! ```
 
-use line_keys::{book_key, delta, KeyFile, KeyFileResolver, KeyFileWriter};
+use line_keys::{
+    book_key, delta, DirectorySource, Extras, KeyFile, KeyFileResolver, KeyFileWriter,
+};
 use otzaria_semantic_search::cancellation::CancellationToken;
+use otzaria_semantic_search::semantic::keyed_set::{KeyCatalog, KeyedSet, Penalties};
 use otzaria_semantic_search::semantic::oxv::occurrence::ALIAS_WINDOW;
-use otzaria_semantic_search::semantic::oxv::scan::ScanRequest;
 use otzaria_semantic_search::semantic::resolve::{BookSet, CandidateResolver};
 use otzaria_semantic_search::semantic::segment_set::SegmentSet;
 use otzaria_semantic_search::semantic::types::SearchFilters;
@@ -191,6 +206,123 @@ fn run(args: &[String]) -> Result<()> {
             let sha = delta::sha256_of(&out).map_err(|e| e.0)?;
             let size = std::fs::metadata(&out).map_err(|e| e.to_string())?.len();
             println!("{}: {size} bytes, SHA-256 {}", out.display(), hex(&sha));
+            if let Some(extras) = flag(args, "--extras") {
+                let new = Extras::read(Path::new(extras)).map_err(|e| e.0)?;
+                let out = match flag(args, "--previous-extras") {
+                    None => {
+                        let out = package.join(line_keys::extras::FILE_NAME);
+                        new.write(&out).map_err(|e| e.0)?;
+                        out
+                    }
+                    Some(previous) => {
+                        let old = Extras::read(Path::new(previous)).map_err(|e| e.0)?;
+                        let out = package.join(line_keys::extras::DELTA_FILE_NAME);
+                        let s =
+                            line_keys::extras::build_delta(&old, &new, &out).map_err(|e| e.0)?;
+                        println!("{s:?}");
+                        out
+                    }
+                };
+                let size = std::fs::metadata(&out).map_err(|e| e.to_string())?.len();
+                println!("{}: {size} bytes", out.display());
+            }
+        }
+        "extras" => {
+            let need = |n: &str| flag(args, n).ok_or_else(|| format!("{n} is required"));
+            let set = SegmentSet::open_without_recovery(Path::new(need("--set")?))
+                .map_err(|e| e.to_string())?;
+            let version: u32 = need("--version")?
+                .parse()
+                .map_err(|_| "--version is a number")?;
+            let extras = extras_of(&set, version);
+            extras.write(Path::new(need("--out")?)).map_err(|e| e.0)?;
+            println!(
+                "{} alias pairs, {} book hashes, SHA-256 {}",
+                extras.aliases.len(),
+                extras.book_hashes.len(),
+                hex(&extras.sha256())
+            );
+        }
+        "extras-delta" => {
+            let old = Extras::read(Path::new(arg(1)?)).map_err(|e| e.0)?;
+            let new = Extras::read(Path::new(arg(2)?)).map_err(|e| e.0)?;
+            let s =
+                line_keys::extras::build_delta(&old, &new, Path::new(arg(3)?)).map_err(|e| e.0)?;
+            println!("{s:?}");
+        }
+        "install" => {
+            let need = |n: &str| flag(args, n).ok_or_else(|| format!("{n} is required"));
+            let json = std::fs::read_to_string(need("--manifest")?).map_err(|e| e.to_string())?;
+            let manifest: otzaria_semantic_search::semantic::segment_set::ReleaseManifest =
+                serde_json::from_str(&json).map_err(|e| e.to_string())?;
+            let rotation = flag(args, "--rotation").map(Path::new);
+            let t = Instant::now();
+            let report = otzaria_semantic_search::semantic::keyed_set::install(
+                Path::new(need("--vectors")?),
+                &json,
+                &otzaria_semantic_search::semantic::keyed_set::IvfFiles {
+                    index: Path::new(need("--index")?),
+                    rotation,
+                },
+                &otzaria_semantic_search::semantic::segment_set::InstallExpectation {
+                    identity: manifest.identity.clone(),
+                    published_manifest_sha256: None,
+                },
+                &CancellationToken::new(),
+            )
+            .map_err(|e| e.to_string())?;
+            println!("{report:?} in {:.2} s", t.elapsed().as_secs_f64());
+        }
+        "synthetic-retrain" => synthetic_retrain(args)?,
+        "retrain" => {
+            let need = |n: &str| flag(args, n).ok_or_else(|| format!("{n} is required"));
+            let release = Path::new(need("--release")?);
+            let json = std::fs::read_to_string(release).map_err(|e| e.to_string())?;
+            let manifest: otzaria_semantic_search::semantic::keyed_set::RetrainManifest =
+                serde_json::from_str(&json).map_err(|e| e.to_string())?;
+            let at = |name: &str| release.with_file_name(name);
+            let budget = flag(args, "--budget").map_or(
+                otzaria_semantic_search::semantic::ivf::merge::DEFAULT_BUDGET,
+                |b| b.parse().unwrap_or(64 << 20),
+            );
+            let t = Instant::now();
+            let report = otzaria_semantic_search::semantic::keyed_set::install_retrain_within(
+                Path::new(need("--vectors")?),
+                &otzaria_semantic_search::semantic::keyed_set::RetrainFiles {
+                    manifest_json: &json,
+                    centroids: &at(&manifest.centroids.file),
+                    assignment: &at(&manifest.assignment.file),
+                },
+                None,
+                &DirectorySource::new(),
+                &CancellationToken::new(),
+                budget,
+            )
+            .map_err(|e| e.to_string())?;
+            println!("{report:?} in {:.2} s", t.elapsed().as_secs_f64());
+        }
+        "directory" => {
+            let need = |n: &str| flag(args, n).ok_or_else(|| format!("{n} is required"));
+            let set = KeyedSet::open_without_recovery(Path::new(need("--vectors")?))
+                .map_err(|e| e.to_string())?;
+            let path = set
+                .generation_dir()
+                .join(otzaria_semantic_search::semantic::keyed_set::DIRECTORY_FILE);
+            let _ = std::fs::remove_file(&path);
+            let t = Instant::now();
+            let directory = DirectorySource::new().directory(&set).map_err(|e| e.0)?;
+            let built = t.elapsed();
+            let size = std::fs::metadata(&path).map_or(0, |m| m.len());
+            let dead = (0..set.positions())
+                .filter(|&p| !directory.is_live(p))
+                .count();
+            println!(
+                "{}: {size} bytes, built in {:.2} s; {} windows, {} codes, {dead} dead",
+                path.display(),
+                built.as_secs_f64(),
+                directory.windows(),
+                set.positions()
+            );
         }
         "delta" => {
             let (old, new) = (open(arg(1)?)?, open(arg(2)?)?);
@@ -246,15 +378,103 @@ fn percentile(v: &mut [f64], p: f64) -> f64 {
     v[((v.len() - 1) as f64 * p).round() as usize]
 }
 
+/// A retrain release for the keyed set at `--vectors`: its base's centroids shifted by one
+/// list, and each window of its key file given the list `ordinal mod nlist` — what an install
+/// moves, at the real set's scale, whatever the lists say.
+fn synthetic_retrain(args: &[String]) -> Result<()> {
+    use otzaria_semantic_search::semantic::keyed_set::{
+        RetrainFile, RetrainManifest, RETRAIN_FORMAT, RETRAIN_FORMAT_VERSION,
+    };
+    let need = |n: &str| flag(args, n).ok_or_else(|| format!("{n} is required"));
+    let set = KeyedSet::open_without_recovery(Path::new(need("--vectors")?))
+        .map_err(|e| e.to_string())?;
+    let directory = DirectorySource::new().directory(&set).map_err(|e| e.0)?;
+    let layout = set.layout(0);
+    let (nlist, d) = (layout.nlist(), layout.dim());
+    let mut centroids = layout.all_centroid_bytes().to_vec();
+    centroids.rotate_left(4 * d);
+    let windows = directory.windows();
+    let assignment: Vec<u8> = (0..windows)
+        .flat_map(|w| ((w % nlist as u64) as u16).to_le_bytes())
+        .collect();
+    let out = Path::new(need("--out")?);
+    std::fs::create_dir_all(out).map_err(|e| e.to_string())?;
+    std::fs::write(out.join("synthetic.centroids.f32"), &centroids).map_err(|e| e.to_string())?;
+    std::fs::write(out.join("synthetic.assign.u16"), &assignment).map_err(|e| e.to_string())?;
+    let sha = |bytes: &[u8]| hex(&Sha256::digest(bytes));
+    let manifest = RetrainManifest {
+        format: RETRAIN_FORMAT.to_string(),
+        format_version: RETRAIN_FORMAT_VERSION,
+        retrain_id: "synthetic".to_string(),
+        identity_digest: set.identity().identity_digest_hex(),
+        library_version: set.library_version(),
+        keys_sha256: hex(&directory.key_file_sha256()),
+        windows,
+        d,
+        nlist,
+        codes: "sq8".to_string(),
+        by_residual: false,
+        rotated: set.rotated(),
+        sq_sha256: sha(&layout.sq_bytes()),
+        centroids: RetrainFile {
+            file: "synthetic.centroids.f32".to_string(),
+            sha256: sha(&centroids),
+            size: centroids.len() as u64,
+        },
+        assignment: RetrainFile {
+            file: "synthetic.assign.u16".to_string(),
+            sha256: sha(&assignment),
+            size: assignment.len() as u64,
+        },
+    };
+    let path = out.join("synthetic.retrain.json");
+    std::fs::write(
+        &path,
+        serde_json::to_string_pretty(&manifest).map_err(|e| e.to_string())?,
+    )
+    .map_err(|e| e.to_string())?;
+    println!("{}: {windows} windows, {nlist} lists", path.display());
+    Ok(())
+}
+
+/// The key extras of the server's segment set: every alias record's pair, and every
+/// book's source hash.
+fn extras_of(set: &SegmentSet, version: u32) -> Extras {
+    let mut names: Vec<&str> = set
+        .segments()
+        .iter()
+        .flat_map(|segment| segment.books().iter().map(|book| &*book.name))
+        .collect();
+    names.sort_unstable();
+    names.dedup();
+    let mut aliases = Vec::new();
+    let mut hashes = Vec::new();
+    for name in names {
+        for stored in set.book_slots(name) {
+            if let (ALIAS_WINDOW, Some(anchor)) = (stored.window, stored.anchor) {
+                aliases.push((anchor.column_value(), stored.slot.key.column_value()));
+            }
+        }
+        if let (Some(id), Some(hash)) = (line_keys::book_id(name), set.book_source_hash(name)) {
+            hashes.push((id, hash));
+        }
+    }
+    Extras::new(version, aliases, hashes)
+}
+
 fn resolve(args: &[String]) -> Result<()> {
     let need = |n: &str| flag(args, n).ok_or_else(|| format!("{n} is required"));
     let t = Instant::now();
-    let file = Arc::new(open(need("--keys")?)?);
-    let resolver = KeyFileResolver::new(Arc::clone(&file));
-    let startup = t.elapsed();
-    let set = SegmentSet::open_without_recovery(Path::new(need("--vectors")?))
+    let mut set = KeyedSet::open_without_recovery(Path::new(need("--vectors")?))
         .map_err(|e| e.to_string())?;
-    let dim = set.codec().dim();
+    let directory = DirectorySource::new().directory(&set).map_err(|e| e.0)?;
+    set.attach(directory.clone());
+    let resolver = KeyFileResolver::new(directory.clone(), set.generation());
+    let file = Arc::clone(directory.key_file());
+    let extras = Extras::read(&line_keys::extras_path(set.dir(), set.library_version()))
+        .unwrap_or_else(|_| Extras::new(set.library_version(), Vec::new(), Vec::new()));
+    let startup = t.elapsed();
+    let dim = set.dim();
     let raw = std::fs::read(need("--queries")?).map_err(|e| e.to_string())?;
     let q: Vec<f32> = raw
         .as_chunks::<4>()
@@ -271,137 +491,97 @@ fn resolve(args: &[String]) -> Result<()> {
             book_paths: Some(ids.into_iter().map(book_key).collect()),
             ..SearchFilters::default()
         });
-    let mut plan_ms = 0.0;
-    if let Some(filters) = &filters {
-        let t = Instant::now();
-        let plan = resolver
-            .plan(filters, &set, &cancel)
-            .map_err(|e| e.to_string())?
-            .expect("a filter");
-        plan_ms = t.elapsed().as_secs_f64() * 1e3;
-        println!(
-            "plan: {} books, {} arrival texts, {} unreached slots, {plan_ms:.0} ms",
-            plan.books.len(),
-            plan.arrivals.len(),
-            plan.unreached.len()
-        );
-    }
     let books: Option<BookSet> = resolver
         .admissible_books(filters.as_ref())
         .map_err(|e| e.to_string())?;
-    let unreached = resolver
-        .unreached(filters.as_ref(), set.generation(), &cancel)
-        .map_err(|e| e.to_string())?;
-    let (mut times, mut all) = (Vec::new(), Vec::new());
+    let mut admit_ms = 0.0;
+    if let Some(books) = &books {
+        let t = Instant::now();
+        let admitted = directory.admit(books);
+        admit_ms = t.elapsed().as_secs_f64() * 1e3;
+        println!(
+            "filter: {} books, {} codes, prepared in {admit_ms:.1} ms",
+            books.len(),
+            admitted.positions().len()
+        );
+    }
+    let penalties = Penalties {
+        window: 0.04,
+        alias: 0.04,
+    };
+    let (mut times, mut search_times, mut all) = (Vec::new(), Vec::new(), Vec::new());
     let (mut hits_total, mut unresolved, mut lines_total) = (0usize, 0usize, 0usize);
     for qv in q.chunks_exact(dim) {
-        let request = ScanRequest {
-            top_k: k,
-            books: books.as_ref(),
-            threads: 4,
-            window_penalty: 0.04,
-        };
+        let t = Instant::now();
         let hits = set
-            .scan_with(qv, &request, &unreached, &cancel)
+            .search(qv, k, books.as_ref(), penalties, &cancel)
             .map_err(|e| e.to_string())?;
+        search_times.push(t.elapsed().as_secs_f64() * 1e3);
         let t = Instant::now();
         let lines = resolver
             .resolve(&hits, filters.as_ref(), &cancel)
             .map_err(|e| e.to_string())?;
         times.push(t.elapsed().as_secs_f64() * 1e3);
-        let mut held: HashSet<u64> = HashSet::new();
-        for l in &lines {
-            let id = line_keys::book_id(&l.file_path).expect("a library book");
-            let b = file.block(file.find(id).expect("in the file"));
-            let range = b.windows(l.segment as usize);
-            held.extend(&b.keys[range]);
-        }
-        let resolved: HashSet<u32> = hits
-            .iter()
-            .enumerate()
-            .filter(|(i, h)| {
-                lines.iter().any(|l| l.hit == *i as u32) || held.contains(&h.key.column_value())
-            })
-            .map(|(i, _)| i as u32)
-            .collect();
+        let resolved: HashSet<u32> = lines.iter().map(|l| l.hit).collect();
         hits_total += hits.len();
         unresolved += hits.len() - resolved.len();
         lines_total += lines.len();
         all.push((hits, lines));
     }
-    // An unresolved hit under a filter must hold a text no admitted book holds.
-    if let Some(books) = &books {
-        let mut missing: HashSet<u64> = HashSet::new();
-        for (hits, lines) in &all {
-            let mut keys: HashSet<u64> = HashSet::new();
-            for l in lines {
-                let b = file.block(
-                    file.find(line_keys::book_id(&l.file_path).expect("id"))
-                        .expect("in"),
-                );
-                keys.extend(&b.keys[b.windows(l.segment as usize)]);
-            }
-            for (i, hit) in hits.iter().enumerate() {
-                let resolved = lines.iter().any(|l| l.hit == i as u32)
-                    || keys.contains(&hit.key.column_value());
-                if !resolved && !hit.records.is_empty() {
-                    missing.insert(hit.key.column_value());
-                }
-            }
-        }
-        let mut held = 0usize;
-        for (i, e) in file.books().iter().enumerate() {
-            if books.contains(&book_key(e.id)) {
-                held += file
-                    .block(i)
-                    .keys
-                    .iter()
-                    .filter(|k| missing.contains(k))
-                    .count();
-            }
-        }
-        println!(
-            "unresolved texts: {}, of which admitted books hold {held}",
-            missing.len()
-        );
-    }
     let first = times[0];
     let mut warm = times[1..].to_vec();
+    let mut searched = search_times[1..].to_vec();
     println!(
         "{} queries x top {k}: {hits_total} hits, {unresolved} unresolved, {lines_total} lines",
         times.len()
     );
     println!(
-        "resolve: startup {:.1} ms, first {first:.1} ms, then p50 {:.2} / p95 {:.2} / max {:.2} ms \
-         (plan {plan_ms:.0} ms)",
+        "search: first {:.2} ms, then p50 {:.3} / p95 {:.3} ms",
+        search_times[0],
+        percentile(&mut searched, 0.5),
+        percentile(&mut searched, 0.95)
+    );
+    println!(
+        "resolve: startup {:.1} ms, first {first:.3} ms, then p50 {:.3} / p95 {:.3} / max {:.3} ms \
+         (filter {admit_ms:.1} ms)",
         startup.as_secs_f64() * 1e3,
         percentile(&mut warm, 0.5),
         percentile(&mut warm, 0.95),
         percentile(&mut warm, 1.0)
     );
+    // Every resolved line names a window that holds the hit's key, or, for a short line, a
+    // window 0 whose key borrows it.
+    let mut wrong_by_file = 0usize;
+    for (hits, lines) in &all {
+        for line in lines {
+            let key = hits[line.hit as usize].key.column_value();
+            let id = line_keys::book_id(&line.file_path).expect("a library book");
+            let b = file.block(file.find(id).expect("in the file"));
+            let range = b.windows(line.segment as usize);
+            let ok = if line.window == ALIAS_WINDOW {
+                b.first_key(line.segment as usize)
+                    .is_some_and(|short| extras.owners(short).iter().any(|&(_, o)| o == key))
+            } else {
+                b.keys[range].contains(&key)
+            };
+            wrong_by_file += usize::from(!ok);
+        }
+    }
+    println!("checked against the key file: {lines_total} lines, {wrong_by_file} wrong");
 
     // Every resolved line, checked against the text: the window it names holds the hit's key.
     if let (Some(db), Some(n)) = (flag(args, "--seforim-db"), flag(args, "--check")) {
         let n: usize = n.parse().map_err(|_| "--check is a number")?;
         let mut lib = host_sim::Library::open(db).map_err(|e| e.0)?;
-        let mut by_book: HashMap<i64, Vec<(u32, u8, Vec<u64>)>> = HashMap::new();
+        let mut by_book: HashMap<i64, Vec<(u32, u8, u64)>> = HashMap::new();
         for (hits, lines) in all.iter().take(n) {
             for line in lines {
-                let hit = &hits[line.hit as usize];
-                let keys = if line.window == ALIAS_WINDOW {
-                    hit.records
-                        .iter()
-                        .filter_map(|r| r.anchor.filter(|_| r.window == ALIAS_WINDOW))
-                        .map(|a| a.column_value())
-                        .collect()
-                } else {
-                    vec![hit.key.column_value()]
-                };
                 let id = line_keys::book_id(&line.file_path).expect("a library book");
-                by_book
-                    .entry(id)
-                    .or_default()
-                    .push((line.segment as u32, line.window, keys));
+                by_book.entry(id).or_default().push((
+                    line.segment as u32,
+                    line.window,
+                    hits[line.hit as usize].key.column_value(),
+                ));
             }
         }
         let (mut checked, mut wrong) = (0usize, 0usize);
@@ -411,12 +591,15 @@ fn resolve(args: &[String]) -> Result<()> {
                 held.insert((w.ordinal, w.window), seforim_text::key(&w.text));
             })
             .map_err(|e| e.0)?;
-            for (line, window, keys) in want {
-                let at = if *window == ALIAS_WINDOW { 0 } else { *window };
+            for &(line, window, key) in want {
                 checked += 1;
-                if !held.get(&(*line, at)).is_some_and(|k| keys.contains(k)) {
-                    wrong += 1;
-                }
+                let ok = if window == ALIAS_WINDOW {
+                    held.get(&(line, 0))
+                        .is_some_and(|&short| extras.owners(short).iter().any(|&(_, o)| o == key))
+                } else {
+                    held.get(&(line, window)) == Some(&key)
+                };
+                wrong += usize::from(!ok);
             }
         }
         println!(

@@ -4,19 +4,21 @@
 use crate::error::{Error, Result};
 use crate::highlight::{self, Highlight, HighlightRequest, QuickHighlights};
 use crate::model::{self, LicenseText};
-use crate::resolver::{book_id_of, book_key, live_keys_for, resolver_for, RecordingResolver};
+use crate::resolver::{book_id_of, book_key, resolver_for, RecordingResolver};
 use crate::update::{Update, UpdateRequest};
+use line_keys::DirectorySource;
 use otzaria_semantic_search::cancellation::CancellationToken;
 use otzaria_semantic_search::config::profiles::DEFAULT_WINDOW_PENALTY;
 use otzaria_semantic_search::hybrid::coordinator::{HybridCoordinator, HybridSearchParams};
 use otzaria_semantic_search::semantic::embedding::EmbeddingDeployment;
+use otzaria_semantic_search::semantic::keyed_set::{self, IvfFiles};
 use otzaria_semantic_search::semantic::model_package::validate_model;
 use otzaria_semantic_search::semantic::official_index::{
     readable_store_for, LocalModel, OfficialIndexConfig, OfficialSemanticIndex, ReloadOutcome,
 };
 use otzaria_semantic_search::semantic::resolve::{BookSet, CandidateResolver};
 use otzaria_semantic_search::semantic::segment_set::{
-    self, CompactionPolicy, InstallExpectation, InstallSource, IvfFiles, ReleaseManifest,
+    CompactionPolicy, InstallExpectation, ReleaseManifest,
 };
 use otzaria_semantic_search::semantic::types::{SearchFilters, SearchMode};
 use otzaria_semantic_search::semantic::versioning::{
@@ -125,7 +127,6 @@ pub struct CompactPolicy {
     pub max_segments: Option<u32>,
     pub max_dead_ratio: Option<f64>,
     pub min_free_space_factor: Option<f64>,
-    pub refresh_hints: Option<bool>,
     pub force: Option<bool>,
 }
 
@@ -214,10 +215,8 @@ pub struct CompactResult {
     pub generation: u64,
     pub bytes_before: u64,
     pub bytes_after: u64,
-    pub slots_before: u64,
-    pub slots_after: u64,
-    pub records_pruned: u64,
-    pub hints_refreshed: u64,
+    pub vectors_before: u64,
+    pub vectors_after: u64,
     pub elapsed_ms: u64,
     /// Whether the engine moved to the compacted generation.
     pub reloaded: bool,
@@ -288,6 +287,8 @@ pub struct InstallReport {
 pub struct Engine {
     coordinator: HybridCoordinator,
     vectors_dir: PathBuf,
+    /// Each generation's key directory, opened or built as the engine opens it.
+    directories: Arc<DirectorySource>,
     resolver: RwLock<Arc<dyn CandidateResolver>>,
     /// The query model, for the highlight cache's keys.
     model_key: String,
@@ -340,7 +341,7 @@ impl ModelSpec {
 /// The installed model the set at `vectors_dir` accepts, of `precision` when asked; refused
 /// with what the set needs and what is there.
 fn installed_model(vectors_dir: &Path, precision: Option<&str>) -> Result<model::Installed> {
-    let info = segment_set::info(vectors_dir)?.ok_or_else(|| {
+    let info = keyed_set::info(vectors_dir)?.ok_or_else(|| {
         Error::NotFound(format!(
             "no vector set is installed at {}; check for updates first",
             vectors_dir.display()
@@ -424,7 +425,7 @@ impl Engine {
             },
             None => {
                 let found = installed_model(&request.vectors_dir, request.precision.as_deref())?;
-                let family = segment_set::info(&request.vectors_dir)?
+                let family = keyed_set::info(&request.vectors_dir)?
                     .map(|info| info.identity.model)
                     .ok_or_else(|| Error::NotFound("the vector set is gone".into()))?;
                 OpenedModel {
@@ -441,18 +442,22 @@ impl Engine {
         let (family, package) = (&opened.spec.family, &opened.spec.package);
         let model = opened.spec.local();
         let model_key = format!("{}/{}", family.family_id, package.checksum);
-        let index = OfficialSemanticIndex::open(OfficialIndexConfig {
-            vectors_dir: request.vectors_dir.clone(),
-            text: TextIdentity::with_line_text_version(
-                request.line_text_version.unwrap_or(LINE_TEXT_VERSION),
-            ),
-            model,
-            deployment: EmbeddingDeployment {
-                onnx_runtime: request.onnx_runtime.clone(),
-                ..Default::default()
+        let directories = Arc::new(DirectorySource::new());
+        let index = OfficialSemanticIndex::open_keyed(
+            OfficialIndexConfig {
+                vectors_dir: request.vectors_dir.clone(),
+                text: TextIdentity::with_line_text_version(
+                    request.line_text_version.unwrap_or(LINE_TEXT_VERSION),
+                ),
+                model,
+                deployment: EmbeddingDeployment {
+                    onnx_runtime: request.onnx_runtime.clone(),
+                    ..Default::default()
+                },
+                scan_threads: request.scan_threads.and_then(NonZeroUsize::new),
             },
-            scan_threads: request.scan_threads.and_then(NonZeroUsize::new),
-        })?;
+            directories.clone(),
+        )?;
         let loaded = &index.identity().model;
         if family.tokenizer_checksum != loaded.tokenizer_checksum {
             return Err(Error::Invalid(format!(
@@ -460,10 +465,11 @@ impl Engine {
                 family.tokenizer_checksum, loaded.tokenizer_checksum
             )));
         }
-        let resolver = resolver_for(&request.vectors_dir, index.generation())?;
+        let resolver = resolver_for(&directories, &request.vectors_dir, index.generation());
         Ok(Self {
             coordinator: HybridCoordinator::with_official_index(index),
             vectors_dir: request.vectors_dir,
+            directories,
             resolver: RwLock::new(resolver),
             model_key,
             model: opened,
@@ -479,7 +485,7 @@ impl Engine {
 
     /// What `vectors_dir` holds, without opening it; `None` when nothing is installed.
     pub fn vectors_info(vectors_dir: &Path) -> Result<Option<VectorsInfo>> {
-        Ok(segment_set::info(vectors_dir)?.map(|info| VectorsInfo {
+        Ok(keyed_set::info(vectors_dir)?.map(|info| VectorsInfo {
             models_installed: model::precisions(vectors_dir, &info.identity.model),
             generation: info.generation,
             library_version: info.library_version,
@@ -558,7 +564,7 @@ impl Engine {
     /// Opens the generation `CURRENT` names now, after an update or a compaction. Vectors
     /// that need another model are refused: open the engine again.
     pub fn reload(&self) -> Result<ReloadResult> {
-        if let Some(info) = segment_set::info(&self.vectors_dir)? {
+        if let Some(info) = keyed_set::info(&self.vectors_dir)? {
             if !info
                 .identity
                 .model
@@ -575,7 +581,7 @@ impl Engine {
         let outcome = self.coordinator.reload_semantic_vectors()?;
         let reloaded = matches!(outcome, Some(ReloadOutcome::Reloaded { .. }));
         if reloaded {
-            let resolver = resolver_for(&self.vectors_dir, self.generation())?;
+            let resolver = resolver_for(&self.directories, &self.vectors_dir, self.generation());
             *self.resolver.write().unwrap_or_else(|e| e.into_inner()) = resolver;
             self.coordinator.clear_query_cache();
         }
@@ -635,45 +641,26 @@ impl Engine {
         Ok(result)
     }
 
-    /// The stored vector of a line: the book's slot holding the line's first window key in
-    /// the key file, wherever the line was when the set was built; without a key file, through
-    /// the set's records, right while the host's library version is the set's.
+    /// The stored vector of a line: the code its first window with one uses, through the
+    /// key directory of the open generation.
     fn line_vector(&self, book_id: u64, line_index: u64) -> Result<Vec<f32>> {
-        let slots = self.coordinator.book_slots(&book_key(check_id(book_id)?))?;
-        let keys =
-            crate::resolver::key_file_for(&self.vectors_dir, slots.generation)?.and_then(|file| {
-                let index = file.find(i64::try_from(book_id).ok()?)?;
-                let block = file.block(index);
-                let line = usize::try_from(line_index)
-                    .ok()
-                    .filter(|&l| l < block.lines())?;
-                Some(block.keys[block.windows(line)].to_vec())
-            });
-        let by_key = keys.as_ref().and_then(|keys| {
-            keys.iter().find_map(|&key| {
-                slots
-                    .slots
-                    .iter()
-                    .find(|s| s.slot.key.column_value() == key)
-            })
-        });
-        let slot = by_key
-            .or_else(|| {
-                slots
-                    .slots
-                    .iter()
-                    .filter(|s| u64::from(s.hint) == line_index)
-                    .min_by_key(|s| s.window)
-            })
+        let generation = self.generation();
+        let directory = self
+            .directories
+            .cached(&self.vectors_dir.join(format!("gen-{generation:06}")))
+            .ok_or_else(|| Error::NotFound("no key directory is open".into()))?;
+        let position = i64::try_from(check_id(book_id)?)
+            .ok()
+            .and_then(|id| directory.key_file().find(id))
+            .zip(usize::try_from(line_index).ok())
+            .and_then(|(book, line)| directory.line_code(book, line))
             .ok_or_else(|| {
                 Error::NotFound(format!(
                     "book {book_id} line {line_index} has no vector in this set"
                 ))
             })?;
         self.coordinator
-            .decode_slots(&[slot.slot], slots.generation)?
-            .pop()
-            .flatten()
+            .decode_position(position, generation)?
             .ok_or_else(|| {
                 Error::NotFound("the set changed while reading the line's vector".into())
             })
@@ -805,14 +792,13 @@ impl Engine {
             min_free_space_factor: policy
                 .min_free_space_factor
                 .unwrap_or(default.min_free_space_factor),
-            refresh_hints: policy.refresh_hints.unwrap_or(default.refresh_hints),
+            refresh_hints: false,
             force: policy.force.unwrap_or(default.force),
         };
-        let live = live_keys_for(&self.vectors_dir)?;
-        let report = segment_set::compact(
+        let report = keyed_set::compact(
             &self.vectors_dir,
             &policy,
-            live.as_deref(),
+            self.directories.as_ref(),
             &CancellationToken::new(),
         )?;
         let reload = self.reload()?;
@@ -822,10 +808,8 @@ impl Engine {
             generation: report.generation,
             bytes_before: report.bytes_before,
             bytes_after: report.bytes_after,
-            slots_before: report.slots_before,
-            slots_after: report.slots_after,
-            records_pruned: report.records_pruned,
-            hints_refreshed: report.hints_refreshed,
+            vectors_before: report.vectors_before,
+            vectors_after: report.vectors_after,
             elapsed_ms: report.elapsed_ms,
             reloaded: reload.reloaded,
         })
@@ -833,7 +817,7 @@ impl Engine {
 
     /// Reads every block of the set against its checksums (the whole set).
     pub fn verify(&self) -> Result<VerifyResult> {
-        let report = segment_set::scrub(&self.vectors_dir, &CancellationToken::new())?;
+        let report = keyed_set::scrub(&self.vectors_dir, &CancellationToken::new())?;
         Ok(VerifyResult {
             generation: report.generation,
             segments: report.segments,
@@ -849,9 +833,9 @@ impl Engine {
             .coordinator
             .opened_vector_generation()
             .ok_or_else(|| Error::NotFound("no vector set is open".into()))?;
-        let report = segment_set::retire_previous_for_open_generation(
+        let report = keyed_set::retire_previous(
             &self.vectors_dir,
-            &opened,
+            Some(&opened),
             &CancellationToken::new(),
         )?;
         Ok(RetireResult {
@@ -919,9 +903,8 @@ pub(crate) struct InstallFiles<'a> {
     pub model: &'a ModelSpec,
     pub line_text_version: u32,
     pub manifest: &'a Path,
-    pub segment: &'a Path,
     pub published_sha256: Option<String>,
-    pub ivf_index: Option<&'a Path>,
+    pub ivf_index: &'a Path,
     pub ivf_rotation: Option<&'a Path>,
 }
 
@@ -946,24 +929,16 @@ pub(crate) fn install(files: &InstallFiles<'_>) -> Result<InstallReport> {
         },
         published_manifest_sha256: files.published_sha256.clone(),
     };
-    let source = InstallSource {
-        segment: files.segment,
-        manifest_json: &manifest_json,
-    };
-    let cancel = CancellationToken::new();
-    let report = match files.ivf_index {
-        Some(index) => segment_set::install_package_with_ivf(
-            files.vectors_dir,
-            &source,
-            &IvfFiles {
-                index,
-                rotation: files.ivf_rotation,
-            },
-            &expect,
-            &cancel,
-        ),
-        None => segment_set::install_package(files.vectors_dir, &source, &expect, &cancel),
-    }?;
+    let report = keyed_set::install(
+        files.vectors_dir,
+        &manifest_json,
+        &IvfFiles {
+            index: files.ivf_index,
+            rotation: files.ivf_rotation,
+        },
+        &expect,
+        &CancellationToken::new(),
+    )?;
     Ok(InstallReport {
         kind: serde_json::to_value(report.kind)
             .ok()

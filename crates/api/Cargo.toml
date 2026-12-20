@@ -28,6 +28,7 @@ url = "2"
 # Release files are published zstd-compressed.
 zstd = { version = "0.13", default-features = false }
 lru = "0.16"
+log = "0.4"
 # HTTP over rustls with ring: built in, no system TLS and no C toolchain beyond ring's own
 # assembly.
 ureq = { version = "3", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"] }

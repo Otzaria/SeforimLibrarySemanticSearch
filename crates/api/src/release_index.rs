@@ -2,10 +2,11 @@
 //! directories, beside the reader so the two cannot drift. `tools/release-index` runs it.
 //!
 //! A package directory is what the release build left: one release manifest (`release.json`
-//! or `<stem>.manifest.json`); the segment, as the files the manifest lists (compressed,
-//! perhaps split) or else `segment.oxv`; the IVF files the manifest names (`*.ivf.faiss`,
-//! `*.ivf.rot`); and the key file (a base) or key delta (a delta) `key-delta pack` put there.
-//! Every file is hashed (streamed) and checked against the manifest.
+//! or `<stem>.manifest.json`); the IVF index, as the files the manifest lists (compressed,
+//! perhaps split) or else the `*.ivf.faiss` it names, and its rotation (`*.ivf.rot`);
+//! and the key file and key extras (a base) or their deltas (a delta) `key-delta pack` put
+//! there. The server's segment is not published. Every file is hashed (streamed) and checked
+//! against the manifest.
 //!
 //! A model directory holds `model.json` (the family's identity) and no release manifest: its
 //! graphs, each checked to be one of the family's query packages, `tokenizer.json`, any
@@ -143,22 +144,27 @@ fn sidecar(
     }
 }
 
-/// The segment as published: the files the manifest lists, in order, or `segment.oxv`.
-fn segment(dir: &Path, prefix: &str, manifest: &ReleaseManifest) -> Result<IndexFile> {
+/// The IVF index as published: the files the manifest lists, in order (compressed, perhaps
+/// split), or the one `.ivf.faiss` beside it.
+fn ivf_file(
+    dir: &Path,
+    prefix: &str,
+    manifest: &ReleaseManifest,
+    index: &ReleaseSegment,
+) -> Result<IndexFile> {
     if manifest.files.is_empty() {
-        return checked(
-            &dir.join("segment.oxv"),
-            format!("{prefix}segment.oxv"),
-            &manifest.segment,
-        );
+        return Ok(sidecar(dir, prefix, ".ivf.faiss", Some(index))?.expect("named"));
     }
     let compression = &manifest.files[0].compression;
     let mut whole = Sha256::new();
     let mut parts = Vec::new();
     for listed in &manifest.files {
-        if listed.compression != *compression {
+        if listed.compression != *compression
+            || listed.uncompressed_sha256 != index.sha256
+            || listed.uncompressed_size != index.size
+        {
             return Err(bad(format!(
-                "{}: the manifest lists files compressed differently",
+                "{}: the manifest lists files compressed differently, or of another index",
                 dir.display()
             )));
         }
@@ -277,23 +283,61 @@ pub fn package(dir: &Path, prefix: &str) -> Result<Option<IndexPackage>> {
             )))
         }
     };
-    let ivf = manifest.ivf.as_ref();
+    let (extras_file, extras_delta) = (
+        dir.join(line_keys::extras::FILE_NAME),
+        dir.join(line_keys::extras::DELTA_FILE_NAME),
+    );
+    let extras = match (from, extras_file.exists(), extras_delta.exists()) {
+        (_, false, false) => None,
+        (None, true, false) => {
+            let read = line_keys::Extras::read(&extras_file)
+                .map_err(|e| bad(format!("{}: {}", extras_file.display(), e.0)))?;
+            if read.library_version != to {
+                return Err(bad(format!(
+                    "{} is for library {}, the package reaches {to}",
+                    extras_file.display(),
+                    read.library_version
+                )));
+            }
+            Some(&extras_file)
+        }
+        (Some(from), false, true) => {
+            let versions = line_keys::extras::delta_versions(&extras_delta)
+                .map_err(|e| bad(format!("{}: {}", extras_delta.display(), e.0)))?;
+            if versions != (from, to) {
+                return Err(bad(format!(
+                    "{} leads from {} to {}, the package from {from} to {to}",
+                    extras_delta.display(),
+                    versions.0,
+                    versions.1
+                )));
+            }
+            Some(&extras_delta)
+        }
+        _ => {
+            return Err(bad(format!(
+                "{}: a base carries the key extras only, a delta their delta only",
+                dir.display()
+            )))
+        }
+    };
+    let Some(ivf) = manifest.ivf.as_ref() else {
+        return Err(bad(format!(
+            "{}: the release names no IVF index, which is what devices download",
+            manifest_path.display()
+        )));
+    };
+    let ivf_index = ivf_file(dir, prefix, &manifest, &ivf.index)?;
+    let published = |path: &Path| index_file(path, format!("{prefix}{}", name(path)));
     Ok(Some(IndexPackage {
         from,
         to,
         identity: Some(manifest.identity_digest.clone()),
-        manifest: index_file(&manifest_path, format!("{prefix}{}", name(&manifest_path)))?,
-        segment: segment(dir, prefix, &manifest)?,
-        ivf_index: sidecar(dir, prefix, ".ivf.faiss", ivf.map(|i| &i.index))?,
-        ivf_rotation: sidecar(
-            dir,
-            prefix,
-            ".ivf.rot",
-            ivf.and_then(|i| i.rotation.as_ref()),
-        )?,
-        keys: keys
-            .map(|path| index_file(path, format!("{prefix}{}", name(path))))
-            .transpose()?,
+        manifest: published(&manifest_path)?,
+        ivf_index,
+        ivf_rotation: sidecar(dir, prefix, ".ivf.rot", ivf.rotation.as_ref())?,
+        keys: keys.map(|path| published(path)).transpose()?,
+        key_extras: extras.map(|path| published(path)).transpose()?,
     }))
 }
 
@@ -356,6 +400,19 @@ pub fn index(packages: Vec<IndexPackage>) -> Result<ReleaseIndex> {
             {
                 return Err(bad(format!(
                     "{} carries a key delta, and {} no key file to apply it to",
+                    named(p),
+                    named(before)
+                )));
+            }
+        }
+        if let Some(from) = p.from.filter(|_| p.key_extras.is_some()) {
+            if let Some(before) = index
+                .packages
+                .iter()
+                .find(|b| b.to == from && b.key_extras.is_none())
+            {
+                return Err(bad(format!(
+                    "{} carries a key extras delta, and {} no key extras to apply it to",
                     named(p),
                     named(before)
                 )));

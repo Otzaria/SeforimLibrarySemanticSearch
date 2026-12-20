@@ -58,10 +58,10 @@ fn package(from: Option<u32>, to: u32, size: u64) -> IndexPackage {
         to,
         identity: None,
         manifest: file(0),
-        segment: file(size),
-        ivf_index: None,
+        ivf_index: file(size),
         ivf_rotation: None,
         keys: None,
+        key_extras: None,
     }
 }
 
@@ -105,10 +105,6 @@ mod fixture;
 mod with_a_set {
     use super::*;
     use otzaria_semantic_search::cancellation::CancellationToken;
-    use otzaria_semantic_search::semantic::resolve::{
-        BookSet, CandidateResolver, ResolveError, ResolvedLine, VectorHit,
-    };
-    use otzaria_semantic_search::semantic::types::SearchFilters;
     use seforim_semantic::update::check_for_updates;
     use std::path::{Path, PathBuf};
     use std::sync::Mutex;
@@ -133,52 +129,6 @@ mod with_a_set {
     impl Drop for Scratch {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
-
-    /// Takes every record where it was built: enough to follow a hit through to a result.
-    struct AtTheHint;
-
-    impl CandidateResolver for AtTheHint {
-        fn generation(&self) -> u64 {
-            1
-        }
-
-        fn admissible_books(
-            &self,
-            filters: Option<&SearchFilters>,
-        ) -> std::result::Result<Option<BookSet>, ResolveError> {
-            Ok(filters
-                .and_then(|f| f.book_paths.clone())
-                .map(|books| books.into_iter().collect()))
-        }
-
-        fn resolve(
-            &self,
-            hits: &[VectorHit],
-            filters: Option<&SearchFilters>,
-            _cancel: &CancellationToken,
-        ) -> std::result::Result<Vec<ResolvedLine>, ResolveError> {
-            let admitted = self.admissible_books(filters)?;
-            Ok(hits
-                .iter()
-                .enumerate()
-                .flat_map(|(i, hit)| hit.records.iter().map(move |r| (i, r)))
-                .filter(|(_, r)| admitted.as_ref().is_none_or(|b| b.contains(&r.book)))
-                .map(|(i, r)| ResolvedLine {
-                    window: r.window,
-                    hit: i as u32,
-                    line_id: u64::from(r.hint),
-                    file_path: r.book.to_string(),
-                    section_id: 0,
-                    line_hash: 0,
-                    segment: u64::from(r.hint),
-                    is_pdf: false,
-                    facets: Vec::new().into(),
-                    title: String::new(),
-                    reference: String::new(),
-                })
-                .collect())
         }
     }
 
@@ -211,7 +161,7 @@ mod with_a_set {
     }
 
     /// Updates, opens, searches, finds similar lines, moves to a newer release, and keeps the
-    /// set in order, all through the API with the seam's resolver (none yet).
+    /// set in order, all through the API and its key directory.
     #[test]
     fn a_host_session() {
         let scratch = Scratch::new("session");
@@ -243,20 +193,17 @@ mod with_a_set {
         assert_eq!((info.generation, info.set_books), (1, 2));
         assert_eq!(info.model_family, "api-test-family");
 
-        // The seam's resolver resolves nothing yet, and says why.
         let query = SearchRequest {
             k: 5,
             ..SearchRequest::new("ויאמר אלהים יהי אור")
         };
         let result = engine.search(&query).unwrap();
-        assert!(result.hits.is_empty() && !result.semantic_available);
-        assert!(result.fallback_reason.unwrap().contains("resolver"));
+        assert!(result.semantic_available, "{:?}", result.fallback_reason);
+        assert_eq!((result.hits[0].book_id, result.hits[0].line_index), (1, 2));
 
         // The scan itself runs, and filters by book.
         let scan = engine.debug_scan(&query).unwrap();
         assert_eq!(scan.hits.len(), 5);
-        let best = &scan.hits[0].records[0];
-        assert_eq!((best.book_id, best.line_index), (Some(1), 2));
         let only_two = engine
             .debug_scan(&SearchRequest {
                 books: Some(vec![2]),
@@ -264,10 +211,6 @@ mod with_a_set {
             })
             .unwrap();
         assert_eq!(only_two.hits.len(), 2);
-        assert!(only_two
-            .hits
-            .iter()
-            .all(|h| h.records[0].book_id == Some(2)));
 
         let bad_k = engine
             .search(&SearchRequest {
@@ -285,8 +228,10 @@ mod with_a_set {
         assert!(none.hits.is_empty());
 
         let similar = engine.similar(&SimilarRequest::new(1, 0)).unwrap();
-        assert!(similar.hits.is_empty());
-        assert!(similar.fallback_reason.unwrap().contains("resolver"));
+        assert!(similar
+            .hits
+            .iter()
+            .all(|h| (h.book_id, h.line_index) != (1, 0)));
         assert!(matches!(
             engine.similar(&SimilarRequest::new(9, 0)),
             Err(Error::NotFound(_))
@@ -309,6 +254,7 @@ mod with_a_set {
         // The server publishes v31; the open engine moves to it on reload.
         let out = fixture.index.parent().unwrap();
         fixture::release(out, &fixture.model_path, 31, &fixture::LINES[1..]);
+        fixture::keys(out, 31, &fixture::LINES[1..], None);
         fixture::index(out, 31, &[(None, 31)]);
         let newer = Engine::check_for_updates(check).wait().unwrap();
         assert_eq!((newer.from, newer.to), (Some(30), Some(31)));
@@ -345,7 +291,7 @@ mod with_a_set {
     }
 
     #[test]
-    fn a_resolver_turns_hits_into_lines() {
+    fn searches_page_filter_and_find_similar_lines() {
         let scratch = Scratch::new("resolver");
         let fixture = fixture::write(&scratch.0.join("fixture"));
         let vectors = scratch.0.join("vectors");
@@ -355,15 +301,12 @@ mod with_a_set {
         let engine = open(&vectors, &fixture).unwrap();
         let search = |k, offset, books| {
             engine
-                .search_with(
-                    &SearchRequest {
-                        query: "ויאמר אלהים יהי אור".into(),
-                        k,
-                        offset,
-                        books,
-                    },
-                    &AtTheHint,
-                )
+                .search(&SearchRequest {
+                    query: "ויאמר אלהים יהי אור".into(),
+                    k,
+                    offset,
+                    books,
+                })
                 .unwrap()
         };
         let all = search(5, 0, None);
@@ -379,14 +322,11 @@ mod with_a_set {
 
         let similar = |books| {
             engine
-                .similar_with(
-                    &SimilarRequest {
-                        k: 3,
-                        books,
-                        ..SimilarRequest::new(1, 2)
-                    },
-                    &AtTheHint,
-                )
+                .similar(&SimilarRequest {
+                    k: 3,
+                    books,
+                    ..SimilarRequest::new(1, 2)
+                })
                 .unwrap()
         };
         let like = similar(None);
@@ -449,7 +389,7 @@ mod with_a_set {
 
         let text = std::fs::read_to_string(&fixture.index).unwrap();
         let mut index: serde_json::Value = serde_json::from_str(&text).unwrap();
-        index["packages"][0]["segment"]["sha256"] = serde_json::json!("00".repeat(32));
+        index["packages"][0]["ivf_index"]["sha256"] = serde_json::json!("00".repeat(32));
         std::fs::write(&fixture.index, index.to_string()).unwrap();
         let error =
             check_for_updates(&request, &snapshot(), &CancellationToken::new()).unwrap_err();
@@ -518,11 +458,12 @@ mod with_a_set {
         let vectors = scratch.0.join("vectors");
         let base = serve(fixture.index.parent().unwrap().to_path_buf());
 
-        // Half of the segment arrived before the connection dropped.
+        // Half of the index arrived before the connection dropped.
         let index: serde_json::Value =
             serde_json::from_slice(&std::fs::read(&fixture.index).unwrap()).unwrap();
-        let segment = &index["packages"][0]["segment"];
-        let bytes = std::fs::read(fixture.package_dir.join("segment.oxv")).unwrap();
+        let segment = &index["packages"][0]["ivf_index"];
+        let url = segment["url"].as_str().unwrap();
+        let bytes = std::fs::read(fixture.index.parent().unwrap().join(url)).unwrap();
         let incoming = vectors.join("incoming");
         std::fs::create_dir_all(&incoming).unwrap();
         std::fs::write(
@@ -550,8 +491,6 @@ mod with_a_set {
         let scratch = Scratch::new("keys");
         let fixture = fixture::write(&scratch.0.join("fixture"));
         let out = fixture.index.parent().unwrap();
-        fixture::keys(out, 30, &fixture::LINES, None);
-        fixture::index(out, 30, &[(None, 30)]);
         let vectors = scratch.0.join("vectors");
         let check = update_request(&vectors, &fixture, file_url(&fixture.index));
         Engine::check_for_updates(check.clone()).wait().unwrap();
@@ -620,8 +559,6 @@ mod with_a_set {
         let scratch = Scratch::new("bad-keys");
         let fixture = fixture::write(&scratch.0.join("fixture"));
         let out = fixture.index.parent().unwrap();
-        fixture::keys(out, 30, &fixture::LINES, None);
-        fixture::index(out, 30, &[(None, 30)]);
         let vectors = scratch.0.join("vectors");
         let request = update_request(&vectors, &fixture, file_url(&fixture.index));
         check_for_updates(&request, &snapshot(), &CancellationToken::new()).unwrap();

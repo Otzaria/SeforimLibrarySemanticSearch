@@ -13,10 +13,10 @@ fn package(from: Option<u32>, to: u32, size: u64, identity: &str) -> IndexPackag
         to,
         identity: Some(identity.to_string()),
         manifest: file(0),
-        segment: file(size),
-        ivf_index: None,
+        ivf_index: file(size),
         ivf_rotation: None,
         keys: None,
+        key_extras: None,
     }
 }
 
@@ -163,6 +163,16 @@ mod with_packages {
         path
     }
 
+    /// The IVF index a release directory publishes.
+    fn ivf_file(dir: &Path) -> PathBuf {
+        std::fs::read_dir(dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .find(|p| p.to_string_lossy().ends_with(".ivf.faiss"))
+            .unwrap()
+    }
+
     fn checksum(graph: &Path) -> String {
         validate_model(graph).unwrap().checksum().to_string()
     }
@@ -300,8 +310,8 @@ mod with_packages {
         let good = publish(&out_b);
 
         let mut broken = read(&good);
-        let wrong = fixture.package_dir.join("segment.oxv");
-        broken.packages[0].segment = index_file(&wrong, url(&wrong)).unwrap();
+        let wrong = ivf_file(&fixture.package_dir);
+        broken.packages[0].ivf_index = index_file(&wrong, url(&wrong)).unwrap();
         let broken_path = out_b.join("broken.json");
         write(&broken, &broken_path).unwrap();
         assert!(check(&vectors, &broken_path, None).is_err());
@@ -344,6 +354,7 @@ mod with_packages {
         .unwrap();
         std::fs::remove_dir_all(&fixture.package_dir).unwrap();
         fixture::release_as(out, &fixture.model_path, family, 30, &fixture::LINES);
+        fixture::keys(out, 30, &fixture::LINES, None);
         let index = publish(out);
         assert_eq!(read(&index).models[0].packages.len(), 2);
 
@@ -382,7 +393,7 @@ mod with_packages {
     /// Serves `root` over HTTP; a request for `gate` waits, after saying so, until released.
     fn serve(
         root: PathBuf,
-        gate: &'static str,
+        gate: String,
     ) -> (
         String,
         std::sync::mpsc::Receiver<()>,
@@ -397,8 +408,12 @@ mod with_packages {
         let released = Arc::new(Mutex::new(released));
         std::thread::spawn(move || {
             for stream in listener.incoming().flatten() {
-                let (root, requested, released) =
-                    (root.clone(), requested.clone(), released.clone());
+                let (root, gate, requested, released) = (
+                    root.clone(),
+                    gate.clone(),
+                    requested.clone(),
+                    released.clone(),
+                );
                 std::thread::spawn(move || {
                     let mut stream = stream;
                     let mut head = Vec::new();
@@ -562,7 +577,14 @@ mod with_packages {
         assert_eq!(answers(&engine), (1, 2));
 
         // Cancelled while B's base downloads, after B's model is in: A stays.
-        let (base, requested, release) = serve(out_b.clone(), "release-v31/segment.oxv");
+        let gate = format!(
+            "release-v31/{}",
+            ivf_file(&out_b.join("release-v31"))
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+        );
+        let (base, requested, release) = serve(out_b.clone(), gate);
         let update = Engine::check_for_updates(from_catalogue(
             &vectors,
             &catalogue_path,

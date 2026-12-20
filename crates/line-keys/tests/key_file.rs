@@ -1,13 +1,17 @@
-//! The key file, its deltas and the resolver over a small fixture library, end to end: two
-//! library versions written by the server's writer, the delta between them built and applied,
-//! and a scan's hits resolved over the result.
+//! The key file, its deltas, the key directory and the resolver over a small fixture library,
+//! end to end: two library versions written by the server's writer, the delta between them
+//! built and applied, a generation's directory built over them, and a scan's hits resolved.
 
-use line_keys::{delta, KeyFile, KeyFileResolver, KeyFileWriter};
+use line_keys::directory::{self, KeyDirectory, Source, ALIAS, NONE};
+use line_keys::{delta, Extras, KeyFile, KeyFileResolver, KeyFileWriter};
 use otzaria_semantic_search::cancellation::CancellationToken;
 use otzaria_semantic_search::semantic::chunk_key::ChunkKey;
+use otzaria_semantic_search::semantic::ivf::fixture::Quantizer;
+use otzaria_semantic_search::semantic::ivf::layout::IvfLayout;
+use otzaria_semantic_search::semantic::keyed_set::KeyCatalog;
 use otzaria_semantic_search::semantic::oxv::occurrence::ALIAS_WINDOW;
 use otzaria_semantic_search::semantic::resolve::{
-    CandidateResolver, LiveKeySource, RecordRef, ResolvedLine, VectorHit,
+    BookSet, CandidateResolver, ResolvedLine, VectorHit,
 };
 use otzaria_semantic_search::semantic::types::SearchFilters;
 use std::path::{Path, PathBuf};
@@ -67,26 +71,66 @@ fn key(v: u64) -> ChunkKey {
     ChunkKey(k)
 }
 
-fn record(book: i64, hint: u32, window: u8) -> RecordRef {
-    RecordRef {
-        book: Arc::from(format!("id:{book}")),
-        hint,
-        window,
-        anchor: None,
-    }
-}
-
-fn hit(k: u64, score: f32, records: Vec<RecordRef>) -> VectorHit {
+fn hit(k: u64, score: f32) -> VectorHit {
     VectorHit {
         window_penalty: 0.05,
         applied_penalty: 0.0,
         score,
         key: key(k),
-        records,
+        records: Vec::new(),
         window: 0,
         seg: 0,
         slot: 0,
     }
+}
+
+/// An index of `ids`, in this order, at `dir/name`.
+fn index(dir: &Dir, name: &str, ids: &[u64]) -> IvfLayout {
+    let items: Vec<(i64, Vec<f32>)> = ids
+        .iter()
+        .map(|&id| {
+            let x = (id % 97) as f32 / 97.0;
+            (id as i64, vec![x, 1.0 - x, 0.5, x * x])
+        })
+        .collect();
+    let mut quantizer =
+        Quantizer::fit(&items.iter().map(|(_, v)| v.clone()).collect::<Vec<_>>(), 2);
+    quantizer.centroids = vec![1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0];
+    let path = dir.at(name);
+    quantizer.write(&items, &path).unwrap();
+    IvfLayout::open(&path).unwrap()
+}
+
+/// The directory of `segments` (each its ids) over the key file at `keys` and `extras`.
+fn directory(dir: &Dir, keys: &Path, extras: &Extras, segments: &[Vec<u64>]) -> Arc<KeyDirectory> {
+    let layouts: Vec<IvfLayout> = segments
+        .iter()
+        .enumerate()
+        .map(|(seg, ids)| index(dir, &format!("seg{seg}.ivf.faiss"), ids))
+        .collect();
+    let names: Vec<String> = (0..segments.len())
+        .map(|seg| format!("{seg:032x}"))
+        .collect();
+    let sources: Vec<Source<'_>> = layouts
+        .iter()
+        .zip(&names)
+        .map(|(layout, id)| Source { id, layout })
+        .collect();
+    let file = Arc::new(KeyFile::open(keys).unwrap());
+    let out = dir.at("keys.okd");
+    let _ = std::fs::remove_file(&out);
+    Arc::new(KeyDirectory::open_or_build(&out, file, extras, &sources).unwrap())
+}
+
+/// Every key the key file at `path` holds, each once.
+fn all_keys(path: &Path) -> Vec<u64> {
+    let file = KeyFile::open(path).unwrap();
+    let mut keys: Vec<u64> = (0..file.books().len())
+        .flat_map(|b| file.block(b).keys.to_vec())
+        .collect();
+    keys.sort_unstable();
+    keys.dedup();
+    keys
 }
 
 fn places(lines: &[ResolvedLine]) -> Vec<(u32, String, u64, u8)> {
@@ -318,36 +362,34 @@ fn an_unchanged_library_has_an_empty_delta() {
 fn resolver(dir: &Dir) -> KeyFileResolver {
     let path = dir.at("v2");
     write(&path, 42, &library_v2());
-    KeyFileResolver::new(Arc::new(KeyFile::open(&path).unwrap()))
+    let keys = all_keys(&path);
+    let extras = Extras::new(42, Vec::new(), Vec::new());
+    KeyFileResolver::new(directory(dir, &path, &extras, &[keys]), 5)
 }
 
 #[test]
-fn a_hit_resolves_at_its_hint_then_nearest_in_its_book_then_anywhere() {
+fn a_hit_resolves_to_every_line_that_holds_its_key_in_the_admitted_books() {
     let dir = Dir::new("resolve");
     let r = resolver(&dir);
     assert_eq!(r.library_version(), 42);
     let cancel = CancellationToken::new();
     let hits = vec![
-        // At its hint (built-at line 7 is 10 now: three lines were inserted before it).
-        hit(1007, 0.9, vec![record(1, 10, 0)]),
-        // Moved within its book: 55 is now at 193.
-        hit(1055, 0.8, vec![record(1, 55, 0)]),
-        // Its book is gone; the text is in book 4 now: the pass over the file finds it.
-        hit(1150, 0.7, vec![record(3, 0, 0)]),
+        hit(1007, 0.9),
+        // In book 1, and in book 4 since.
+        hit(1150, 0.7),
         // A later window of a line.
-        hit(2101, 0.6, vec![record(2, 2, 1)]),
+        hit(2101, 0.6),
         // Nowhere any more.
-        hit(3007, 0.5, vec![record(3, 7, 0)]),
+        hit(3007, 0.5),
     ];
     let lines = r.resolve(&hits, None, &cancel).unwrap();
     assert_eq!(
         places(&lines),
         vec![
             (0, "id:1".into(), 10, 0),
-            (1, "id:1".into(), 198, 0),
-            (2, "id:1".into(), 150 - 10 + 3, 0),
-            (2, "id:4".into(), 1, 0),
-            (3, "id:2".into(), 2, 1),
+            (1, "id:1".into(), 150 - 10 + 3, 0),
+            (1, "id:4".into(), 1, 0),
+            (2, "id:2".into(), 2, 1),
         ]
     );
     assert_eq!(lines[0].line_id, 1 << 32 | 10);
@@ -358,7 +400,7 @@ fn a_hit_resolves_at_its_hint_then_nearest_in_its_book_then_anywhere() {
         ..SearchFilters::default()
     };
     let lines = r.resolve(&hits, Some(&filters), &cancel).unwrap();
-    assert_eq!(places(&lines), vec![(2, "id:4".into(), 1, 0)]);
+    assert_eq!(places(&lines), vec![(1, "id:4".into(), 1, 0)]);
     let admitted = r.admissible_books(Some(&filters)).unwrap().unwrap();
     assert!(admitted.contains("id:4") && admitted.len() == 1);
     // Facets are the host's.
@@ -372,12 +414,10 @@ fn a_hit_resolves_at_its_hint_then_nearest_in_its_book_then_anywhere() {
     assert_eq!(lines.len(), 2);
 }
 
-#[test]
-fn repeats_aliases_and_dedupe_follow_todays_rules() {
-    let dir = Dir::new("repeats");
+/// Book 1: key 5 on lines 0, 3, 9 and every line from 20 to 79; lines 4 and 30 hold short
+/// text 77, whose vector is 88's (line 5).
+fn repeats(dir: &Dir) -> (PathBuf, Extras) {
     let path = dir.at("lib");
-    // Book 1: key 5 on lines 0, 3, 9 and every line from 20 to 79; line 4 holds 77 at
-    // window 0 and is a short line whose alias rides on key 88 (line 5).
     let mut b1: Vec<Line> = (0..80).map(|i| one(100 + i)).collect();
     for i in [0usize, 3, 9] {
         b1[i] = one(5);
@@ -388,37 +428,31 @@ fn repeats_aliases_and_dedupe_follow_todays_rules() {
     b1[4] = one(77);
     b1[5] = one(88);
     b1[30] = one(77);
-    write(&path, 1, &[(1, b1)]);
-    let r = KeyFileResolver::new(Arc::new(KeyFile::open(&path).unwrap()));
+    write(&path, 1, &[(1, b1), (2, vec![one(5), many(300, 2)])]);
+    (path, Extras::new(1, vec![(77, 88)], vec![(1, 11)]))
+}
+
+#[test]
+fn repeats_aliases_and_dedupe_follow_todays_rules() {
+    let dir = Dir::new("repeats");
+    let (path, extras) = repeats(&dir);
+    let keys: Vec<u64> = all_keys(&path).into_iter().filter(|&k| k != 77).collect();
+    let r = KeyFileResolver::new(directory(&dir, &path, &extras, &[keys]), 1);
     let cancel = CancellationToken::new();
 
-    let lines = r
-        .resolve(&[hit(5, 0.9, vec![record(1, 3, 0)])], None, &cancel)
-        .unwrap();
+    // A line of each book first, then the books' other lines; 32 at most.
+    let lines = r.resolve(&[hit(5, 0.9)], None, &cancel).unwrap();
     assert_eq!(lines.len(), 32);
-    assert_eq!(lines[0].segment, 3);
-    let mut rest: Vec<u64> = lines[1..].iter().map(|l| l.segment).collect();
-    rest.sort_unstable();
-    assert_eq!(&rest[..2], &[0, 9]);
-
-    // The alias resolves the short line by its own key; beside its owner it is left out.
-    let alias = RecordRef {
-        anchor: Some(key(77)),
-        ..record(1, 4, ALIAS_WINDOW)
-    };
-    let lines = r
-        .resolve(&[hit(88, 0.9, vec![alias.clone()])], None, &cancel)
-        .unwrap();
     assert_eq!(
-        places(&lines),
-        vec![
-            (0, "id:1".into(), 4, ALIAS_WINDOW),
-            (0, "id:1".into(), 30, ALIAS_WINDOW)
-        ]
+        lines[..3]
+            .iter()
+            .map(|l| (l.file_path.as_str(), l.segment))
+            .collect::<Vec<_>>(),
+        vec![("id:1", 0), ("id:2", 0), ("id:1", 3)]
     );
-    let lines = r
-        .resolve(&[hit(88, 0.9, vec![record(1, 5, 0), alias])], None, &cancel)
-        .unwrap();
+
+    // The short lines resolve through their owner; beside the owner one is left out.
+    let lines = r.resolve(&[hit(88, 0.9)], None, &cancel).unwrap();
     assert_eq!(
         places(&lines),
         vec![
@@ -429,34 +463,98 @@ fn repeats_aliases_and_dedupe_follow_todays_rules() {
 
     // A line two hits resolve to stands once, for the better score.
     let lines = r
-        .resolve(
-            &[
-                hit(5, 0.5, vec![record(1, 0, 0)]),
-                hit(5, 0.7, vec![record(1, 0, 0)]),
-            ],
-            None,
-            &cancel,
-        )
+        .resolve(&[hit(5, 0.5), hit(5, 0.7)], None, &cancel)
         .unwrap();
     let first = lines.iter().find(|l| l.segment == 0).unwrap();
     assert_eq!(first.hit, 1);
-    assert_eq!(lines.iter().filter(|l| l.segment == 0).count(), 1);
-
-    // Compaction's view: the window-0 key of every line, and a record's live places.
-    let mut keys = Vec::new();
-    assert!(r.book_keys("id:1", &mut keys).unwrap());
-    assert_eq!(keys.len(), 80);
-    assert_eq!(keys[4], (4, 77));
-    assert!(!r.book_keys("id:2", &mut keys).unwrap());
-    let found = r
-        .resolve_record(key(77), &record(1, 29, 0), &cancel)
-        .unwrap()
-        .unwrap();
     assert_eq!(
-        found.iter().map(|r| r.hint).collect::<Vec<_>>(),
-        vec![30, 4]
+        lines
+            .iter()
+            .filter(|l| l.segment == 0 && l.file_path == "id:1")
+            .count(),
+        1
     );
-    assert_eq!(found[0].anchor, Some(key(77)));
+}
+
+#[test]
+fn the_directory_names_each_window_s_code_and_each_dead_code() {
+    let dir = Dir::new("directory");
+    let (path, extras) = repeats(&dir);
+    // The base: every key but 77 (a short line's) and 301 (arrived since), and 999, which
+    // no line holds; the delta ships 300 again.
+    let mut base: Vec<u64> = all_keys(&path)
+        .into_iter()
+        .filter(|&k| k != 77 && k != 301)
+        .collect();
+    base.push(999);
+    let delta = vec![300u64];
+    let d = directory(&dir, &path, &extras, &[base.clone(), delta]);
+    let n = base.len() as u32;
+    assert_eq!(d.role(5), Some(0));
+    assert_eq!(d.role(301), Some(1));
+    assert_eq!(d.role(88), Some(0));
+    assert_eq!(d.role(999), None);
+    // A code per position: base's then the delta's.
+    let position_of = |key: u64| -> u32 {
+        let codes = d.codes();
+        let file = d.key_file();
+        (0..codes.len())
+            .find(|&w| {
+                let (b, at) = d.book_of(w as u32);
+                file.block(b).keys[at] == key
+            })
+            .map(|w| codes[w])
+            .unwrap()
+    };
+    assert_eq!(position_of(300), n, "the newest copy");
+    assert_eq!(position_of(301), NONE);
+    let short = d.line_code(0, 4).unwrap();
+    assert_eq!(Some(short), d.line_code(0, 5));
+    let owner_window = (0..d.codes().len())
+        .find(|&w| d.place(w as u32) == (0, 4, 0))
+        .unwrap();
+    assert_eq!(d.codes()[owner_window] & ALIAS, ALIAS);
+    let dead: Vec<u32> = (0..=n).filter(|&p| !d.is_live(p)).collect();
+    assert_eq!(dead.len(), 2, "999, and the base's copy of 300");
+    assert!(dead.iter().all(|&p| d.ordinal(p).is_none()));
+    assert!(d.ordinal(n).is_some());
+    assert_eq!(d.aliases_of(88).len(), 2);
+    // What a filter admits: its books' codes, short lines at the alias role.
+    let books: BookSet = ["id:1"].into_iter().collect();
+    let admitted = d.admit(&books);
+    let at = admitted.positions().binary_search(&short).unwrap();
+    assert_eq!(admitted.roles()[at], 0, "line 5 holds 88 itself");
+}
+
+#[test]
+fn a_build_in_any_budget_writes_the_same_directory_and_other_inputs_rebuild_it() {
+    let dir = Dir::new("budgets");
+    let path = dir.at("v2");
+    write(&path, 42, &library_v2());
+    let keys = all_keys(&path);
+    let file = KeyFile::open(&path).unwrap();
+    let layout = index(&dir, "one.ivf.faiss", &keys);
+    let id = format!("{:032x}", 1);
+    let sources = [Source {
+        id: &id,
+        layout: &layout,
+    }];
+    let extras = Extras::new(42, vec![(9001, 1007)], vec![]);
+    let mut outputs = Vec::new();
+    for budget in [1usize, 512, 1 << 20, directory::DEFAULT_BUDGET] {
+        let out = dir.at(&format!("b{budget}.okd"));
+        let summary = directory::build(&file, &extras, &sources, &out, budget).unwrap();
+        assert_eq!(summary.windows, file.windows());
+        outputs.push(std::fs::read(&out).unwrap());
+    }
+    assert!(outputs.windows(2).all(|pair| pair[0] == pair[1]));
+    let out = dir.at("b1.okd");
+    let file = Arc::new(file);
+    assert!(KeyDirectory::open(&out, Arc::clone(&file), &extras, &sources).is_ok());
+    let other = Extras::new(42, Vec::new(), vec![]);
+    assert!(KeyDirectory::open(&out, Arc::clone(&file), &other, &sources).is_err());
+    KeyDirectory::open_or_build(&out, Arc::clone(&file), &other, &sources).unwrap();
+    assert!(KeyDirectory::open(&out, file, &other, &sources).is_ok());
 }
 
 #[test]
@@ -465,7 +563,5 @@ fn a_cancelled_resolve_says_so() {
     let r = resolver(&dir);
     let cancel = CancellationToken::new();
     cancel.cancel();
-    assert!(r
-        .resolve(&[hit(1007, 0.9, vec![record(1, 10, 0)])], None, &cancel)
-        .is_err());
+    assert!(r.resolve(&[hit(1007, 0.9)], None, &cancel).is_err());
 }

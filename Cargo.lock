@@ -631,6 +631,7 @@ dependencies = [
  "line-keys",
  "otzaria-semantic-search",
  "seforim-text",
+ "serde_json",
  "sha2",
 ]
 
@@ -676,6 +677,8 @@ dependencies = [
 name = "line-keys"
 version = "0.1.0"
 dependencies = [
+ "crc32fast",
+ "log",
  "memmap2",
  "otzaria-semantic-search",
  "sha2",
@@ -1157,6 +1160,7 @@ name = "seforim-semantic"
 version = "0.1.0"
 dependencies = [
  "line-keys",
+ "log",
  "lru",
  "otzaria-semantic-search",
  "rustls",
