@@ -96,7 +96,9 @@ pub(crate) fn parse_table(table: &[u8], footer: &Footer) -> Result<Vec<BookEntry
         return Err(bad("the table does not end at the footer"));
     }
     let books: Vec<BookEntry> = table
-        .chunks_exact(ENTRY)
+        .as_chunks::<ENTRY>()
+        .0
+        .iter()
         .map(|e| BookEntry {
             id: u64_at(e, 0) as i64,
             offset: u64_at(e, 8),

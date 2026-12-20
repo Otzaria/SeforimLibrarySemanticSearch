@@ -116,9 +116,12 @@ mod with_a_set {
     impl Scratch {
         fn new(name: &str) -> Self {
             let path = std::env::temp_dir().join(format!(
-                "sem-api-{name}-{}-{:?}",
+                "sem-api-{name}-{}-{}",
                 std::process::id(),
                 std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
             ));
             std::fs::create_dir_all(&path).unwrap();
             Self(path)
@@ -192,7 +195,7 @@ mod with_a_set {
     }
 
     fn file_url(path: &Path) -> String {
-        format!("file://{}", path.display())
+        url::Url::from_file_path(path).unwrap().to_string()
     }
 
     fn open(vectors: &Path, fixture: &fixture::Fixture) -> Result<Engine> {

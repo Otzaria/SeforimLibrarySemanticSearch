@@ -214,35 +214,22 @@ pub(crate) fn delta_chain(
     best.remove(&index.latest)
 }
 
-/// `url` against the index's own URL; `..` steps up from the index's directory, so a package
-/// may name a file of a sibling release (`../<tag>/<asset>`).
-fn resolve_url(index_url: &str, url: &str) -> String {
-    if url.contains("://") {
-        return url.to_string();
-    }
-    let Some(at) = index_url.rfind('/') else {
-        return url.to_string();
-    };
-    let mut base = &index_url[..at];
-    let mut rest = url.trim_start_matches('/');
-    loop {
-        if let Some(r) = rest.strip_prefix("./") {
-            rest = r;
-        } else if let Some(r) = rest.strip_prefix("../") {
-            rest = r;
-            match base.rfind('/') {
-                Some(up) if !base[..up].ends_with('/') => base = &base[..up],
-                _ => {}
-            }
-        } else {
-            break;
-        }
-    }
-    format!("{base}/{rest}")
+/// `url` resolved against the index's own URL (RFC 3986): absolute, or relative with `..`
+/// stepping up, so a package may name a file of a sibling release (`../<tag>/<asset>`).
+fn resolve_url(index_url: &str, url: &str) -> Result<String> {
+    url::Url::parse(index_url)
+        .and_then(|index| index.join(url))
+        .map(String::from)
+        .map_err(|e| upd(format!("{url} against {index_url}: {e}")))
 }
 
+/// The local path of a `file:` URL (a drive letter on Windows).
 fn file_path(url: &str) -> Option<PathBuf> {
-    url.strip_prefix("file://").map(PathBuf::from)
+    let url = url::Url::parse(url).ok().filter(|u| u.scheme() == "file")?;
+    Some(
+        url.to_file_path()
+            .unwrap_or_else(|()| PathBuf::from(url.path())),
+    )
 }
 
 /// HTTP through rustls with the ring provider, installed once for the process.
@@ -375,7 +362,7 @@ fn fetch_verified(
     add(fs::metadata(&part)
         .map(|m| m.len().min(file.size))
         .unwrap_or(0));
-    let url = resolve_url(index_url, &file.url);
+    let url = resolve_url(index_url, &file.url)?;
     fetch_into(&url, &part, &mut |n| add(n), cancel)?;
     let actual = sha256_of(&part)?;
     if actual != sha {
@@ -783,7 +770,7 @@ mod tests {
     #[test]
     fn urls_resolve_against_the_index() {
         let index = "https://github.com/o/r/releases/download/vectors-index/index.json";
-        let resolve = |url| super::resolve_url(index, url);
+        let resolve = |url| super::resolve_url(index, url).unwrap();
         assert_eq!(
             resolve("../v44/a.oxv.zst"),
             "https://github.com/o/r/releases/download/v44/a.oxv.zst"
@@ -794,10 +781,13 @@ mod tests {
         );
         assert_eq!(resolve("https://x/y"), "https://x/y");
         assert_eq!(resolve("../../../../../../a"), "https://github.com/a");
-        assert_eq!(
-            super::resolve_url("file:///mirror/idx/index.json", "../v44/a"),
-            "file:///mirror/v44/a"
-        );
+
+        // A mirror folder: the index's own path, a drive letter and spaces included.
+        let root = std::env::temp_dir().join("a mirror");
+        let index = url::Url::from_file_path(root.join("idx").join("index.json")).unwrap();
+        let file = super::resolve_url(index.as_str(), "../v44/a").unwrap();
+        assert_eq!(super::file_path(&file).unwrap(), root.join("v44").join("a"));
+        assert_eq!(super::file_path("https://x/y"), None);
     }
 
     /// A TLS handshake starts (and fails on a closed connection) instead of panicking for want
