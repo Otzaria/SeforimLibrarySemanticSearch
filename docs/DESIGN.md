@@ -66,7 +66,8 @@ does or does not record.
 
 - **What.** Per library version, every window's key, in reading order: books by `book.id`,
   lines by `lineIndex`, windows by ordinal. Three parts:
-  - a book table: `book.id`, `contentHash`, first line, line count;
+  - a header with the library version it is for, and a book table: `book.id`, first line,
+    line count;
   - one `u8` per line: its window count;
   - per window, its `u64` key (the 64 bits a published set stores of each key) and its `u8`
     window ordinal (ordinals can skip: a window that cleans to nothing or repeats is dropped).
@@ -75,29 +76,72 @@ does or does not record.
   `anchor` are needed on the device.
 - **Built** in the same server pass that plans the vectors (S1), so it agrees with them by
   construction.
-- **Size.** 12,725,971 × 9 B + 8,068,680 × 1 B + about 0.4 MB ≈ 123 MB, downloaded once with
+- **Size.** 12,725,971 × 9 B + 8,068,680 × 1 B + about 0.1 MB ≈ 123 MB, downloaded once with
   a base (the base vector set is 3.5 GB). Keys are hashes and do not compress.
-- **Incremental updates.** Each library update ships a small key delta inside the same release
-  package as that library version's vector delta (packages already carry `from` and `to`
-  library versions):
-  - removed books, by id;
-  - for each added or changed book, its new `contentHash` and an edit script against its
-    previous key list: runs copied from the old list `(old line, count)`, and the new lines
-    with their window counts and keys.
-
-  An unchanged book costs nothing. Inside a changed book, unchanged lines cost only their
-  share of a copied run, however far they moved; only new or edited lines carry keys. The
-  size for v42 to v44 is **to be measured** under the kept recipe.
-- **Applied** by one streaming pass: the old file and the delta are merged into the next
-  generation's file, checked against the SHA-256 in the package manifest, then the usual
-  `CURRENT` flip. Memory stays bounded (R9). A device that skips library versions applies the
-  deltas in order, or takes a fresh base when the chain is long, as with vectors.
-- **In step with the host's library (R7).** At open the host passes its library version and
-  every book's `(book.id, contentHash)`. A book whose hash differs from the key file's is not
-  resolved until the key delta for that library version is installed, so a result never names a
-  line the host's `seforim.db` does not hold.
+- **Incremental updates.** The published key file keeps one self-contained block per book
+  (offsets relative to the block, so lines that shift stay inside it), and orders the blocks by
+  the release that last changed each book. Everything a device several versions behind lacks is
+  then one suffix of the file, fetched with one range request (S2a). The device rebuilds its
+  local file in one streaming pass (its unchanged books' blocks plus the downloaded ones),
+  checks it against the manifest's chunk hashes, and flips `CURRENT`. Memory stays bounded (R9).
+  The size for real updates is **to be measured** under the kept recipe.
+- **In step with the host's library (R7).** Updates go by library version only: the engine
+  knows the version its data is for and fetches what it needs itself (S2a). The engine reports that version; the host compares it with its own `seforim.db`
+  version and, while they differ, decides what to do (wait, or filter the results). The engine
+  takes nothing per book from the host.
 - **Stored** in the existing set directory, as one more immutable file per generation; the
   generation and `CURRENT` mechanism is unchanged.
+
+## S2a. Updates: the engine fetches its own, in one suffix from any version
+
+Researched in [`UPDATE_DELIVERY_RESEARCH.md`](UPDATE_DELIVERY_RESEARCH.md) (sources there).
+What professional systems learned, in short:
+
+- Deltas from many old versions grow without bound on the server and only cover the versions
+  chosen: Windows dropped exactly that (express updates) for one package valid from any
+  baseline; Android installs an incremental only on its exact source build; Debian caps pdiff
+  chains and falls back to the whole file.
+- Content-addressed delivery (casync/desync, Riot's patcher, Steam's chunks) needs no chains and
+  degrades gracefully with age (desync: 110 MB from a 2-day-old 3.2 GB image, 168 MB from a
+  1-year-old one). Riot moved to it: downloads 22% larger than their old deltas, but updates
+  fell from over 8 min to under 40 s and failures from 2.2% to 0.3%. No production system
+  fetches tiny objects one by one: they pack them, and lay files out so a client's need is a
+  few large ranges.
+- GitHub Releases (our host) serves single HTTP ranges, not multi-range requests (measured: 501),
+  allows assets under 2 GiB, and parallel ranges over HTTP/2 are fast (40 ranges: 1.5 s).
+
+Our vectors are content-addressed already (the key is a hash of the text), so a device knows
+exactly what it lacks. The layout makes that need one contiguous range:
+
+- **Per release r, the server publishes** (one GitHub Release):
+  - `manifest-r`: the recipe, model and quantizer identity; where the current base is; for
+    each release j in the window, the offset, length and count of j's block in the tail; a
+    SHA-256 per 8 MiB chunk of every file (content keys hash the text, not the vector bytes).
+  - `tail-r`: every vector alive at r that was introduced since the last rebase, ordered by the
+    release that introduced it: key, IVF list id (so a phone never computes nearest centroids)
+    and codes. A device at version v needs exactly the suffix from `offset[v+1]`.
+  - `keys-r`: the key file, its per-book blocks ordered by the release that last changed each
+    book (S2), so the changed books are also one suffix; and a small book table.
+  - At a rebase (every 16 releases or so, keeping the tail well under the 2 GiB asset limit):
+    a full base. At a retrain: the new centroids and a list id per key (S5).
+- **The device** reads the manifest; if the recipe, model or quantizer changed, or it is older
+  than the window, it takes the base. Otherwise it fetches the tail's suffix and the key file's
+  suffix as parallel 8 MiB single ranges, checks every chunk, skips keys it already holds,
+  finds removals by merging the old and new sorted key lists, writes a new delta segment through
+  the existing install path, and flips `CURRENT`. Resume is per verified chunk; a crash or a
+  lost connection leaves the old data in use. No binary patching: the device's work is hashing,
+  merging sorted lists and one bounded bucket sort.
+- **Estimates** (to be measured on real releases; about 1% churn per release): 1 version
+  behind about 35–40 MB in about 8 requests; 5 behind about 0.17 GB; 30 behind about 1 GB
+  (about 30% of a base). Server storage: one tail plus the current and previous base, instead
+  of a growing fan of deltas.
+- **Alternative**, if regenerating the tail every release is unwanted: immutable per-release
+  packs plus roll-ups every 4 and 16 releases (cacheable forever, a few more requests, some
+  vectors that died later are downloaded). Decided after measuring how many introduced vectors
+  die later.
+- **To measure first:** real churn and that dead fraction per release, changed books' key
+  bytes, compression, GitHub behaviour under many parallel ranges, apply cost and peak memory
+  on the weak laptop and a low-end phone.
 
 ## S3. Resolution on the device
 
@@ -140,8 +184,9 @@ nothing per book: `sem_open` takes the set directory and the query model, and
 `sem_library_version` reports which library version the engine's data is for; the host compares it
 with its own `seforim.db` and pauses or filters results. `sem_check_for_updates` runs S2a on a
 native thread (poll `sem_update_progress`, `sem_update_cancel`, `sem_update_wait`): the release
-index, the smallest download that reaches the latest version, resumable downloads into
-`incoming/` (HTTP ranges, `ureq` over rustls), SHA-256 checks, then the existing install path. A search takes the query
+index, resumable downloads into `incoming/` (HTTP ranges, `ureq` over rustls), SHA-256 checks,
+then the existing install path. Its first version picks the smallest set of whole packages from a
+provisional release index; it moves to S2a's suffix layout when the server publishes it. A search takes the query
 and optional `book.id` filters and returns `(book.id, lineIndex, window, score)`; the host reads the
 text it shows and merges with its lexical results through `(book.id, lineIndex)` (R8). One call per
 capability Otzaria uses (search with paging and book filters, find similar to a line, embed, query
