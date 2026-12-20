@@ -28,12 +28,7 @@ it does on the others.
    uses at most a few hundred MB of memory, measured as the real peak resident set (mapped
    file pages counted, not only allocations), and must not strain the device's resources
    in any other way. Parallel threads are fine when they help.
-10. **No SQLite in the engine; the host reads `seforim.db`.** The engine never opens
-    `seforim.db` and does not use SQLite at all, for any purpose. The host program (Otzaria,
-    Kitvei HaKodesh) reads the library and passes the engine what it needs through the API:
-    its library version and each book's id and content hash. The engine returns
-    `(book.id, lineIndex)`; the host reads the text to show. The engine keeps its own state
-    in plain files.
+10. **No SQLite in the engine.**
 11. **The server builds, devices download.** The server builds the vectors and everything
     else a device needs to use them, including the key file that ties vectors to lines.
     A device computes nothing from text: it downloads small incremental updates (the key

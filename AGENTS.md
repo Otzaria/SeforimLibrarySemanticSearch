@@ -10,8 +10,7 @@ redesign what already works.
 
 Among the requirements:
 
-- The engine never opens `seforim.db` and uses no SQLite at all; the host reads the
-  library and passes the engine what it needs through the API (requirement 10).
+- No SQLite in the engine (requirement 10).
 - The server builds the vectors and the key file; devices only download small
   incremental updates and compute nothing from text (requirement 11).
 - No dependency on any lexical search (requirement 8).
