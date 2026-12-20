@@ -76,10 +76,12 @@ jobs:
         # official package (c-api-linux-cpu.yml, win-ci.yml, mac-cpu-packaging-steps.yml,
         # default_full_aar_build_settings.json), plus the reduced operator set.
         include:
-          - { name: linux-x64, os: ubuntu-22.04, arch: x64, config: Release, dir: build/Linux/Release, args: "--enable_lto --use_binskim_compliant_compile_flags" }
-          - { name: windows-x64, os: windows-2022, arch: x64, config: RelWithDebInfo, dir: build/Windows/RelWithDebInfo, args: "--enable_lto --disable_rtti --use_binskim_compliant_compile_flags --cmake_generator \"Visual Studio 17 2022\"" }
-          - { name: macos-arm64, os: macos-15, arch: arm64, config: Release, dir: build/MacOS/Release, args: "--use_binskim_compliant_compile_flags --osx_arch arm64 --apple_deploy_target 14.0" }
-          - { name: android-arm64, os: ubuntu-24.04, arch: arm64, config: Release, dir: build/Android/Release, args: "--enable_lto --android --android_abi arm64-v8a --android_api 24 --android_sdk_path $ANDROID_HOME --android_ndk_path $ANDROID_NDK_LATEST_HOME" }
+          # - { name: linux-x64, os: ubuntu-22.04, arch: x64, config: Release, dir: build/Linux/Release, args: "--enable_lto --use_binskim_compliant_compile_flags" }
+          # LTO archives hold compiler IR a Rust link cannot read, so the static-link size
+          # comes from a build without LTO.
+          - { name: windows-x64-nolto, os: windows-2022, arch: x64, config: Release, dir: build/Windows/Release, args: "--disable_rtti --use_binskim_compliant_compile_flags --cmake_generator \"Visual Studio 17 2022\"" }
+          # - { name: macos-arm64, os: macos-15, arch: arm64, config: Release, dir: build/MacOS/Release, args: "--use_binskim_compliant_compile_flags --osx_arch arm64 --apple_deploy_target 14.0" }
+          # - { name: android-arm64, os: ubuntu-24.04, arch: arm64, config: Release, dir: build/Android/Release, args: "--enable_lto --android --android_abi arm64-v8a --android_api 24 --android_sdk_path $ANDROID_HOME --android_ndk_path $ANDROID_NDK_LATEST_HOME" }
     runs-on: ${{ matrix.os }}
     timeout-minutes: 300
     steps:
@@ -122,9 +124,9 @@ jobs:
           echo "STATIC total of every static library in the build:"
           find . -type f \( -name '*.a' -o -name '*.lib' \) ! -name 'onnxruntime.lib' -print0 | xargs -0 wc -c | tail -1
       - uses: dtolnay/rust-toolchain@stable
-        if: matrix.name == 'linux-x64' || matrix.name == 'macos-arm64' || matrix.name == 'windows-x64'
+        if: matrix.name == 'linux-x64' || matrix.name == 'macos-arm64' || startsWith(matrix.name, 'windows-x64')
       - name: Bench binaries (static link of the reduced build; dynamic; none)
-        if: matrix.name == 'linux-x64' || matrix.name == 'macos-arm64' || matrix.name == 'windows-x64'
+        if: matrix.name == 'linux-x64' || matrix.name == 'macos-arm64' || startsWith(matrix.name, 'windows-x64')
         shell: bash
         working-directory: spikes/ort_reduced
         continue-on-error: true
@@ -132,7 +134,7 @@ jobs:
           case "${{ matrix.name }}" in
             linux-x64) sudo apt-get install -y -q protobuf-compiler >/dev/null; EXE="" ;;
             macos-arm64) brew install protobuf >/dev/null; EXE="" ;;
-            windows-x64) choco install protoc -y --no-progress >/dev/null; EXE=".exe" ;;
+            windows-x64*) choco install protoc -y --no-progress >/dev/null; EXE=".exe" ;;
           esac
           mkdir -p "$GITHUB_WORKSPACE/out"
           cargo build -q --release
@@ -142,7 +144,7 @@ jobs:
           cargo build -q --release --features dyn,tract-mt
           cp target/release/ort-reduced-bench$EXE "$GITHUB_WORKSPACE/out/bench-dyn-tract$EXE"
           cargo build -q --release --features dyn,candle && cp target/release/ort-reduced-bench$EXE "$GITHUB_WORKSPACE/out/bench-dyn-candle$EXE" || echo "candle build failed"
-          if [ "${{ matrix.name }}" = windows-x64 ]; then
+          if [ "${{ matrix.name }}" != "${{ matrix.name }}" ] || [[ "${{ matrix.name }}" == windows-x64* ]]; then
             # ort-sys looks for model_package.lib beside the other libraries; the Visual
             # Studio layout puts it one directory down, so name it to the linker.
             MP=$(find "$GITHUB_WORKSPACE/ort/${{ matrix.dir }}" -name model_package.lib | head -1); echo "model_package: $MP"
