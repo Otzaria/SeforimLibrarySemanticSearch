@@ -1,0 +1,100 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check-and-test:
+    name: Build & test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4 # stable
+        with:
+          components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
+      - name: Format
+        run: cargo fmt --all --check
+      - name: Clippy (default features)
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      # `--lib --tests`: the engine's benches set `test = false`; --all-targets would run them.
+      - name: Test (default features)
+        run: cargo test --locked --workspace --lib --tests
+      - name: Clippy (mock embedding)
+        run: cargo clippy --locked -p otzaria-semantic-search -p seforim-semantic --all-targets --features mock-embedding -- -D warnings
+      - name: Test (mock embedding)
+        run: cargo test --locked -p otzaria-semantic-search -p seforim-semantic --lib --tests --features mock-embedding
+      - name: Check the ONNX backend compiles
+        run: cargo check --locked -p otzaria-semantic-search --all-targets --features onnx-backend
+
+  faiss-ivf:
+    name: FAISS IVF (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-latest, target: x86_64-unknown-linux-gnu }
+          - { os: windows-latest, target: x86_64-pc-windows-msvc }
+          - { os: macos-latest, target: aarch64-apple-darwin }
+    defaults:
+      run:
+        shell: bash
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "12.0"
+      # Not `TARGET`: OpenBLAS's make reads that as a CPU name.
+      RUST_TARGET: ${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4 # stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
+        with:
+          key: faiss-ivf-${{ matrix.target }}
+      - name: Locate the prefix
+        run: |
+          tmp="$RUNNER_TEMP"
+          if command -v cygpath >/dev/null; then tmp="$(cygpath -u "$tmp")"; fi
+          {
+            echo "FAISS_PREFIX=$tmp/faiss"
+            echo "FAISS_WORK=$tmp/faiss-work"
+            echo "OTZARIA_FAISS_DIR=$RUNNER_TEMP/faiss"
+          } >> "$GITHUB_ENV"
+      - name: Cache the FAISS prefix
+        id: faiss-cache
+        uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        with:
+          path: ${{ runner.temp }}/faiss
+          key: faiss-${{ matrix.target }}-${{ hashFiles('crates/engine/tools/faiss/build_faiss.sh') }}
+      - name: Build FAISS
+        if: steps.faiss-cache.outputs.cache-hit != 'true'
+        run: crates/engine/tools/faiss/build_faiss.sh --target "$RUST_TARGET" --prefix "$FAISS_PREFIX" --work "$FAISS_WORK"
+      - name: Test (faiss-ivf)
+        run: cargo test --locked -p otzaria-semantic-search --features faiss-ivf --target "$RUST_TARGET" --lib --tests
+      - name: Set up Python
+        if: runner.os == 'Linux'
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: crates/engine/tools/ivf/requirements.txt
+      - name: Test tools/ivf
+        if: runner.os == 'Linux'
+        run: |
+          python -m pip install -r crates/engine/tools/ivf/requirements.txt
+          python -I -m pytest -q crates/engine/tools/ivf
