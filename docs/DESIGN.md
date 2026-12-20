@@ -66,7 +66,8 @@ does or does not record.
 
 - **What.** Per library version, every window's key, in reading order: books by `book.id`,
   lines by `lineIndex`, windows by ordinal. Three parts:
-  - a book table: `book.id`, `contentHash`, first line, line count;
+  - a header with the library version it is for, and a book table: `book.id`, first line,
+    line count;
   - one `u8` per line: its window count;
   - per window, its `u64` key (the 64 bits a published set stores of each key) and its `u8`
     window ordinal (ordinals can skip: a window that cleans to nothing or repeats is dropped).
@@ -75,14 +76,13 @@ does or does not record.
   `anchor` are needed on the device.
 - **Built** in the same server pass that plans the vectors (S1), so it agrees with them by
   construction.
-- **Size.** 12,725,971 × 9 B + 8,068,680 × 1 B + about 0.4 MB ≈ 123 MB, downloaded once with
+- **Size.** 12,725,971 × 9 B + 8,068,680 × 1 B + about 0.1 MB ≈ 123 MB, downloaded once with
   a base (the base vector set is 3.5 GB). Keys are hashes and do not compress.
 - **Incremental updates.** Each library update ships a small key delta inside the same release
   package as that library version's vector delta (packages already carry `from` and `to`
   library versions):
   - removed books, by id;
-  - for each added or changed book, its new `contentHash` and an edit script against its
-    previous key list: runs copied from the old list `(old line, count)`, and the new lines
+  - for each added or changed book, an edit script against its previous key list: runs copied from the old list `(old line, count)`, and the new lines
     with their window counts and keys.
 
   An unchanged book costs nothing. Inside a changed book, unchanged lines cost only their
@@ -92,10 +92,11 @@ does or does not record.
   generation's file, checked against the SHA-256 in the package manifest, then the usual
   `CURRENT` flip. Memory stays bounded (R9). A device that skips library versions applies the
   deltas in order, or takes a fresh base when the chain is long, as with vectors.
-- **In step with the host's library (R7).** At open the host passes its library version and
-  every book's `(book.id, contentHash)`. A book whose hash differs from the key file's is not
-  resolved until the key delta for that library version is installed, so a result never names a
-  line the host's `seforim.db` does not hold.
+- **In step with the host's library (R7).** Updates go by library version only: the device
+  knows the version its key file is for and fetches the deltas up to the latest from the
+  server. The engine reports that version; the host compares it with its own `seforim.db`
+  version and, while they differ, decides what to do (wait, or filter the results). The engine
+  takes nothing per book from the host.
 - **Stored** in the existing set directory, as one more immutable file per generation; the
   generation and `CURRENT` mechanism is unchanged.
 
@@ -135,9 +136,9 @@ after the key file's; arrivals planning on either side.
 
 One `cdylib` with opaque handles, owned buffers and an ABI version, in the shape both hosts
 already use (pcinfogmach's `seforim_search_native`, Kitvei HaKodesh's `[LibraryImport]`
-libraries; Otzaria may link the crate directly). The host passes its library version, the
-`(book.id, contentHash)` list, queries and book filters as `book.id` lists, and update
-packages to install; the engine returns `(book.id, lineIndex, window, score)`. The host reads
+libraries; Otzaria may link the crate directly). The host opens a set directory and passes
+queries, book filters as `book.id` lists, and update packages to install; the engine returns
+`(book.id, lineIndex, window, score)` and reports the library version its data is for. The host reads
 the text it shows and merges with its lexical results through `(book.id, lineIndex)` (R8).
 
 ## S5. Kept as it is
