@@ -8,6 +8,7 @@
 mod engine;
 mod error;
 pub mod release_index;
+mod highlight;
 pub mod resolver;
 pub mod update;
 
@@ -17,4 +18,5 @@ pub use engine::{
     SimilarRequest, VectorsInfo, VerifyResult, DEFAULT_K, LINE_TEXT_VERSION, MAX_K,
 };
 pub use error::{Error, Result};
+pub use highlight::{Highlight, HighlightRequest, HIGHLIGHT_MIN_MARGIN, HIGHLIGHT_MIN_SCORE};
 pub use update::{Progress, Update, UpdateOutcome, UpdatePhase, UpdateRequest, UpdateState};

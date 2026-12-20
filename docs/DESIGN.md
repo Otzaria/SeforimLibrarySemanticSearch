@@ -241,8 +241,8 @@ which library version the engine's data is for; the host compares it with its ow
 pauses or filters results. `Engine::search` takes a query, paging and optional `book.id` filters
 and returns `(book.id, lineIndex, window, score)`; `Engine::similar` does the same from a line's
 stored vector, so no text crosses. The host reads the text it shows and merges with its lexical
-results through `(book.id, lineIndex)` (R8). Also `embed`, `query_tokens`, `info`,
-`vectors_info`, `reload`, `compact`, `verify`, `retire_previous` and `debug_scan`.
+results through `(book.id, lineIndex)` (R8). Also `highlights` (below), `embed`, `query_tokens`,
+`info`, `vectors_info`, `reload`, `compact`, `verify`, `retire_previous` and `debug_scan`.
 `Engine::check_for_updates` runs S2a on its own thread (poll `progress`, `cancel`, `wait`): the
 release index, resumable downloads into `incoming/` (HTTP ranges, `ureq` over rustls with ring),
 SHA-256 checks, then the existing install path. It picks the cheapest chain of packages, or the
@@ -250,6 +250,18 @@ base, from the release index (S2a), joins split files and undoes `zstd` as it do
 the install. Search resolves hits through one seam (`resolver::resolver_for`): the key-file
 resolver (S3) over the key file of the version a generation is for, else the engine's
 `NoResolver`.
+
+`Engine::highlights` takes the query (and, optionally, the query vector already in hand) and the
+texts of the lines the host shows, and returns for each text the span of its clause nearest the
+query as UTF-16 code-unit offsets plus the cosine, or `None`; the host draws the mark, the engine
+emits no HTML. The method is today's in Otzaria (docs/HIGHLIGHT_RESEARCH.md): lines of 12 words or
+fewer get nothing, clauses of 4–20 words cut at punctuation (14-word windows, step 10), up to six
+preselected per line by the first clause and query-word overlap, the nearest by cosine, widened up
+to three words to take in query words. Changed: `None` when the best cosine is under
+`HIGHLIGHT_MIN_SCORE` (0.2) or ahead of the runner-up by less than `HIGHLIGHT_MIN_MARGIN` (0.01),
+guesses to calibrate on labelled Hebrew data; every clause of the call in one `embed_batch`; an
+LRU of 1,024 results keyed by model, query (and vector) and text. The hit's window is not used:
+its span is in the recipe's normalized text, not the host's.
 
 ## S5. Kept as it is
 

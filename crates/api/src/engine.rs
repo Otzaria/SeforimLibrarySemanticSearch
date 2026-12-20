@@ -2,6 +2,7 @@
 //! capability the host uses.
 
 use crate::error::{Error, Result};
+use crate::highlight::{self, Highlight, HighlightRequest};
 use crate::resolver::{book_id_of, book_key, live_keys_for, resolver_for, RecordingResolver};
 use crate::update::{Update, UpdateRequest};
 use otzaria_semantic_search::cancellation::CancellationToken;
@@ -252,6 +253,9 @@ pub struct Engine {
     coordinator: HybridCoordinator,
     vectors_dir: PathBuf,
     resolver: RwLock<Arc<dyn CandidateResolver>>,
+    /// The query model, for the highlight cache's keys.
+    model_key: String,
+    highlights: highlight::Cache,
 }
 
 fn check_id(id: u64) -> Result<u64> {
@@ -311,7 +315,9 @@ fn local_model(
 
 impl Engine {
     pub fn open(request: OpenRequest) -> Result<Self> {
-        let (model, family, _) = local_model(&request.model_path, request.model_json.as_deref())?;
+        let (model, family, package) =
+            local_model(&request.model_path, request.model_json.as_deref())?;
+        let model_key = format!("{}/{}", family.family_id, package.checksum);
         let index = OfficialSemanticIndex::open(OfficialIndexConfig {
             vectors_dir: request.vectors_dir.clone(),
             text: TextIdentity::with_line_text_version(
@@ -336,6 +342,8 @@ impl Engine {
             coordinator: HybridCoordinator::with_official_index(index),
             vectors_dir: request.vectors_dir,
             resolver: RwLock::new(resolver),
+            model_key,
+            highlights: Default::default(),
         })
     }
 
@@ -594,6 +602,24 @@ impl Engine {
         } else {
             self.coordinator.embed_queries(texts, &cancel)?
         })
+    }
+
+    /// For each text, the span of its clause nearest the query, or `None` when the line is
+    /// short or no clause clearly fits; in order, one entry per text. All the clauses to
+    /// embed go to the model in one batch.
+    pub fn highlights(&self, request: &HighlightRequest) -> Result<Vec<Option<Highlight>>> {
+        let cancel = CancellationToken::new();
+        highlight::highlights(
+            request,
+            &self.model_key,
+            &self.highlights,
+            || {
+                Ok(self
+                    .coordinator
+                    .embed_query_cached(&request.query, &cancel)?)
+            },
+            |texts| Ok(self.coordinator.embed_passages(texts, &cancel)?),
+        )
     }
 
     /// Each text's length as a query, in the model's tokens.
