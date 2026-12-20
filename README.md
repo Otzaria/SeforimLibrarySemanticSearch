@@ -8,3 +8,4 @@ Created by pcinfogmach for use with the Otzaria and Kitvei HaKodesh programs.
 
 - Design: [docs/DESIGN.md](docs/DESIGN.md)
 - License: [LICENSE](LICENSE)
+- Third-party notices: [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
