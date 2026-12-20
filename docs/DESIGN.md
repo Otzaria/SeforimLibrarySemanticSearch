@@ -200,6 +200,9 @@ kept from the old code (`otzaria-semantic-search`, branch `ivf-nonresidual`) and
   | Reuse plus the remaining 2.18M | about 10 h | under 30 min |
 
   Either is a one-time server cost. It never reaches a device.
+- **External evidence (the user passed this on, from a published write-up on semantic search
+  over billions of notes).** For them, chunk size made little difference to retrieval
+  accuracy. That backs keeping the existing recipe's windows rather than tuning them.
 - **From the old code.** The windowing *semantics and parameters* (the old chunker's
   version 3: 20, 2, 512, 512/128, 255). They are the model's input contract: the model was
   fine-tuned and measured on them. Kept as a specification, re-implemented in a small module.
@@ -388,6 +391,9 @@ kept from the old code (`otzaria-semantic-search`, branch `ivf-nonresidual`) and
     principle; about 0.57M windows need embedding.
   - Inline (as v43): about 88% vector reuse.
   - Needs a retrieval check on labelled queries.
+  - External evidence (the user passed this on, from the same write-up): keep content that
+    changes at different times in separate indexes or segments, so an edit to one never
+    re-embeds the other. That argues for notes as chunks of their own. Left to the user.
 - **U2. Reuse or a clean re-embed.**
   - Reuse warehouse vectors for identical texts: about 2.2M to embed, under 30 GPU minutes
     (estimate).
@@ -399,6 +405,11 @@ kept from the old code (`otzaria-semantic-search`, branch `ivf-nonresidual`) and
   - Option (b): a per-book exact scan of the keys from the catalog, through a FAISS direct
     map (`make_direct_map`, about 200 MB of RAM at 12M ids).
   - Option (c): the old per-book runs table re-targeted to FAISS lists.
+  - External evidence (the user passed this on, from the same write-up): filter *during* the
+    vector search, not after it. Running the vector search and the metadata filter
+    separately and intersecting the results often returned nothing; filtering inside the
+    search fixed it. That supports testing FAISS's built-in ID filter (`IDSelector`, option
+    (a)) first. Left to the user.
 - **U4. Key map footprint.** 354 MB SQLite (about 12% of the vector store), versus a custom
   sorted file of about 220 MB, which is smaller but no longer a proven transactional store.
 - **U5. How Otzaria binds it.**
