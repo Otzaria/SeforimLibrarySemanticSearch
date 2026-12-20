@@ -45,10 +45,10 @@ crate against each prefix where the runner can run it (macOS, Linux, Windows) an
 the test binaries elsewhere. The Linux prefixes are built in Debian bookworm, so the
 binary that links them must be built on glibc 2.36 or newer.
 
-A release holds `faiss-<target>.tar.zst` (`.tar.gz` where the runner has no zstd), each
-a single directory `faiss-<target>/` that is the prefix itself, plus `SHA256SUMS` and
-`manifest.json` (FAISS tag and commit, the script's SHA-256, the source commit, the
-targets). An app build uses one without compiling FAISS:
+A release holds `faiss-<target>.tar.zst`, each a single directory `faiss-<target>/` that
+is the prefix itself, plus `SHA256SUMS` and `manifest.json` (FAISS tag and commit, the
+script's SHA-256, the source commit, the targets). An app build uses one without
+compiling FAISS:
 
 ```sh
 tag=faiss-v1.16.1-<hash>   # the release for the script version it builds against

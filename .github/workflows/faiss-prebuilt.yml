@@ -170,15 +170,12 @@ jobs:
           dist="$FAISS_TMP/dist"
           mkdir -p "$dist"
           name="faiss-$RUST_TARGET"
-          if command -v zstd >/dev/null; then
-            archive="$name.tar.zst"
-            tar -C "$FAISS_TMP" -cf - "$name" | zstd -19 -T0 -q -o "$dist/$archive"
-          else
-            archive="$name.tar.gz"
-            tar -C "$FAISS_TMP" -czf "$dist/$archive" "$name"
-          fi
+          archive="$name.tar.zst"
+          tar -C "$FAISS_TMP" -cf - "$name" | zstd -19 -T0 -q -o "$dist/$archive"
           cd "$dist"
-          if command -v sha256sum >/dev/null; then sha256sum "$archive"; else shasum -a 256 "$archive"; fi > "$archive.sha256"
+          if command -v sha256sum >/dev/null; then sum=(sha256sum); else sum=(shasum -a 256); fi
+          # Text mode's two spaces everywhere (sha256sum on Windows writes " *").
+          printf '%s  %s\n' "$("${sum[@]}" "$archive" | cut -d' ' -f1)" "$archive" > "$archive.sha256"
           cat "$archive.sha256"
           ls -l "$archive"
           echo "$archive: $(du -h "$archive" | cut -f1)" >> "$GITHUB_STEP_SUMMARY"
@@ -223,7 +220,7 @@ jobs:
               script: "crates/engine/tools/faiss/build_faiss.sh", script_sha256: $script,
               source_commit: $source,
               targets: [$sums | split("\n")[] | select(. != "") | split("  ") |
-                {target: (.[1] | sub("^faiss-"; "") | sub("\\.tar\\.(zst|gz)$"; "")), file: .[1], sha256: .[0]}]
+                {target: (.[1] | sub("^faiss-"; "") | sub("\\.tar\\.zst$"; "")), file: .[1], sha256: .[0]}]
             }' > manifest.json
           cat SHA256SUMS manifest.json
           test "$(jq '.targets | length' manifest.json)" -eq 12
@@ -236,6 +233,6 @@ jobs:
               --title "FAISS $FAISS_TAG static prefixes (${TAG##*-})" --prerelease --latest=false \
               --notes "Static FAISS $FAISS_TAG prefixes built by build_faiss.sh (SHA-256 $SCRIPT_SHA256), one per target. Verify against SHA256SUMS, extract, and point OTZARIA_FAISS_DIR at the extracted faiss-<target> directory; see crates/engine/tools/faiss/README.md."
           fi
-          gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" --clobber faiss-*.tar.* manifest.json
+          gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" --clobber faiss-*.tar.zst manifest.json
           gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" --clobber SHA256SUMS
           echo "https://github.com/$GITHUB_REPOSITORY/releases/tag/$TAG" >> "$GITHUB_STEP_SUMMARY"
