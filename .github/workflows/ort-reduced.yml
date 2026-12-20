@@ -1,0 +1,146 @@
+# Measurement only: ONNX Runtime's documented reduced-operator build for the Daas-P256
+# graphs, per platform, with library sizes and the size a static link adds to a binary.
+name: ort-reduced
+
+on:
+  push:
+    branches: [ort-reduced]
+    paths: [".github/workflows/ort-reduced.yml", "spikes/ort_reduced/**"]
+  workflow_dispatch:
+
+env:
+  ORT_TAG: v1.28.0
+  MODEL_RELEASE: model-daas-p256-e4l8-v2
+
+jobs:
+  config:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { arch: x64, os: ubuntu-24.04 }
+          - { arch: arm64, os: macos-14 }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12" }
+      - name: Model and runtime
+        env: { GH_TOKEN: "${{ github.token }}" }
+        run: |
+          pip install -q onnxruntime==1.28.0 onnx numpy
+          gh release download "$MODEL_RELEASE" -R Otzaria/otzaria-semantic-search -p model.onnx -D dl
+          git clone -q --depth 1 --branch "$ORT_TAG" https://github.com/microsoft/onnxruntime.git ort
+      - name: Optimized graphs, as the engine's session builds them (level All)
+        run: |
+          mkdir models
+          cp dl/model.onnx models/int8.onnx
+          python spikes/ort_reduced/dequant.py models/int8.onnx models/fp32dq.onnx
+          for m in int8 fp32dq; do
+            for p in 0 1; do
+              python spikes/ort_reduced/optimize.py models/$m.onnx models/$m.opt.p$p.onnx $p
+            done
+          done
+      - name: Reduced build config (ORT's create_reduced_build_config.py)
+        run: |
+          python ort/tools/python/create_reduced_build_config.py models required_ops.${{ matrix.arch }}.config
+          cat required_ops.${{ matrix.arch }}.config
+      - uses: actions/upload-artifact@v4
+        with: { name: "config-${{ matrix.arch }}", path: "required_ops.${{ matrix.arch }}.config" }
+
+  stock:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Official 1.28.0 packages, library sizes
+        env: { GH_TOKEN: "${{ github.token }}" }
+        run: |
+          set -x
+          mkdir s && cd s
+          gh release download "$ORT_TAG" -R microsoft/onnxruntime -p 'onnxruntime-linux-x64-1.28.0.tgz' -p 'onnxruntime-win-x64-1.28.0.zip' -p 'onnxruntime-osx-arm64-1.28.0.tgz'
+          for f in *.tgz; do tar xzf $f; done
+          unzip -q onnxruntime-win-x64-1.28.0.zip
+          curl -sSfLO https://repo1.maven.org/maven2/com/microsoft/onnxruntime/onnxruntime-android/1.28.0/onnxruntime-android-1.28.0.aar || true
+          [ -f onnxruntime-android-1.28.0.aar ] && unzip -q -o onnxruntime-android-1.28.0.aar 'jni/arm64-v8a/*' -d aar || true
+          curl -sSfLo pod.zip https://download.onnxruntime.ai/pod-archive-onnxruntime-c-1.28.0.zip && unzip -q pod.zip -d pod || true
+          find . -type f \( -name 'libonnxruntime*.so*' -o -name 'onnxruntime.dll' -o -name 'libonnxruntime*.dylib' -o -path '*ios-arm64/onnxruntime.framework/onnxruntime' -o -name '*.a' \) -exec ls -l {} \;
+          for f in $(find . -type f -name 'libonnxruntime.so.1.28.0'); do cp $f x.so; strip x.so; echo "stripped linux $(stat -c %s x.so)"; done
+          for f in $(find aar -type f -name 'libonnxruntime.so'); do cp $f a.so; llvm-strip a.so 2>/dev/null || strip a.so || true; echo "stripped android $(stat -c %s a.so)"; done
+
+  build:
+    needs: config
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: linux-x64, os: ubuntu-22.04, arch: x64, dir: build/Linux/Release, args: "" }
+          - { name: windows-x64, os: windows-2022, arch: x64, dir: build/Windows/Release, args: "--cmake_generator \"Visual Studio 17 2022\"" }
+          - { name: macos-arm64, os: macos-14, arch: arm64, dir: build/MacOS/Release, args: "--osx_arch arm64 --apple_deploy_target 14.0" }
+          - { name: android-arm64, os: ubuntu-24.04, arch: arm64, dir: build/Android/Release, args: "--android --android_abi arm64-v8a --android_api 27 --android_sdk_path $ANDROID_HOME --android_ndk_path $ANDROID_NDK_LATEST_HOME" }
+          - { name: ios-arm64, os: macos-14, arch: arm64, dir: build/iOS/Release, args: "--ios --use_xcode --apple_sysroot iphoneos --osx_arch arm64 --apple_deploy_target 15.1" }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 300
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12" }
+      - uses: actions/download-artifact@v4
+        with: { name: "config-${{ matrix.arch }}" }
+      - name: ONNX Runtime source
+        shell: bash
+        run: git clone -q --depth 1 --branch "$ORT_TAG" https://github.com/microsoft/onnxruntime.git ort
+      - name: build.py --include_ops_by_config
+        shell: bash
+        working-directory: ort
+        run: |
+          pip install -q -r tools/ci_build/requirements/pybind/requirements.txt 2>/dev/null || pip install -q numpy
+          python tools/ci_build/build.py --config Release --build_shared_lib --parallel --skip_tests \
+            --compile_no_warning_as_error --disable_ml_ops \
+            --include_ops_by_config "$GITHUB_WORKSPACE/required_ops.${{ matrix.arch }}.config" \
+            --cmake_extra_defines onnxruntime_BUILD_UNIT_TESTS=OFF ${{ matrix.args }}
+      - name: Sizes
+        shell: bash
+        working-directory: ort
+        run: |
+          mkdir -p "$GITHUB_WORKSPACE/out"
+          find ${{ matrix.dir }} -maxdepth 3 -type f \( -name 'libonnxruntime.so*' -o -name 'libonnxruntime*.dylib' -o -name 'onnxruntime.dll' -o -path '*onnxruntime.framework/onnxruntime' \) | while read f; do
+            [ -L "$f" ] && continue
+            ls -l "$f"; cp "$f" "$GITHUB_WORKSPACE/out/"
+          done
+          cd "$GITHUB_WORKSPACE/out"
+          for f in *; do
+            case "${{ matrix.name }}" in
+              linux-x64) strip "$f" ;;
+              android-arm64) "$ANDROID_NDK_LATEST_HOME"/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip "$f" ;;
+              macos-arm64|ios-arm64) strip -x "$f" ;;
+            esac
+            echo "SHARED stripped $f $(wc -c < "$f")"
+          done
+          cd "$GITHUB_WORKSPACE/ort/${{ matrix.dir }}"
+          echo "STATIC total of every static library in the build:"
+          find . -type f \( -name '*.a' -o -name '*.lib' \) ! -name 'onnxruntime.lib' -print0 | xargs -0 wc -c | tail -1
+      - uses: dtolnay/rust-toolchain@stable
+        if: matrix.name == 'linux-x64' || matrix.name == 'macos-arm64' || matrix.name == 'windows-x64'
+      - name: Bench binaries (static link of the reduced build; dynamic; none)
+        if: matrix.name == 'linux-x64' || matrix.name == 'macos-arm64' || matrix.name == 'windows-x64'
+        shell: bash
+        working-directory: spikes/ort_reduced
+        continue-on-error: true
+        run: |
+          case "${{ matrix.name }}" in
+            linux-x64) sudo apt-get install -y -q protobuf-compiler >/dev/null; EXE="" ;;
+            macos-arm64) brew install protobuf >/dev/null; EXE="" ;;
+            windows-x64) choco install protoc -y --no-progress >/dev/null; EXE=".exe" ;;
+          esac
+          mkdir -p "$GITHUB_WORKSPACE/out"
+          cargo build -q --release
+          cp target/release/ort-reduced-bench$EXE "$GITHUB_WORKSPACE/out/bench-none$EXE"
+          cargo build -q --release --features dyn
+          cp target/release/ort-reduced-bench$EXE "$GITHUB_WORKSPACE/out/bench-dyn$EXE"
+          cargo build -q --release --features dyn,tract
+          cp target/release/ort-reduced-bench$EXE "$GITHUB_WORKSPACE/out/bench-dyn-tract$EXE"
+          cargo build -q --release --features dyn,candle && cp target/release/ort-reduced-bench$EXE "$GITHUB_WORKSPACE/out/bench-dyn-candle$EXE" || echo "candle build failed"
+          ORT_LIB_PATH="$GITHUB_WORKSPACE/ort/${{ matrix.dir }}" cargo build --release --features static -vv 2>&1 | grep -E "ort-sys|error|warning: ort" | tail -40
+          cp target/release/ort-reduced-bench$EXE "$GITHUB_WORKSPACE/out/bench-static$EXE"
+          ls -l "$GITHUB_WORKSPACE/out"
+      - uses: actions/upload-artifact@v4
+        with: { name: "ort-reduced-${{ matrix.name }}", path: out }

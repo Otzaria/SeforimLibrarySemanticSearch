@@ -1,0 +1,28 @@
+[package]
+name = "ort-reduced-bench"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+# Measures ONNX Runtime builds (stock, reduced-operator; dynamic or static) and pure-Rust
+# runners on the Daas-P256 graph, from token ids the engine produced. Not part of the engine.
+[workspace]
+
+[features]
+dyn = ["dep:ort", "ort/load-dynamic"]
+static = ["dep:ort"]
+tract = ["dep:tract-onnx"]
+candle = ["dep:candle-onnx", "dep:candle-core"]
+
+[dependencies]
+ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "api-17"], optional = true }
+tract-onnx = { version = "=0.23.12", optional = true }
+candle-onnx = { version = "=0.11.1", optional = true }
+candle-core = { version = "=0.11.1", optional = true }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[profile.release]
+strip = true
+lto = "thin"
+codegen-units = 1
