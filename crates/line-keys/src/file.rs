@@ -237,6 +237,7 @@ impl<'a> BookBlock<'a> {
 /// A key file, mapped.
 pub struct KeyFile {
     map: Mmap,
+    path: PathBuf,
     /// Whether each block's counts agree with its marks and windows, once read.
     valid: Vec<OnceLock<bool>>,
     books: Vec<BookEntry>,
@@ -252,10 +253,10 @@ impl KeyFile {
         let file = File::open(path)?;
         // SAFETY: the file is one immutable generation file; nothing writes it once renamed.
         let map = unsafe { Mmap::map(&file)? };
-        Self::from_map(map)
+        Self::from_map(map, path.to_path_buf())
     }
 
-    fn from_map(map: Mmap) -> Result<Self, Error> {
+    fn from_map(map: Mmap, path: PathBuf) -> Result<Self, Error> {
         let b = &map[..];
         if b.len() < HEADER as usize + FOOTER + TRAILER || b[..8] != MAGIC {
             return Err(bad("no key file header"));
@@ -280,6 +281,7 @@ impl KeyFile {
         Ok(Self {
             valid: books.iter().map(|_| OnceLock::new()).collect(),
             map,
+            path,
             books,
             library_version,
             lines,
@@ -308,6 +310,11 @@ impl KeyFile {
 
     pub fn library_version(&self) -> u32 {
         self.library_version
+    }
+
+    /// Where the file was opened from.
+    pub fn path(&self) -> &Path {
+        &self.path
     }
 
     pub fn lines(&self) -> u64 {

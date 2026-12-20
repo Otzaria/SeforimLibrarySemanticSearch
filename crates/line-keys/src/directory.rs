@@ -31,7 +31,7 @@ use sha2::{Digest, Sha256};
 use std::fs::File;
 use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::Path;
-use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 
 pub const MAGIC: [u8; 8] = *b"OTZKDIR\0";
 pub const VERSION: u32 = 1;
@@ -42,8 +42,11 @@ pub const NONE: u32 = u32::MAX;
 /// Set in a window's code when it is a short line's borrowed one.
 pub const ALIAS: u32 = 1 << 31;
 /// Memory a build holds for one pass's keys, by default.
-pub const DEFAULT_BUDGET: usize = 64 << 20;
+pub const DEFAULT_BUDGET: usize = 32 << 20;
 const ADMITTED_CACHE: usize = 8;
+/// Positions whose first windows are worked out at once, for a compaction or a retrain that
+/// asks in position order.
+const ORDINAL_CHUNK: u32 = 1 << 20;
 
 /// One index of the generation a directory is built for.
 #[derive(Clone, Copy)]
@@ -251,17 +254,17 @@ pub fn build(
     let mut alias_inverse: Vec<(u64, u32)> = Vec::new();
     let mut ids_buffer: Vec<(u64, u32)> = Vec::new();
     let mut wins: Vec<(u64, u32)> = Vec::new();
+    // The key file read, not mapped: its pages stay out of the build's resident set.
+    let mut key_file = File::open(keys.path())?;
+    let mut block = Vec::new();
     for group in 0..groups {
         wins.clear();
-        for (book, &base) in bases[..bases.len() - 1].iter().enumerate() {
-            let block = keys.block(book);
-            if block.keys.len() as u32 != keys.books()[book].windows {
-                return Err(bad(format!(
-                    "book {} disagrees with its counts",
-                    keys.books()[book].id
-                )));
-            }
-            for (j, &key) in block.keys.iter().enumerate() {
+        for (entry, &base) in keys.books().iter().zip(&bases[..bases.len() - 1]) {
+            block.resize(8 * entry.windows as usize, 0);
+            key_file.seek(SeekFrom::Start(entry.offset))?;
+            key_file.read_exact(&mut block)?;
+            for (j, chunk) in block.chunks_exact(8).enumerate() {
+                let key = u64::from_le_bytes(chunk.try_into().expect("8 bytes"));
                 if group_of(key) == group {
                     wins.push((key, base + j as u32));
                 }
@@ -452,6 +455,8 @@ impl Data {
 /// A key directory, open: lookups by key, by window and by position.
 pub struct KeyDirectory {
     data: Data,
+    /// The file, when the directory is one: what a scan reads instead of the mapping.
+    path: Option<std::path::PathBuf>,
     keys: Arc<KeyFile>,
     bases: Vec<u32>,
     windows: usize,
@@ -459,8 +464,8 @@ pub struct KeyDirectory {
     aliases: usize,
     /// Section offsets: buckets, entries, codes, dead, alias owners, alias ordinals.
     at: [usize; 6],
-    /// Each position's first window, once asked for.
-    ordinals: OnceLock<Vec<u32>>,
+    /// The first windows of one chunk of positions: its first position, and theirs.
+    ordinals: Mutex<(u32, Vec<u32>)>,
     admitted: Mutex<Vec<(Vec<u32>, Arc<Admitted>)>>,
 }
 
@@ -489,7 +494,9 @@ impl KeyDirectory {
         let file = File::open(path)?;
         // SAFETY: a directory is written once, under a temporary name, and renamed.
         let map = unsafe { Mmap::map(&file)? };
-        Self::from_data(Data::Mapped(map), keys, extras, sources)
+        let mut directory = Self::from_data(Data::Mapped(map), keys, extras, sources)?;
+        directory.path = Some(path.to_path_buf());
+        Ok(directory)
     }
 
     /// The directory at `path` if it is the one of these inputs, else one built there; in
@@ -570,13 +577,14 @@ impl KeyDirectory {
         let bases = window_bases(&keys);
         let directory = Self {
             data,
+            path: None,
             keys,
             bases,
             windows,
             positions,
             aliases,
             at: at[..6].try_into().expect("6 offsets"),
-            ordinals: OnceLock::new(),
+            ordinals: Mutex::new((0, Vec::new())),
             admitted: Mutex::default(),
         };
         if directory.buckets()[1 << BUCKET_BITS] as usize != windows {
@@ -679,6 +687,48 @@ impl KeyDirectory {
             .map(|code| code & !ALIAS)
     }
 
+    /// The first window of each position from `start` on, [`ORDINAL_CHUNK`] of them: one
+    /// pass over the codes, read from the file rather than the mapping, so a compaction or a
+    /// retrain asking for every position holds one chunk at a time.
+    fn first_windows(&self, start: u32) -> Vec<u32> {
+        let end = (start as usize + ORDINAL_CHUNK as usize).min(self.positions) as u32;
+        let mut first = vec![NONE; (end - start) as usize];
+        let take = |first: &mut [u32], ordinal: u32, code: u32| {
+            if code != NONE {
+                let position = code & !ALIAS;
+                if (start..end).contains(&position) {
+                    let slot = &mut first[(position - start) as usize];
+                    if *slot == NONE {
+                        *slot = ordinal;
+                    }
+                }
+            }
+        };
+        let read = self.path.as_ref().and_then(|path| {
+            let mut file = File::open(path).ok()?;
+            file.seek(SeekFrom::Start(self.at[2] as u64)).ok()?;
+            let mut buffer = vec![0u8; 4 << 16];
+            let mut ordinal = 0u32;
+            while (ordinal as usize) < self.windows {
+                let n = (self.windows - ordinal as usize).min(buffer.len() / 4);
+                file.read_exact(&mut buffer[..4 * n]).ok()?;
+                for chunk in buffer[..4 * n].chunks_exact(4) {
+                    let code = u32::from_le_bytes(chunk.try_into().expect("4 bytes"));
+                    take(&mut first, ordinal, code);
+                    ordinal += 1;
+                }
+            }
+            Some(())
+        });
+        if read.is_none() {
+            first.fill(NONE);
+            for (ordinal, &code) in self.codes().iter().enumerate() {
+                take(&mut first, ordinal as u32, code);
+            }
+        }
+        first
+    }
+
     /// The table indices of the books `books` names, sorted.
     pub fn books_of(&self, books: &BookSet) -> Vec<u32> {
         let mut out: Vec<u32> = books
@@ -752,22 +802,15 @@ impl KeyCatalog for KeyDirectory {
     }
 
     fn ordinal(&self, position: u32) -> Option<u32> {
-        let ordinals = self.ordinals.get_or_init(|| {
-            let mut first = vec![NONE; self.positions];
-            for (ordinal, &code) in self.codes().iter().enumerate() {
-                if code != NONE {
-                    let slot = &mut first[(code & !ALIAS) as usize];
-                    if *slot == NONE {
-                        *slot = ordinal as u32;
-                    }
-                }
-            }
-            first
-        });
-        ordinals
-            .get(position as usize)
-            .copied()
-            .filter(|&o| o != NONE)
+        if position as usize >= self.positions {
+            return None;
+        }
+        let mut chunk = self.ordinals.lock().unwrap_or_else(PoisonError::into_inner);
+        let start = position / ORDINAL_CHUNK * ORDINAL_CHUNK;
+        if chunk.1.is_empty() || chunk.0 != start {
+            *chunk = (start, self.first_windows(start));
+        }
+        Some(chunk.1[(position - start) as usize]).filter(|&o| o != NONE)
     }
 
     fn windows(&self) -> u64 {
