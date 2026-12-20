@@ -12,11 +12,14 @@ publish = false
 dyn = ["dep:ort", "ort/load-dynamic"]
 static = ["dep:ort"]
 tract = ["dep:tract-onnx"]
+# tract's own multithreaded matrix products (rayon), as it ships them.
+tract-mt = ["tract", "dep:tract-linalg", "tract-linalg/multithread-mm"]
 candle = ["dep:candle-onnx", "dep:candle-core"]
 
 [dependencies]
 ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "api-17"], optional = true }
 tract-onnx = { version = "=0.23.12", optional = true }
+tract-linalg = { version = "=0.23.12", optional = true }
 candle-onnx = { version = "=0.11.1", optional = true }
 candle-core = { version = "=0.11.1", optional = true }
 serde = { version = "1", features = ["derive"] }

@@ -136,7 +136,7 @@ jobs:
           cp target/release/ort-reduced-bench$EXE "$GITHUB_WORKSPACE/out/bench-none$EXE"
           cargo build -q --release --features dyn
           cp target/release/ort-reduced-bench$EXE "$GITHUB_WORKSPACE/out/bench-dyn$EXE"
-          cargo build -q --release --features dyn,tract
+          cargo build -q --release --features dyn,tract-mt
           cp target/release/ort-reduced-bench$EXE "$GITHUB_WORKSPACE/out/bench-dyn-tract$EXE"
           cargo build -q --release --features dyn,candle && cp target/release/ort-reduced-bench$EXE "$GITHUB_WORKSPACE/out/bench-dyn-candle$EXE" || echo "candle build failed"
           ORT_LIB_PATH="$GITHUB_WORKSPACE/ort/${{ matrix.dir }}" cargo build --release --features static -vv 2>&1 | grep -E "ort-sys|error|warning: ort" | tail -40

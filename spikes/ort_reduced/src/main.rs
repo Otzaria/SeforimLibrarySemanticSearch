@@ -90,7 +90,13 @@ mod tract_runner {
     use tract_onnx::prelude::*;
     pub struct Tract(std::sync::Arc<TypedSimplePlan>);
     impl Tract {
-        pub fn open(model: &str) -> Tract {
+        pub fn open(model: &str, _threads: usize) -> Tract {
+            #[cfg(feature = "tract-mt")]
+            if _threads > 1 {
+                tract_linalg::multithread::set_default_executor(
+                    tract_linalg::multithread::Executor::multithread(_threads),
+                );
+            }
             let model = tract_onnx::onnx()
                 .model_for_path(model)
                 .expect("tract: load")
@@ -154,7 +160,7 @@ fn main() {
         #[cfg(any(feature = "dyn", feature = "static"))]
         "ort" => Box::new(ort_runner::Ort::open(model, threads)),
         #[cfg(feature = "tract")]
-        "tract" => Box::new(tract_runner::Tract::open(model)),
+        "tract" => Box::new(tract_runner::Tract::open(model, threads)),
         #[cfg(feature = "candle")]
         "candle" => Box::new(candle_runner::Candle::open(model)),
         "none" => {
