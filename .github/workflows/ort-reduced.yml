@@ -93,7 +93,7 @@ jobs:
         working-directory: ort
         run: |
           pip install -q -r tools/ci_build/requirements/pybind/requirements.txt 2>/dev/null || pip install -q numpy
-          python tools/ci_build/build.py --config Release --build_shared_lib --parallel --skip_tests \
+          python tools/ci_build/build.py --build_dir "$(dirname ${{ matrix.dir }})" --config Release --build_shared_lib --parallel --skip_tests \
             --compile_no_warning_as_error --disable_ml_ops \
             --include_ops_by_config "$GITHUB_WORKSPACE/required_ops.${{ matrix.arch }}.config" \
             --cmake_extra_defines onnxruntime_BUILD_UNIT_TESTS=OFF ${{ matrix.args }}
