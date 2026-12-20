@@ -3,17 +3,21 @@
 Status: design and spikes only (2026-12-20). No product code yet. Every number below comes from
 a script in [`spikes/`](../spikes) run on real data, unless it is marked as an estimate.
 
-**In short.** One Rust library behind a small C ABI. It depends on `seforim.db` and nothing
-else. Vectors live in FAISS's own IVF files, with the content key of each text as its FAISS
-id. A small SQLite catalog on the device holds the state of each book, the list of live
-files and the commit point; the key map (`key -> (book.id, lineIndex)`) is an immutable,
-memory-mapped sorted file the catalog points to. The device computes keys itself, with
-today's text recipe kept byte for byte, only for books whose `book.contentHash` changed. The repository publishes its own releases: a base, small deltas
-of standalone FAISS codes plus tombstones, and an occasional retrain. A device applies a
-delta as an immutable segment plus one SQLite transaction. Hits come back as
-`(book.id, lineIndex)`, read live, which is the only key any lexical search needs for a merge.
+**In short.** One Rust library behind a small C ABI. It never opens `seforim.db` and uses no
+SQLite (R10): the host reads the library and passes the engine each book's id and content
+hash, and the lines and notes of the books whose keys it must compute. Vectors live in
+FAISS's own IVF files, with the content key of each text as its FAISS id. The device keeps
+its state the way the working engine on `ivf-nonresidual` already does: immutable files, a
+directory per generation, and a `CURRENT` pointer flipped by one rename (D2). The key map
+(`key -> (book.id, lineIndex)`) is an immutable file the generation names; its format is
+still open (U4). The device computes keys itself, with today's text recipe kept byte for
+byte, only for books whose `book.contentHash` changed. The repository publishes its own
+releases: a base, small deltas of standalone FAISS codes plus tombstones, and an occasional
+retrain. A device applies a delta as an immutable segment plus a new generation. Hits come
+back as `(book.id, lineIndex)`, the only key any lexical search needs for a merge; the host
+reads the text to show.
 
-The binding requirements are those of the old repository's `docs/REQUIREMENTS.md` (1–9);
+The binding requirements are in [`docs/REQUIREMENTS.md`](REQUIREMENTS.md) (1–10);
 references like "R7" below point to them.
 
 ---
@@ -33,7 +37,10 @@ kept from the old code (`otzaria-semantic-search`, branch `ivf-nonresidual`) and
   `dart/` (`dart:ffi`).
   - Otzaria's Rust plugin links the `rlib` directly (no FFI hop).
   - Kitvei HaKodesh's native-AOT service binds the `cdylib`.
-- **Practice.** The SQLite, pdfium and libgit2 pattern: one C library with many language
+  - **Input from the host (R10).** The host passes every book's `(book.id, contentHash)`;
+    the engine answers with the books it needs; for each, the host passes its decoded lines
+    in `lineIndex` order and its note rows. The engine never reads `seforim.db`'s storage.
+- **Practice.** The pdfium, libgit2 and zstd pattern: one C library with many language
   bindings. It is also exactly what both hosts already do:
   - Kitvei HaKodesh loads `kleikodesh_calendar.dll` (a Rust cdylib with a MessagePack C API,
     `kk_calendar_call`), plus pdfium, tesseract and qpdf, through `[LibraryImport]`.
@@ -42,30 +49,31 @@ kept from the old code (`otzaria-semantic-search`, branch `ivf-nonresidual`) and
     repository copies that shape on purpose, so both developers work with one familiar layout.
 - **Evidence.** `spikes/host_abi`: the same `seforim_semantic` dylib, called from C#
   (.NET 9, `[LibraryImport]`) and from Dart 3.14 (`dart:ffi`) on macOS. Both return
-  `[{book_id:1, line_index:0..2}]` read live from the real `seforim.db`.
+  `[{book_id:1, line_index:0..2}]` read live from the real `seforim.db`. That spike opens
+  `seforim.db` inside the library, which R10 now rules out: it is to be redone with the
+  host passing the data.
 - **From the old code.** Nothing. The old crate is reached only through Otzaria's
   Tantivy plugin (flutter_rust_bridge). Kitvei HaKodesh therefore re-implemented the old
   `.oxv` reader, chunker, install and compaction in its own Rust
   (`SeforimLibrarySearchEngine/semantic/seforim-vectors`). That duplicate exists only
   because no shared library existed. This design removes the need for it.
 
-### D2. Vector storage: FAISS's own IVF files, a key-map file and a SQLite catalog; no custom segment format
+### D2. Vector storage: FAISS's own IVF files, a key-map file and the working engine's generation files; no custom segment format
 
 - **Choice.** Codes and ids live only in FAISS IVF files:
   - `IndexIVFScalarQuantizer`, SQ8, inner product, `by_residual = False`;
   - ids = 64-bit content keys (D3);
   - read zero-copy with `IO_FLAG_MMAP_IFC`, or as `OnDiskInvertedLists` after a compaction.
 
-  The key map is an immutable file of its own (D3). One small SQLite file, the *catalog*,
-  says which files are live and what state they describe (below). The old `oxv` format and
+  The key map is an immutable file of its own (D3). The *catalog*, the working engine's
+  `CURRENT` pointer and generation files, says which files are live and what state they
+  describe (below). The old `oxv` format and
   its sections (slot keys, hints, extras, foreign records, occurrences, the `rot192-i8i4`
   codec, block CRCs) are not needed and are not carried over.
-- **Practice.** An ANN index file next to a transactional metadata store:
+- **Practice.** An ANN index file next to small metadata files that name the live state:
   - Lucene: immutable segment files plus a `segments_N` commit point and live-docs bitsets
     for deletes;
-  - LanceDB: data files plus versioned manifests;
-  - sqlite-vec: everything in SQLite, but the vector bytes stay in FAISS's mmap-able file
-    here, because FAISS searches it in place.
+  - LanceDB: data files plus versioned manifests.
 
   In every one of them, ids are the application's key and metadata sits beside the index,
   not inside a bespoke vector format.
@@ -83,72 +91,83 @@ kept from the old code (`otzaria-semantic-search`, branch `ivf-nonresidual`) and
   vectors the old exact scan read, then for slot keys beside "vectorless" FAISS indexes. With
   content keys as FAISS ids, neither job remains.
 
-#### The catalog: what it is for, table by table
+#### The catalog: the working engine's generation files, reused
 
 The catalog is the one place that says "this is the current state". An update changes
-several things at once: a new segment file, deleted keys, a new key-map file, the book
-states, the release number. They must switch together or not at all, survive a crash or a
-power cut at any moment, and let searches keep reading the old state while the update is
-written. Everything large lives in immutable files; the catalog only names them.
+several things at once: a new segment, deleted keys, a new key map, the book states, the
+release number. They must switch together or not at all, survive a crash or a power cut at
+any moment, and let searches keep reading the old state while the update is written.
 
-| Table | Holds | What it is for |
+The working engine on `ivf-nonresidual` already does exactly this with plain files
+(`src/semantic/segment_set/files.rs` and `mod.rs`), and this design reuses that mechanism
+(the user's call). It uses no SQLite and nothing from Tantivy: only `std`, `serde`, `sha2`
+and its own file lock.
+
+```text
+<set>/
+  .lock                   held for install, compaction, retrain and recovery
+  CURRENT                 {"generation":7,"set":"gen-000007/set.json","set_sha256":"…"}
+  PREVIOUS                the generation CURRENT named before the last flip
+  segments/<id>.faiss     immutable FAISS IVF files: a name never takes other bytes
+  gen-000007/set.json     release; model, recipe and quantizer identity; live segments in order; counts
+  gen-000007/books.bin    per book: book.id, contentHash, first global line, line count
+  gen-000007/<id>.del     the segment's deleted keys, sorted
+  gen-000007/keymap.bin   the key map this generation describes (format open, U4)
+  staging/                work in progress, removed by recovery
+  incoming/               where a download waits to be taken; resume state lives here
+```
+
+- **The flip.** Every file is written once under a temporary name, fsynced, renamed into
+  place, and its directory fsynced where the platform allows it, before a pointer names it. A new generation is numbered
+  past every one on disk, so writing it overwrites nothing. `CURRENT` is the only file ever
+  replaced, by one rename: a crash leaves the old generation or the new one, never a mix.
+  `PREVIOUS` is the fallback when `CURRENT`'s generation cannot be opened.
+- **Garbage.** Generations neither pointer names, and segments only they use, are removed
+  after every flip and at every open that takes the lock (Lucene's deletion policy).
+- **Windows.** A reader reads `CURRENT` once and closes it. A rename or removal refused
+  because another process holds the file without delete sharing (a scanner, the host) is
+  retried for about 1.9 s (`retry.rs`, the policy of the lexical engine's index directory). A
+  file that is still held stays until a later open finds it free; nothing depends on it
+  being gone.
+- **Retrain.** Its install already publishes through the same flip, with a
+  `retrain.pending` journal and `.next` files that recovery completes or discards (D8).
+- **Proven.** Over 4,300 lines of tests, a crash-injection matrix in its
+  `docs/ARTIFACT_CONTRACT.md` (every row run with `CRASH_AT`), CI on Linux, Windows, Android
+  and iOS, and the retrain measurements of R9.
+
+What changes from the working engine:
+
+| Working engine | Here | Why |
 |---|---|---|
-| `meta` | release number, model identity, recipe id and version, quantizer id, generation | what this installation is; a release, model or recipe that does not match is refused |
-| `book_state(book_id, content_hash, first_line, line_count)` | one row per book, 8,372 today | the library state the key map describes: sync compares it with `seforim.db` (D4); it turns the key map's global line numbers back into `(book.id, lineIndex)` |
-| `segment(id, file, release, vectors, sha256)` | the live FAISS files | search opens exactly these and nothing else |
-| `deleted(key)` | tombstoned keys | excluded during search until a compaction drops them (Lucene's live-docs) |
-| `file(name, kind, generation)` | the live key-map file and other immutable files | anything on disk the catalog does not name is left over from an interrupted update and is deleted at open (Lucene's deletion policy) |
-| `download(release, file, sha256, bytes_done)` | partial downloads | resume an interrupted download |
+| `segments/<id>.oxv` | `segments/<id>.faiss` | FAISS files hold codes and ids (D2) |
+| `<id>.del`: a bitmap of dead slots | the segment's deleted keys, sorted | ids are content keys, not slot numbers |
+| `<id>.links`: where a delta's foreign records resolve | dropped | content keys need no links |
+| no book state | `books.bin`, under 0.5 MB | sync compares it with the host's list (D4) |
+| no key map | `keymap.bin` | D3; format open (U4) |
+| `set.json` identity: model, codec, library version | plus the recipe id and the quantizer id | a release, model or recipe that does not match is refused |
 
-Size: under 1 MB plus 8 bytes per deleted key.
-
-**Why SQLite, and the alternatives a mature system would weigh.**
-
-| | SQLite (WAL) | Plain files + manifest + atomic rename | LMDB / redb | Append-only log + checkpoints |
-|---|---|---|---|---|
-| Crash safety | documented atomic commit, power-safe | correct only with file fsync, rename, directory fsync, written by us per platform | copy-on-write B-tree, safe | append + fsync, truncate the torn tail at open, written by us |
-| Atomic switch of several tables | one transaction | one manifest rename, if everything goes into one manifest | one transaction | one log record |
-| Searches during an update | WAL readers see the old snapshot | readers pin a manifest generation (our code) | MVCC readers | the state must be rebuilt in memory from the log |
-| Platforms | all five; system library on iOS, Android, macOS | all, but Windows renames fail while a scanner holds the file, and there is no directory fsync | LMDB: a C library to build for five targets, and Windows pre-sizes the map file; redb: pure Rust, 1.0 only since 2023 | all |
-| Already shipped by the hosts | yes, see below | nothing to ship, but everything to write | no, a new dependency | nothing to ship, but everything to write |
-| Code we write | none for durability | format, fsync order, recovery | none for durability | format, replay, compaction |
-
-- **SQLite costs nothing new.** `seforim.db` is SQLite, so the library links SQLite to read
-  it anyway.
-  - Otzaria's plugin already uses the SQLite that Dart loads (`sqlite-host`: "every call
-    goes through the API table of the SQLite instance Dart already loaded").
-  - Kitvei HaKodesh ships `Microsoft.Data.Sqlite` with `SQLitePCLRaw.lib.e_sqlite3`.
-- **Plain files plus a manifest** are the real alternative (Lucene, LanceDB, Iceberg all
-  work this way) and stay the fallback. They lose here only because SQLite is already
-  linked and already does the fsync ordering and recovery we would otherwise write.
-- **LMDB/redb** add a dependency and give nothing SQLite does not.
-- **An append-only log** is the most custom code of all.
-
-Immutable files are written to a temporary name, fsynced, renamed, and only then named by
-the catalog transaction. A crash leaves either the old catalog (the new file is garbage) or
-the new one (the file is complete).
-
-### D3. Keys: a hash of the embedded text, computed on the device, kept in a sorted key-map file
+### D3. Keys: a hash of the embedded text, computed on the device, kept in a key-map file
 
 - **Choice.** `key = first 8 bytes of SHA-256(exact text given to the model)`, read as a
   big-endian `i64`. It is the FAISS id, and it is equal across server and devices by
-  construction. Identical texts share one vector. The device computes keys from its own
-  `seforim.db` with today's recipe (D5), for changed books only (D4). No position hints are
+  construction. Identical texts share one vector. The device computes keys with today's
+  recipe (D5) from the lines and notes the host passes (R10), for changed books only (D4). No position hints are
   shipped.
   - Collisions: with N = 12.1M keys, the chance of any collision is N²/2⁶⁵ ≈ 4·10⁻⁶. The
     server refuses a release with one.
   - A new text that collides with an old key: about 10⁻⁷ per release.
-- **The key map** (`key -> lines`) is a sorted file, memory-mapped, `keymap-<gen>.bin`:
+- **The key map** (`key -> lines`). Recommended, not yet approved (U4): a sorted file,
+  memory-mapped, `keymap.bin` in the generation:
   - an offset table on the key's top 20 bits (2²⁰ + 1 entries of `u32`, 4 MB);
   - then one 10-byte entry per (key, line), sorted by key: the key's low 48 bits (the top 20
     are the bucket, so the full key is exact) and the line's global number (`u32`);
-  - `book_state` in the catalog maps a global number back to `(book.id, lineIndex)`.
+  - the generation's `books.bin` maps a global number back to `(book.id, lineIndex)`.
 
   A lookup reads the bucket's two offsets and scans about a dozen entries: one or two pages.
   On sync the file is rewritten by one streaming merge:
   - the old file, minus the changed and removed books, with global numbers re-based;
   - plus the changed books' new entries, sorted;
-  - written under the next generation and named by the catalog's commit.
+  - written into the next generation's directory, which `CURRENT` names at the flip.
 
   This is the SSTable shape (a sorted, immutable run plus a sparse index), as in LevelDB,
   RocksDB and Lucene's term dictionary.
@@ -194,7 +213,8 @@ the new one (the file is complete).
 
   After 100,000 lookups spread over the whole file, every mmap variant has its whole file
   resident (clean file pages, which the OS can drop).
-- **Why the bucket-indexed file.**
+- **Why the bucket-indexed file.** (The SQLite row stays as a measurement only: R10 rules
+  SQLite out.)
   - 66% smaller than SQLite (125 MB against 364 MB), and 46× faster to look up.
   - Exact, with no fingerprint: the top 20 bits come from the bucket, the low 48 are
     stored.
@@ -205,7 +225,7 @@ the new one (the file is complete).
   rebuilt whole, and answers "absent" only through a 32-bit fingerprint (a wrong line for
   about one absent key in 4·10⁹). Not worth 24 MB. The per-book scan is too slow for R5.
   Where RSS must stay flat even after many queries, the same file can be read with `pread`
-  instead of mmap, as SQLite does.
+  instead of mmap.
 - **Alternatives weighed.**
   - *Ship hints* (`key -> position` per changed book). That would be about 10 B a changed
     line, about 19 MB for v42 to v44, and only valid for one exact `seforim.db` version. A
@@ -225,14 +245,17 @@ the new one (the file is complete).
 
 ### D4. Library sync: `book.contentHash` decides what to recompute
 
-- **Choice.** On open, compare the catalog's `book_state(book, content_hash)` with
-  `SELECT id, contentHash FROM book` (8,372 rows, milliseconds). Matched as a multiset by hash:
+- **Choice.** On sync, compare the live generation's `books.bin` with the list the host
+  passes: every book's `(book.id, contentHash)`, 8,372 entries, which the host reads with its
+  own `SELECT id, contentHash FROM book` (R10). Matched as a multiset by hash:
   - same hash, same id: nothing to do;
-  - same hash, new id: relabel the book in `book_state`, no recompute;
-  - new or changed hash: recompute that book's keys (D3);
+  - same hash, new id: relabel the book in `books.bin`, no recompute;
+  - new or changed hash: the engine asks the host for that book's lines and notes, and
+    recomputes its keys (D3);
   - hash gone: drop that book.
 
-  The key map is rewritten once for all of it (D3), and the switch is one SQLite transaction, so a result never names a line that the current
+  The key map is rewritten once for all of it (D3), and the switch is one generation flip
+  (D2), so a result never names a line that the current
   `seforim.db` does not have (R7). Lines whose key has no vector yet are simply not
   semantically searchable until the delta that carries it. Vectors whose key no line holds
   are dropped at the next compaction (D7).
@@ -251,7 +274,8 @@ the new one (the file is complete).
 - **Choice (the user's call).** Keep today's recipe exactly: the one the published vectors
   were built with. It has two halves.
   - **The line text** (version 4 of the Otzaria index):
-    1. a book's rows, in `(lineIndex, id)` order, decoded with `zstd_dict`;
+    1. a book's rows, in `(lineIndex, id)` order, decoded with `zstd_dict` (the host's part,
+       R10);
     2. `line_note` bodies put back in their lines;
     3. `data:` payloads removed;
     4. rows joined with `\n`, then split on `\n`;
@@ -265,7 +289,10 @@ the new one (the file is complete).
     - a later window that cleans to nothing, or repeats an earlier one, is dropped and its
       ordinal stays unused.
 
-  The new crate `crates/seforim-text` computes it from `seforim.db` alone.
+  The new crate `crates/seforim-text` computes it from the decoded rows and note rows the
+  host passes. Its present reader of `seforim.db` (`source.rs`: `rusqlite`, the zstd
+  dictionaries, the row query) moves out of the library into the test harness that plays the
+  host (R10).
 - **Practice.** Freeze the input contract of a published embedding set. A vector is only
   reusable if the exact text it was made from can be rebuilt. The external write-up the user
   passed on found that chunk size mattered little to retrieval, which also argues against
@@ -280,7 +307,9 @@ the new one (the file is complete).
   - **New side.** `seforim-text` over the same file.
   - **Result:** `compare.py`, counts only: **12,725,971 of 12,725,971 windows identical**
     (same position, same window ordinal, same SHA-256). 0 differ, 0 missing, 0 extra. It was
-    run twice: once with the whole-book reader, once with the streaming reader.
+    run twice: once with the whole-book reader, once with the streaming reader. Both
+    readers sat inside the crate; the comparison is to be re-run with the input passed
+    through the API.
 - **What is kept, and its cost.** Only what the computation reaches, ported verbatim and
   then cut down until rustc reports no dead code:
 
@@ -299,9 +328,9 @@ the new one (the file is complete).
     bodies), which the published recipe does not use.
   - `spikes/recipe_closure/closure.py` measures the identifier closure from the roots as an
     upper bound: 556 lines of `hebrew_query.rs`, 297 of `inline_notes.rs`.
-  - **Dependencies:** `rusqlite`, `zstd`, `regex` (the notes' patterns), `once_cell`,
-    `unicode-normalization`, `sha2`. No lexical-engine crate, no Tantivy (R8). Nothing heavy
-    had to be left out.
+  - **Dependencies:** `regex` (the notes' patterns), `once_cell`, `unicode-normalization`,
+    `sha2`. `rusqlite` and `zstd` leave the library with the reader (R10). No lexical-engine
+    crate, no Tantivy (R8).
   - **Decoupling:** the copy is frozen and versioned with the recipe. A later change to the
     plugin's own line text does not move these keys.
   - **Speed and memory:** see D3 (41.5 s for the whole library on the M4, 82 s on win-pc's
@@ -338,7 +367,7 @@ the new one (the file is complete).
     2. FAISS's `search_preassigned` runs on each segment (all segments share one quantizer);
     3. the top-k lists are merged;
     4. deleted keys are excluded with `SearchParametersIVF.sel`;
-    5. each key resolves through the catalog to `(book.id, lineIndex)`;
+    5. each key resolves through the key map and `books.bin` to `(book.id, lineIndex)`;
     6. hits fetch `k' > k` candidates, because one key can map to many lines and a key may
        have no line in this library.
 - **Practice.** IVF with scalar quantization is FAISS's standard memory-bounded index. The
@@ -385,16 +414,17 @@ the new one (the file is complete).
   2. Build the segment:
      `read_index(quantizer)`, `add_sa_codes(codes, keys)`, `write_index(segments/<N>.faiss.tmp)`,
      fsync, rename.
-  3. One SQLite transaction: insert the segment row; record the tombstones that no local
-     line still references (garbage collection that tolerates version skew between library
-     and semantics); set `release = N`.
+  3. A new generation (D2): `set.json` with the segment added and `release = N`; the
+     deleted-key files with the tombstones that no local line still references (garbage
+     collection that tolerates version skew between library and semantics); then the flip
+     of `CURRENT`.
 
-  The commit is the switch. Crash before it: the new file is an orphan, deleted at the next
+  The flip is the switch. Crash before it: the new file is an orphan, deleted at the next
   open. Crash after it: the release is fully in. Readers hold a generation and reopen. Files
   are deleted when no reader holds them. When segments exceed a count, or deleted keys
   exceed a share, the device compacts: all segments merge list by list into one
   `OnDiskInvertedLists` file (`merge_from_multiple`, the call FAISS's own `merge_ondisk`
-  uses), dropping deleted and orphaned keys. The swap is again one transaction. Memory is
+  uses), dropping deleted and orphaned keys. The swap is again one flip. Memory is
   bounded by the largest list (about 5 MB).
 - **Practice.** Lucene's immutable segments, commit point, deletion policy and tiered merges;
   LSM trees; snapshot plus incremental log (apt pdiffs, database backups); FAISS's standalone
@@ -407,8 +437,9 @@ the new one (the file is complete).
     as standalone codes: the 4 MB quantizer would ride along every time.
 - **From the old code.** Two principles: deltas encoded on the base quantizer, and merges by
   code copy. They now run through FAISS built-ins (`add_sa_codes`, `merge_from`,
-  `merge_from_multiple`) instead of `oxv` compaction. The old `install_package_with_ivf`,
-  segment-set files, sidecars and space accounting are replaced by the commit protocol above.
+  `merge_from_multiple`) instead of `oxv` compaction. The old segment set's generation
+  files and `CURRENT` flip are kept as they are (D2); `install_package_with_ivf`'s `oxv`
+  handling, the sidecars and the space accounting are replaced.
 
 ### D8. Retrain: kept, on FAISS files
 
@@ -421,24 +452,27 @@ the new one (the file is complete).
   - **What ships.** `quantizer-<Q'>.faiss` plus each key's new list number (`u16`, sorted by
     key; 10–17 MB measured for the real set).
   - **On the device.** Codes are moved into a new `OnDiskInvertedLists` file without
-    re-encoding, by an external distribution sort in a fixed memory budget, then one
-    transaction swaps the files.
+    re-encoding, by an external distribution sort in a fixed memory budget, then one flip
+    of `CURRENT` publishes them, through the existing journal and `.next` files.
 - **Practice.** External merge or distribution sort, the textbook bounded-memory
   reorganisation; FAISS k-means.
-- **Evidence.** Today's retrain install (old code at `c4701f9`, the real library's release,
-  cold cache) **does not meet R9**:
+- **Evidence.** The old retrain install (`c4701f9`, the real library's release, cold cache)
+  **did not meet R9**:
   - peak VmHWM 3.7 GB on the weak laptop (WSL cgroup `MemoryMax=4G`, 2 CPUs; it hit the cap
     and was reclaimed 49k times);
   - 2.8 GB on the Android arm64 emulator (4 GB, 2 cores).
 
   Two anonymous buffers of about 1.2 GB each, plus about 2–3 GB of index pages mapped
-  resident, make up the peak. The bounded-memory rewrite (external sort in a fixed budget)
-  is still being built on `ivf-nonresidual`: its memory is **pending measurement**.
+  resident, made up the peak. The bounded-memory rewrite on `ivf-nonresidual` (`ef49c28`,
+  external sort in a 64 MB budget, positioned I/O, no mmap) **meets R9** on the same data:
+  peak VmHWM 165 MB on the weak laptop (49 s, was 102 s) and 161 MB on the Android emulator
+  (29 s, was 270 s); in CI, 173 / 161 / 182 MB on Linux / Windows / macOS against a 256 MB
+  budget. The indexes stay byte-identical to a server build, and recall is unchanged.
 - **From the old code.** The algorithm and thresholds (`tools/ivf/retrain_ivf.py`,
   `install_ivf_retrain`), re-targeted from `oxv` slots to FAISS inverted lists. The
   server side and the thresholds are kept because they are measured. The device side is kept
-  as an algorithm (external sort in a fixed budget), the textbook way to meet R9; whether
-  it does is pending the rewrite's measurement. An alternative needs no download of assignments: the device
+  as an algorithm (external sort in a fixed budget), the textbook way to meet R9, and
+  measured to meet it. An alternative needs no download of assignments: the device
   decodes its own codes and assigns them to the new centroids. It was rejected for now:
   about 12M × 4096 × 256 multiply-adds is too heavy for weak devices.
 
@@ -447,7 +481,7 @@ the new one (the file is complete).
 - **Choice.** The library returns `(book.id, lineIndex, window, score)`. The host's lexical
   engine returns its hits in the same key, read from the same `seforim.db`. An optional
   helper fuses two ranked lists with Reciprocal Rank Fusion. Ranking policy (metadata
-  bonuses, grouping) stays in the host.
+  bonuses, grouping) stays in the host, which also reads the text to show (R10).
 - **Practice.** RRF is the standard hybrid fusion of mature search systems. It needs only
   ranks and a shared key, so it needs no shared index.
 - **From the old code.** Nothing. The old `hybrid/` module and the plugin's semantic
@@ -476,8 +510,9 @@ the new one (the file is complete).
 | FAISS build script for every target | yes, as-is | upstream FAISS unchanged; already proven on the five platforms (R6) |
 | Deltas encoded on the base quantizer | yes, as a principle | codes equal the base's own; now through `sa_encode` / `add_sa_codes` |
 | Merge by code copy | yes, as a principle | now FAISS `merge_from` / `merge_from_multiple`; no custom compaction |
-| Bounded-memory retrain (server k-means, device external sort) | yes, algorithm and thresholds | today's install peaks at 3.7 GB (weak laptop) / 2.8 GB (Android emulator), over R9; the bounded rewrite is pending measurement; re-targeted to FAISS lists |
-| IVF install | no | replaced by immutable segments plus a SQLite commit (D7) |
+| Bounded-memory retrain (server k-means, device external sort) | yes, algorithm and thresholds | the old install peaked at 3.7 GB / 2.8 GB; the bounded rewrite peaks at 165 MB / 161 MB (D8); re-targeted to FAISS lists |
+| Set directory: generations, `CURRENT` / `PREVIOUS` flip, lock, Windows retries, retrain journal | yes, as-is | proven by tests, a crash matrix and CI on four platforms; no SQLite, no Tantivy (D2) |
+| IVF install's `oxv` handling, sidecars, space accounting | no | replaced by FAISS files (D7) |
 | `oxv` segments, slot keys, hints, extras, foreign, occurrences, `rot192-i8i4` | no | FAISS files hold codes and ids (D2) |
 | Tantivy coupling (`chunkKey` column, resolver, line-text normalizer) | no | R8 |
 | Old chunker code and legacy recipes | no | only the version 3 windowing parameters, as a spec (D5) |
@@ -524,7 +559,7 @@ the new one (the file is complete).
 - **U3. Search inside selected books** (Kitvei HaKodesh's `Selection` / `AtBookIds`).
   - Option (a): an `IDSelector` of the books' keys with nprobe escalation (pure FAISS; slow
     for very narrow filters).
-  - Option (b): a per-book exact scan of the keys from the catalog, through a FAISS direct
+  - Option (b): a per-book exact scan of the keys from the key map, through a FAISS direct
     map (`make_direct_map`, about 200 MB of RAM at 12M ids).
   - Option (c): the old per-book runs table re-targeted to FAISS lists.
   - External evidence (the user passed this on, from the same write-up): filter *during* the
@@ -536,8 +571,7 @@ the new one (the file is complete).
   - It is 125 MB, 84 ns a lookup, exact, built in under a second, and needs nothing beyond
     a file.
   - The MPHF is 102 MB but adds a crate and a 32-bit fingerprint.
-  - SQLite is 364 MB and 4 µs a lookup, but it would keep the key map inside the catalog's
-    transaction.
+  - SQLite (364 MB, 4 µs a lookup) is ruled out by R10.
 - **U5. How Otzaria binds it.**
   - The plugin links the Rust crate: fastest, but two integration paths to test.
   - Or both hosts use the C ABI: one path, one more FFI hop for Otzaria.
@@ -565,6 +599,10 @@ the new one (the file is complete).
 | `spikes/faiss_native` | FAISS-only storage: content-key ids, standalone-code deltas, merge, delete-by-key, mmap, on-disk lists | `python spike.py [N] [nlist]` (`faiss-cpu==1.16.1`, numpy) |
 | `spikes/embed_cost` | model throughput on CPU, tokens per text | `python spike.py <seforim.db> <model dir> [samples] [threads]` (onnxruntime, zstandard, `tokenizers<1`) |
 | `spikes/host_abi` | the C ABI from C# (`[LibraryImport]`) and Dart (`dart:ffi`) | `cargo build --release` in `rust/`; `dotnet run -- <db> <title>`; `dart run abi_check.dart <dylib> <db> <title>` |
+
+Under R10, `recipe_identity` and `host_abi` read `seforim.db` inside library code: both
+are to be redone with a harness that plays the host. The Python scripts are measurement
+tools, not part of the library.
 
 **Data.**
 - `seforim.db` v44, 5.09 GB, Mac;
