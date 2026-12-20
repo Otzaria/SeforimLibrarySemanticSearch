@@ -1,2 +1,6 @@
 target/
 *.out
+bin/
+obj/
+.dart_tool/
+pubspec.lock

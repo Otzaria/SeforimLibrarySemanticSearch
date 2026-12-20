@@ -1,0 +1,18 @@
+[package]
+name = "slss-spike-keys"
+version = "0.0.0"
+edition = "2021"
+publish = false
+description = "Spike: compute every line's content key from seforim.db alone, and time it."
+
+[dependencies]
+rusqlite = { version = "0.37", features = ["bundled"] }
+zstd = { version = "0.13", default-features = false }
+sha2 = "0.10"
+rayon = "1.10"
+unicode-normalization = "0.1"
+libc = "0.2"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
