@@ -19,7 +19,7 @@ jobs:
       matrix:
         include:
           - { arch: x64, os: ubuntu-24.04 }
-          - { arch: arm64, os: macos-14 }
+          - { arch: arm64, os: macos-15 }
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -59,9 +59,9 @@ jobs:
           gh release download "$ORT_TAG" -R microsoft/onnxruntime -p 'onnxruntime-linux-x64-1.28.0.tgz' -p 'onnxruntime-win-x64-1.28.0.zip' -p 'onnxruntime-osx-arm64-1.28.0.tgz'
           for f in *.tgz; do tar xzf $f; done
           unzip -q onnxruntime-win-x64-1.28.0.zip
-          curl -sSfLO https://repo1.maven.org/maven2/com/microsoft/onnxruntime/onnxruntime-android/1.28.0/onnxruntime-android-1.28.0.aar || true
+          curl -sSfLO https://repo.maven.apache.org/maven2/com/microsoft/onnxruntime/onnxruntime-android/1.28.0/onnxruntime-android-1.28.0.aar || true
           [ -f onnxruntime-android-1.28.0.aar ] && unzip -q -o onnxruntime-android-1.28.0.aar 'jni/arm64-v8a/*' -d aar || true
-          curl -sSfLo pod.zip https://download.onnxruntime.ai/pod-archive-onnxruntime-c-1.28.0.zip && unzip -q pod.zip -d pod || true
+          curl -sSfLo pod.zip https://download.onnxruntime.ai/pod-archive-onnxruntime-c-1.28.0.zip && unzip -q pod.zip -d pod || echo "iOS pod archive unavailable"
           find . -type f \( -name 'libonnxruntime*.so*' -o -name 'onnxruntime.dll' -o -name 'libonnxruntime*.dylib' -o -path '*ios-arm64/onnxruntime.framework/onnxruntime' -o -name '*.a' \) -exec ls -l {} \;
           for f in $(find . -type f -name 'libonnxruntime.so.1.28.0'); do cp $f x.so; strip x.so; echo "stripped linux $(stat -c %s x.so)"; done
           for f in $(find aar -type f -name 'libonnxruntime.so'); do cp $f a.so; llvm-strip a.so 2>/dev/null || strip a.so || true; echo "stripped android $(stat -c %s a.so)"; done
@@ -74,9 +74,9 @@ jobs:
         include:
           - { name: linux-x64, os: ubuntu-22.04, arch: x64, dir: build/Linux/Release, args: "" }
           - { name: windows-x64, os: windows-2022, arch: x64, dir: build/Windows/Release, args: "--cmake_generator \"Visual Studio 17 2022\"" }
-          - { name: macos-arm64, os: macos-14, arch: arm64, dir: build/MacOS/Release, args: "--osx_arch arm64 --apple_deploy_target 14.0" }
+          - { name: macos-arm64, os: macos-15, arch: arm64, dir: build/MacOS/Release, args: "--osx_arch arm64 --apple_deploy_target 14.0" }
           - { name: android-arm64, os: ubuntu-24.04, arch: arm64, dir: build/Android/Release, args: "--android --android_abi arm64-v8a --android_api 27 --android_sdk_path $ANDROID_HOME --android_ndk_path $ANDROID_NDK_LATEST_HOME" }
-          - { name: ios-arm64, os: macos-14, arch: arm64, dir: build/iOS/Release, args: "--ios --use_xcode --apple_sysroot iphoneos --osx_arch arm64 --apple_deploy_target 15.1" }
+          - { name: ios-arm64, os: macos-15, arch: arm64, dir: build/iOS/Release, args: "--ios --use_xcode --apple_sysroot iphoneos --osx_arch arm64 --apple_deploy_target 15.1" }
     runs-on: ${{ matrix.os }}
     timeout-minutes: 300
     steps:
