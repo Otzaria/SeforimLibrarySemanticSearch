@@ -1,0 +1,13 @@
+[package]
+name = "keymap-spike"
+version = "0.0.0"
+edition = "2021"
+publish = false
+description = "Spike: key -> line maps for the real library's windows; size, build time, lookup latency, RSS."
+
+[dependencies]
+memmap2 = "0.9"
+boomphf = { version = "0.6", features = ["serde"] }
+bincode = "1"
+rusqlite = { version = "0.37", features = ["bundled"] }
+libc = "0.2"

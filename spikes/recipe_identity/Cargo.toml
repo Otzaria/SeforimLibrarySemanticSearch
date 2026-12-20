@@ -1,0 +1,11 @@
+[package]
+name = "recipe-identity"
+version = "0.0.0"
+edition = "2021"
+publish = false
+description = "Spike: every window of seforim.db through seforim-text, written as the old plan's records, timed."
+
+[dependencies]
+seforim-text = { path = "../../crates/seforim-text" }
+rayon = "1.10"
+libc = "0.2"

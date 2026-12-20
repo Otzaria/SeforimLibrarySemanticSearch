@@ -5,9 +5,10 @@ a script in [`spikes/`](../spikes) run on real data, unless it is marked as an e
 
 **In short.** One Rust library behind a small C ABI. It depends on `seforim.db` and nothing
 else. Vectors live in FAISS's own IVF files, with the content key of each text as its FAISS
-id. A SQLite catalog on the device holds the key map (`key -> (book.id, lineIndex)`), the
-state of each book, and the commit point. The device computes keys itself, only for books whose
-`book.contentHash` changed. The repository publishes its own releases: a base, small deltas
+id. A small SQLite catalog on the device holds the state of each book, the list of live
+files and the commit point; the key map (`key -> (book.id, lineIndex)`) is an immutable,
+memory-mapped sorted file the catalog points to. The device computes keys itself, with
+today's text recipe kept byte for byte, only for books whose `book.contentHash` changed. The repository publishes its own releases: a base, small deltas
 of standalone FAISS codes plus tombstones, and an occasional retrain. A device applies a
 delta as an immutable segment plus one SQLite transaction. Hits come back as
 `(book.id, lineIndex)`, read live, which is the only key any lexical search needs for a merge.
@@ -48,15 +49,15 @@ kept from the old code (`otzaria-semantic-search`, branch `ivf-nonresidual`) and
   (`SeforimLibrarySearchEngine/semantic/seforim-vectors`). That duplicate exists only
   because no shared library existed. This design removes the need for it.
 
-### D2. Vector storage: FAISS's own IVF files and a SQLite catalog; no custom segment format
+### D2. Vector storage: FAISS's own IVF files, a key-map file and a SQLite catalog; no custom segment format
 
 - **Choice.** Codes and ids live only in FAISS IVF files:
   - `IndexIVFScalarQuantizer`, SQ8, inner product, `by_residual = False`;
   - ids = 64-bit content keys (D3);
   - read zero-copy with `IO_FLAG_MMAP_IFC`, or as `OnDiskInvertedLists` after a compaction.
 
-  Everything else lives in one SQLite file, the *catalog*: the key map, the state of each
-  book, the segment list, the deleted keys, and the release number. The old `oxv` format and
+  The key map is an immutable file of its own (D3). One small SQLite file, the *catalog*,
+  says which files are live and what state they describe (below). The old `oxv` format and
   its sections (slot keys, hints, extras, foreign records, occurrences, the `rot192-i8i4`
   codec, block CRCs) are not needed and are not carried over.
 - **Practice.** An ANN index file next to a transactional metadata store:
@@ -76,53 +77,135 @@ kept from the old code (`otzaria-semantic-search`, branch `ivf-nonresidual`) and
     10–130 ms.
   - `OnDiskInvertedLists` builds and searches with the same results.
 
-  At 12.32M distinct keys, the store is 12.32M × 264 B = 3.03 GiB, against 3.26 GiB for
-  today's published `oxv` file (R4).
+  Under today's recipe the library has 12,104,852 distinct keys, so the store is
+  12.10M × 264 B = 2.98 GiB, against 3.26 GiB for today's published `oxv` file (R4).
 - **From the old code.** Only the index choice (D6). The `oxv` format was there to hold
   vectors the old exact scan read, then for slot keys beside "vectorless" FAISS indexes. With
   content keys as FAISS ids, neither job remains.
 
-### D3. Keys: a hash of the embedded text, computed on the device
+#### The catalog: what it is for, table by table
+
+The catalog is the one place that says "this is the current state". An update changes
+several things at once: a new segment file, deleted keys, a new key-map file, the book
+states, the release number. They must switch together or not at all, survive a crash or a
+power cut at any moment, and let searches keep reading the old state while the update is
+written. Everything large lives in immutable files; the catalog only names them.
+
+| Table | Holds | What it is for |
+|---|---|---|
+| `meta` | release number, model identity, recipe id and version, quantizer id, generation | what this installation is; a release, model or recipe that does not match is refused |
+| `book_state(book_id, content_hash, first_line, line_count)` | one row per book, 8,372 today | the library state the key map describes: sync compares it with `seforim.db` (D4); it turns the key map's global line numbers back into `(book.id, lineIndex)` |
+| `segment(id, file, release, vectors, sha256)` | the live FAISS files | search opens exactly these and nothing else |
+| `deleted(key)` | tombstoned keys | excluded during search until a compaction drops them (Lucene's live-docs) |
+| `file(name, kind, generation)` | the live key-map file and other immutable files | anything on disk the catalog does not name is left over from an interrupted update and is deleted at open (Lucene's deletion policy) |
+| `download(release, file, sha256, bytes_done)` | partial downloads | resume an interrupted download |
+
+Size: under 1 MB plus 8 bytes per deleted key.
+
+**Why SQLite, and the alternatives a mature system would weigh.**
+
+| | SQLite (WAL) | Plain files + manifest + atomic rename | LMDB / redb | Append-only log + checkpoints |
+|---|---|---|---|---|
+| Crash safety | documented atomic commit, power-safe | correct only with file fsync, rename, directory fsync, written by us per platform | copy-on-write B-tree, safe | append + fsync, truncate the torn tail at open, written by us |
+| Atomic switch of several tables | one transaction | one manifest rename, if everything goes into one manifest | one transaction | one log record |
+| Searches during an update | WAL readers see the old snapshot | readers pin a manifest generation (our code) | MVCC readers | the state must be rebuilt in memory from the log |
+| Platforms | all five; system library on iOS, Android, macOS | all, but Windows renames fail while a scanner holds the file, and there is no directory fsync | LMDB: a C library to build for five targets, and Windows pre-sizes the map file; redb: pure Rust, 1.0 only since 2023 | all |
+| Already shipped by the hosts | yes, see below | nothing to ship, but everything to write | no, a new dependency | nothing to ship, but everything to write |
+| Code we write | none for durability | format, fsync order, recovery | none for durability | format, replay, compaction |
+
+- **SQLite costs nothing new.** `seforim.db` is SQLite, so the library links SQLite to read
+  it anyway.
+  - Otzaria's plugin already uses the SQLite that Dart loads (`sqlite-host`: "every call
+    goes through the API table of the SQLite instance Dart already loaded").
+  - Kitvei HaKodesh ships `Microsoft.Data.Sqlite` with `SQLitePCLRaw.lib.e_sqlite3`.
+- **Plain files plus a manifest** are the real alternative (Lucene, LanceDB, Iceberg all
+  work this way) and stay the fallback. They lose here only because SQLite is already
+  linked and already does the fsync ordering and recovery we would otherwise write.
+- **LMDB/redb** add a dependency and give nothing SQLite does not.
+- **An append-only log** is the most custom code of all.
+
+Immutable files are written to a temporary name, fsynced, renamed, and only then named by
+the catalog transaction. A crash leaves either the old catalog (the new file is garbage) or
+the new one (the file is complete).
+
+### D3. Keys: a hash of the embedded text, computed on the device, kept in a sorted key-map file
 
 - **Choice.** `key = first 8 bytes of SHA-256(exact text given to the model)`, read as a
   big-endian `i64`. It is the FAISS id, and it is equal across server and devices by
   construction. Identical texts share one vector. The device computes keys from its own
-  `seforim.db`, for changed books only (D4), and stores `key -> (book.id, lineIndex, window)`
-  in the catalog. No position hints are shipped.
-  - Collisions: with N = 12.3M keys, the chance of any collision is N²/2⁶⁵ ≈ 4·10⁻⁶. The
+  `seforim.db` with today's recipe (D5), for changed books only (D4). No position hints are
+  shipped.
+  - Collisions: with N = 12.1M keys, the chance of any collision is N²/2⁶⁵ ≈ 4·10⁻⁶. The
     server refuses a release with one.
   - A new text that collides with an old key: about 10⁻⁷ per release.
+- **The key map** (`key -> lines`) is a sorted file, memory-mapped, `keymap-<gen>.bin`:
+  - an offset table on the key's top 20 bits (2²⁰ + 1 entries of `u32`, 4 MB);
+  - then one 10-byte entry per (key, line), sorted by key: the key's low 48 bits (the top 20
+    are the bucket, so the full key is exact) and the line's global number (`u32`);
+  - `book_state` in the catalog maps a global number back to `(book.id, lineIndex)`.
+
+  A lookup reads the bucket's two offsets and scans about a dozen entries: one or two pages.
+  On sync the file is rewritten by one streaming merge:
+  - the old file, minus the changed and removed books, with global numbers re-based;
+  - plus the changed books' new entries, sorted;
+  - written under the next generation and named by the catalog's commit.
+
+  This is the SSTable shape (a sorted, immutable run plus a sparse index), as in LevelDB,
+  RocksDB and Lucene's term dictionary.
 - **Practice.** Content addressing (git objects, rsync blocks, content-defined dedup), and
-  Lucene's external application ids with delete-by-term. Here the key map is the postings
-  list from key to lines, rewritten per book.
-- **Evidence.** `spikes/keys` (Rust; real `seforim.db` v44: 8,372 books, 8,068,680 lines,
-  12,952,335 windows, 5.98 GB of decoded text):
+  Lucene's external application ids with delete-by-term: the key map is the postings list
+  from key to lines, rewritten per book.
+- **Evidence: key computation under today's recipe.** `spikes/recipe_identity` (Rust,
+  `crates/seforim-text`, rows streamed, each window hashed and dropped):
+  - real `seforim.db` v44: 8,372 books, 8,068,680 lines, 12,725,971 windows, 12,104,852
+    distinct keys;
+  - win-pc: its library is v42 (8,300 books, 12,595,817 windows).
 
   | Machine | Threads | Whole library | Peak RSS |
   |---|---|---|---|
-  | Apple M4 | 10 | 35.5 s | 421 MB |
-  | Apple M4 | 4 | 37.2 s | 245 MB |
-  | Apple M4 | 1 | 97.9 s | 165 MB |
-  | M4, efficiency cores only (`taskpolicy -c background`) | 4 | 147 s | 238 MB |
-  | win-pc WSL, CPUs 4,5 (probably one i7-14700 core with HT), `MemoryMax=4G`; its library is v42 (8,300 books, 8.0M lines) | 2 | 116 s | 137 MB |
-  | win-pc WSL, as above | 1 | 226 s | 98 MB |
+  | Apple M4 | 4 | 41.5 s | 209 MB |
+  | Apple M4 | 1 | 133 s | 143 MB |
+  | M4, efficiency cores only (`taskpolicy -c background`) | 4 | 123 s | 184 MB |
+  | win-pc WSL, CPUs 4,5 (probably one i7-14700 core with HT), `MemoryMax=4G` | 2 | 81.8 s | 95 MB |
+  | win-pc WSL, as above | 1 | 154.5 s | 85 MB |
 
-  A typical changed book, one thread, warm:
+  A typical changed book, one thread, warm, median of 5 runs:
 
   | Book | M4 | win-pc |
   |---|---|---|
-  | median, 200 lines | 0.5 ms | 1.7 ms |
-  | p90, about 2,030 lines | 31–35 ms | 95–110 ms |
-  | largest, 190,453 lines | 1.0 s | 2.4 s |
+  | median, 200 lines | 1.1 ms | 0.7 ms |
+  | p90, about 2,030 lines | 43 ms | 57 ms |
+  | largest, 190,453 lines | 1.5 s (96 MB RSS) | 1.4 s (76 MB RSS) |
 
-  A real update, v42 to v44: 552 books changed (6.6% of books), holding 1,881,462 lines (23%).
-  Their keys take about 23% of the whole-library times: about 9 s on the M4 with 4 threads,
-  about 27 s on win-pc with 2 threads.
+  A real update, v42 to v44: 552 books changed (6.6% of books), holding 1,881,462 lines
+  (23%). Their keys take about 23% of the whole-library times: about 10 s on the M4 with
+  4 threads, about 19 s on win-pc with 2 threads.
+- **Evidence: the key map.** `spikes/keymap` on the real 12,725,971 (key, line) entries,
+  M4, warm cache, each variant in a fresh process:
 
-  The catalog write for all 12.95M rows takes 4.0 s, plus 6.0 s for the index, on the M4
-  (13.3 s plus 13.5 s on win-pc). Size: 536 MB
-  in the naive layout; 354 MB in the chosen layout (table clustered on `(key, book, line)`
-  234 MB, plus per-book key blobs for delete-by-book 102 MB).
+  | Variant | Size | Build | Lookup, present / absent key | RSS after open / 1 query (80 keys) / 100 queries |
+  |---|---|---|---|---|
+  | SQLite, clustered on `(key, book, line)`, plus per-book key blobs | 363.6 MB | 4.4 s | 4.0 µs / 5.0 µs | 6 / 6 / 8 MB (its own bounded page cache) |
+  | sorted array `{key u64, book u32, line u32}`, mmap, binary search | 194.2 MB | 0.07 s + 0.29 s sort | 245 ns / 337 ns | 5 / 5 / 21 MB |
+  | sorted array `{key u64, global line u32}` | 145.7 MB | 0.17 s + sort | 345 ns / 529 ns | 5 / 5 / 17 MB |
+  | **bucket index + `{key low 48 bits, global line}` (chosen)** | **125.4 MB** | **0.20 s + sort** | **84 ns / 98 ns** | **5 / 5 / 15 MB** |
+  | minimal perfect hash (`boomphf`) + 32-bit fingerprint + value | 101.7 MB | 1.4 s | 104 ns / 53 ns | 13 / 16 / 101 MB |
+  | per-book key lists only, a query scans them all | 97.2 MB | 0.56 s | 79 ms a query | 102 MB |
+
+  After 100,000 lookups spread over the whole file, every mmap variant has its whole file
+  resident (clean file pages, which the OS can drop).
+- **Why the bucket-indexed file.**
+  - 66% smaller than SQLite (125 MB against 364 MB), and 46× faster to look up.
+  - Exact, with no fingerprint: the top 20 bits come from the bucket, the low 48 are
+    stored.
+  - Built in well under a second.
+  - It needs nothing beyond a file and `memmap2`.
+
+  The minimal perfect hash is 19% smaller still (102 MB). But it adds a crate, has to be
+  rebuilt whole, and answers "absent" only through a 32-bit fingerprint (a wrong line for
+  about one absent key in 4·10⁹). Not worth 24 MB. The per-book scan is too slow for R5.
+  Where RSS must stay flat even after many queries, the same file can be read with `pread`
+  instead of mmap, as SQLite does.
 - **Alternatives weighed.**
   - *Ship hints* (`key -> position` per changed book). That would be about 10 B a changed
     line, about 19 MB for v42 to v44, and only valid for one exact `seforim.db` version. A
@@ -131,6 +214,10 @@ kept from the old code (`otzaria-semantic-search`, branch `ivf-nonresidual`) and
   - *Lucene-style stable external ids from the library*. `seforim.db` ids and positions are
     not stable (R7), so no such id exists. The content key is the only stable identity.
   - *Positional keys* (title + lineIndex). They break on any edit.
+  - *FAISS ids as line locations*, so that no key map is needed at query time.
+    - Every repeated text would need its own code: 0.62M more vectors, about 160 MB.
+    - A relabelled book would need its ids rewritten inside the FAISS lists.
+    - A key list per book would still be needed for updates.
 - **From the old code.** The idea of keying vectors on the embedded text (the old
   `ChunkKey`). It is the right idea and is not code-specific. The old 16-byte keys and
   `compute_semantic_id` are dropped: 8 bytes is what FAISS ids hold and what the published
@@ -141,11 +228,11 @@ kept from the old code (`otzaria-semantic-search`, branch `ivf-nonresidual`) and
 - **Choice.** On open, compare the catalog's `book_state(book, content_hash)` with
   `SELECT id, contentHash FROM book` (8,372 rows, milliseconds). Matched as a multiset by hash:
   - same hash, same id: nothing to do;
-  - same hash, new id: relabel the rows, no recompute;
+  - same hash, new id: relabel the book in `book_state`, no recompute;
   - new or changed hash: recompute that book's keys (D3);
-  - hash gone: delete that book's rows.
+  - hash gone: drop that book.
 
-  All of it runs in one SQLite transaction, so a result never names a line that the current
+  The key map is rewritten once for all of it (D3), and the switch is one SQLite transaction, so a result never names a line that the current
   `seforim.db` does not have (R7). Lines whose key has no vector yet are simply not
   semantically searchable until the delta that carries it. Vectors whose key no line holds
   are dropped at the next compaction (D7).
@@ -159,56 +246,87 @@ kept from the old code (`otzaria-semantic-search`, branch `ivf-nonresidual`) and
   hashes.
 - **From the old code.** Nothing (the old code learnt positions from Tantivy's `line_id`).
 
-### D5. Text recipe: our own recipe on `seforim.db`; reuse vectors by text identity, without porting code
+### D5. Text recipe: today's recipe, byte for byte, from a minimal port of the code it reaches
 
-- **Choice.** Recipe `seforim-text-1`, defined on `seforim.db` alone:
-  1. **Decode.** `line_content` and `line_note.body` are zstd frames with the `zstd_dict`
-     dictionary.
-  2. **Clean.** The cleaning the Daas model was trained with: tags out, NFKC, U+0591–U+05C7
-     out, whitespace collapsed, ״→" and ׳→'.
-  3. **Sections.** A line whose HTML starts with `<h` opens a new section.
-  4. **Windows.** The windowing the model was built and evaluated with:
-     - a line shorter than 20 characters takes balanced context from up to 2 lines on each
-       side, inside its section;
-     - longer lines are cut into word-snapped 512-character windows with 128 characters of
-       overlap, as many as are needed to cover the line (at most 255).
-  5. **Notes.** Notes are windowed on their own, or inline; see the user decision U1.
+- **Choice (the user's call).** Keep today's recipe exactly: the one the published vectors
+  were built with. It has two halves.
+  - **The line text** (version 4 of the Otzaria index):
+    1. a book's rows, in `(lineIndex, id)` order, decoded with `zstd_dict`;
+    2. `line_note` bodies put back in their lines;
+    3. `data:` payloads removed;
+    4. rows joined with `\n`, then split on `\n`;
+    5. each line through `normalize_text_for_indexing`;
+    6. a new section at every line that starts with `<h`.
+  - **The Daas chunking:** chunking version 3, text version 3, normalization version 4
+    (`daas_clean`):
+    - short lines take balanced context within their section;
+    - long lines are cut into word-snapped 512-character windows with 128 characters of
+      overlap;
+    - a later window that cleans to nothing, or repeats an earlier one, is dropped and its
+      ordinal stays unused.
 
-  The key is SHA-256 of the final string (D3). The recipe is versioned in every release
-  manifest.
-- **Why not byte-identical with today's keys.** Today's keys are computed from the Tantivy
-  plugin's indexed text: `LINE_TEXT_VERSION` 4, `hebrew_query::normalize_text_for_indexing`
-  and the `note_spans` projection. That is about 8,000 lines of lexical-engine code
-  (`hebrew_query.rs` 5,825 lines, `note_spans.rs` 2,044), followed by the old windowing.
-  Reproducing it bit for bit means porting the lexical engine's normalizer into a repository
-  that must not depend on it (R8). Any slip silently leaves lines without vectors.
-- **Why re-embedding is mostly unnecessary anyway.** A vector belongs to its text, so any
-  window whose text is byte-identical to an already embedded text reuses that vector. The
-  build machine's warehouse of f32 vectors, keyed by the text's full SHA-256, makes that free
-  and lossless. `spikes/key_overlap` against the published v43 set (11,532,847 keys):
-  - 82.6% of this recipe's windows already have a vector, without any tuning;
-  - in books unchanged since v42: 87.9% for lines without notes, 3.8% for the 0.57M windows
-    of lines with notes (v43 kept notes inline);
-  - left to embed: 2,176,504 distinct texts.
-- **Cost of the alternatives.** Daas-P256 measured on the M4 CPU (4 threads): 59 texts/s in
-  length-sorted batches of 32; 19 texts/s one text at a time. Texts average 67.5 tokens
-  (median 33).
+  The new crate `crates/seforim-text` computes it from `seforim.db` alone.
+- **Practice.** Freeze the input contract of a published embedding set. A vector is only
+  reusable if the exact text it was made from can be rebuilt. The external write-up the user
+  passed on found that chunk size mattered little to retrieval, which also argues against
+  re-tuning the windows.
+- **Evidence: byte identity over the whole library.** `spikes/recipe_identity`.
+  - **Old side.** The build machine's own path:
+    1. otzaria_search_engine 7.6.2's `add_library_books` indexes every book of `seforim.db`
+       v44;
+    2. `export_semantic_plan` writes the plan (`records.bin`: book, ordinal, window,
+       SHA-256 of the text);
+    3. the sidecar is pinned at 05693cf.
+  - **New side.** `seforim-text` over the same file.
+  - **Result:** `compare.py`, counts only: **12,725,971 of 12,725,971 windows identical**
+    (same position, same window ordinal, same SHA-256). 0 differ, 0 missing, 0 extra. It was
+    run twice: once with the whole-book reader, once with the streaming reader.
+- **What is kept, and its cost.** Only what the computation reaches, ported verbatim and
+  then cut down until rustc reports no dead code:
 
-  | Work | M4 CPU, no GPU at all | One server GPU, estimate only (assumes 20–50× the M4 rate) |
-  |---|---|---|
-  | Full re-embed, 12.32M texts | about 58 h | about 1–3 h |
-  | Reuse plus the remaining 2.18M | about 10 h | under 30 min |
+  | Part | From | That file | Kept: lines (code lines) |
+  |---|---|---|---|
+  | `normalize_text_for_indexing`: HTML strip with the word-breaking and hanging-letter tag rule, presentation-form folding, attached-mark stripping, whitespace collapse | plugin `hebrew_query.rs` | 5,826 | 520 (424) |
+  | notes put back in their lines (`rehydrate_row`) | plugin `inline_notes.rs` | 675 | 305 (250) |
+  | the book read: dictionaries, row order, note matching, the BOM and `data:` rules (`read_book_for_indexing_buffered`, `prepare_row`, `strip_data_uris_for_index`, `decode_frame`), now streamed row by row | plugin `line_source.rs` | 3,254 | 273 (235) |
+  | the line split and section rule | plugin `api/search_engine.rs` | 23,000+ | about 10, in `lib.rs` |
+  | Daas windows: the three span helpers verbatim, `windows_of` / `anchored_text` specialised to this one recipe | sidecar `chunker.rs` | 2,165 | 229 (199) |
+  | Daas cleaning | sidecar `daas_clean.rs` | 123 | 55 (45) |
+  | entry points and the key | (new) | | 57 (35) |
+  | **Total** | | about 35,000 | **1,439 (1,188)** |
+
+  - `note_spans.rs` is not reached at all: it serves only text recipe 4 (notes as separate
+    bodies), which the published recipe does not use.
+  - `spikes/recipe_closure/closure.py` measures the identifier closure from the roots as an
+    upper bound: 556 lines of `hebrew_query.rs`, 297 of `inline_notes.rs`.
+  - **Dependencies:** `rusqlite`, `zstd`, `regex` (the notes' patterns), `once_cell`,
+    `unicode-normalization`, `sha2`. No lexical-engine crate, no Tantivy (R8). Nothing heavy
+    had to be left out.
+  - **Decoupling:** the copy is frozen and versioned with the recipe. A later change to the
+    plugin's own line text does not move these keys.
+  - **Speed and memory:** see D3 (41.5 s for the whole library on the M4, 82 s on win-pc's
+    two CPUs, under 210 MB).
+- **Evidence: vectors that need no re-embedding.** Measured against the published v43 set
+  (11,532,847 keys):
+  - 94.76% of today's windows already have a vector (11,487,868 of 12,104,852 distinct
+    keys); 616,984 distinct texts are left.
+  - Of the 667,396 windows without one, 578,785 are *short* windows: lines under 20
+    characters embedded with their neighbours' context. The old build deliberately gave such
+    a window a neighbour's vector (the plan's `short` flag) instead of one of its own.
+  - Without them, 99.21% of windows have a vector. The remaining about 89K are text changed
+    since v43.
+  - In books unchanged since v42: 95.9%; 100% for lines with notes.
+- **Cost of embedding what is left.** Daas-P256 on the M4 CPU (4 threads): 59 texts/s in
+  length-sorted batches of 32. Texts average 67.5 tokens.
+  - The 616,984 texts: about 2.9 h of M4 CPU, or minutes on a GPU (estimate).
+  - Only the about 89K changed texts, if short windows keep sharing a neighbour's vector:
+    about 25 min of CPU.
 
   Either is a one-time server cost. It never reaches a device.
-- **External evidence (the user passed this on, from a published write-up on semantic search
-  over billions of notes).** For them, chunk size made little difference to retrieval
-  accuracy. That backs keeping the existing recipe's windows rather than tuning them.
-- **From the old code.** The windowing *semantics and parameters* (the old chunker's
-  version 3: 20, 2, 512, 512/128, 255). They are the model's input contract: the model was
-  fine-tuned and measured on them. Kept as a specification, re-implemented in a small module.
-  The Daas cleaning rules are kept for the same reason; the old file states them as a frozen
-  Python reference. Not kept: chunker versions 1 and 2, text recipes 1–4 for other models,
-  the "short" flag, and semantic ids.
+- **What changed from the first version of this design.** A fresh recipe written on
+  `seforim.db` without the old code: 82.6% reuse, 2.18M texts to embed. It is withdrawn by
+  the user's decision. Its spike (`spikes/keys`, `spikes/key_overlap/overlap.py`) stays for
+  the record.
 
 ### D6. Index and search: FAISS IVF4096 SQ8, non-residual, trained once on the server
 
@@ -386,19 +504,23 @@ kept from the old code (`otzaria-semantic-search`, branch `ivf-nonresidual`) and
 
 ## Decisions that need the user's call
 
-- **U1. Notes: separate or inline.**
-  - Separate: a note's subject never mixes into its line, which is better semantics in
-    principle; about 0.57M windows need embedding.
-  - Inline (as v43): about 88% vector reuse.
+- **U1. Notes: inline (today's recipe) or separate.**
+  - Keeping today's recipe (D5) keeps notes inline, as the published vectors have them.
+    Every window with a note already has its vector (100% in unchanged books).
+  - Separating them is a recipe change (the old code's text recipe 4). The note's subject
+    never mixes into its line, but every line with a note gets new windows to embed.
   - Needs a retrieval check on labelled queries.
   - External evidence (the user passed this on, from the same write-up): keep content that
     changes at different times in separate indexes or segments, so an edit to one never
     re-embeds the other. That argues for notes as chunks of their own. Left to the user.
-- **U2. Reuse or a clean re-embed.**
-  - Reuse warehouse vectors for identical texts: about 2.2M to embed, under 30 GPU minutes
-    (estimate).
-  - Re-embed all 12.3M once: about 1–3 GPU hours (estimate), about 58 h on a Mac CPU, and
-    one provenance for every vector.
+- **U2. Short windows: own vectors or a neighbour's.**
+  - Under today's recipe 94.8% of windows already have a vector.
+  - Option A: embed the 578,785 short-context windows their own vectors (about 2.9 h of CPU
+    together with the about 89K changed texts; minutes on a GPU). Every key then simply has
+    a vector.
+  - Option B: keep the old rule that such a window shares a neighbour's vector. Only the
+    about 89K changed texts are embedded (about 25 min of CPU), but the key map must then
+    point a short window at another key.
 - **U3. Search inside selected books** (Kitvei HaKodesh's `Selection` / `AtBookIds`).
   - Option (a): an `IDSelector` of the books' keys with nprobe escalation (pure FAISS; slow
     for very narrow filters).
@@ -410,8 +532,12 @@ kept from the old code (`otzaria-semantic-search`, branch `ivf-nonresidual`) and
     separately and intersecting the results often returned nothing; filtering inside the
     search fixed it. That supports testing FAISS's built-in ID filter (`IDSelector`, option
     (a)) first. Left to the user.
-- **U4. Key map footprint.** 354 MB SQLite (about 12% of the vector store), versus a custom
-  sorted file of about 220 MB, which is smaller but no longer a proven transactional store.
+- **U4. Key map format** (recommended: the bucket-indexed sorted file, D3).
+  - It is 125 MB, 84 ns a lookup, exact, built in under a second, and needs nothing beyond
+    a file.
+  - The MPHF is 102 MB but adds a crate and a 32-bit fingerprint.
+  - SQLite is 364 MB and 4 µs a lookup, but it would keep the key map inside the catalog's
+    transaction.
 - **U5. How Otzaria binds it.**
   - The plugin links the Rust crate: fastest, but two integration paths to test.
   - Or both hosts use the C ABI: one path, one more FFI hop for Otzaria.
@@ -431,7 +557,10 @@ kept from the old code (`otzaria-semantic-search`, branch `ivf-nonresidual`) and
 
 | Folder | What it measures | Run |
 |---|---|---|
-| `spikes/keys` | every window's key from `seforim.db` alone; whole library, per book, peak RSS; optional SQLite key map | `cargo run --release -- <seforim.db> [--threads N] [--books a,b] [--repeat R] [--sqlite out.db]` |
+| `spikes/recipe_identity` | today's recipe through `crates/seforim-text`: every window written as the old plan's records, timed; `compare.py` holds them against the old build's plan (counts only); `overlap.py` measures published-vector reuse | `cargo run --release -p recipe-identity -- <seforim.db> [--out r.bin] [--threads N] [--books a,b]`; `python compare.py <plan dir> r.bin`; `python overlap.py <set.oxv> r.bin [old_books.tsv seforim.db]` |
+| `spikes/recipe_closure` | the identifier closure of the old code from given roots (upper bound) | `python closure.py <file.rs> <root>... [--extract out.rs]` |
+| `spikes/keymap` | key-map variants on the real windows: size, build, lookup, RSS | `cargo run --release -p keymap-spike -- build r.bin <dir>`; `... probe <variant> <dir>` |
+| `spikes/keys` | the withdrawn fresh recipe: every window's key from `seforim.db`; whole library, per book, peak RSS; optional SQLite key map | `cargo run --release -- <seforim.db> [--threads N] [--books a,b] [--repeat R] [--sqlite out.db]` |
 | `spikes/key_overlap` | share of windows that already have a published vector (`overlap.py`); real delta size between two library versions (`delta.py`) | `python overlap.py <set.oxv> <keymap.db> [old_books.tsv seforim.db]`, `python delta.py <old.u64> <keymap.db>` |
 | `spikes/faiss_native` | FAISS-only storage: content-key ids, standalone-code deltas, merge, delete-by-key, mmap, on-disk lists | `python spike.py [N] [nlist]` (`faiss-cpu==1.16.1`, numpy) |
 | `spikes/embed_cost` | model throughput on CPU, tokens per text | `python spike.py <seforim.db> <model dir> [samples] [threads]` (onnxruntime, zstandard, `tokenizers<1`) |
