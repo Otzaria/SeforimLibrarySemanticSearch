@@ -1,0 +1,166 @@
+//! The HTTP the updater speaks, through a client the host may replace: as Otzaria's
+//! `clientFactory`, a mirror answers the same URLs from somewhere else and says so
+//! ([`HttpClient::is_local_source`], the app's `LocalSourceClient`). The built-in client
+//! speaks HTTPS only.
+
+use crate::error::{Error, Result};
+use std::io::Read;
+use std::time::Duration;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Method {
+    Get,
+    Head,
+}
+
+#[derive(Debug, Clone)]
+pub struct HttpRequest {
+    pub method: Method,
+    pub url: String,
+    pub headers: Vec<(String, String)>,
+    pub follow_redirects: bool,
+    /// The whole call's ceiling; `None` for a download, which runs as long as it moves.
+    pub timeout: Option<Duration>,
+}
+
+impl HttpRequest {
+    pub(crate) fn get(url: impl Into<String>) -> Self {
+        Self {
+            method: Method::Get,
+            url: url.into(),
+            headers: vec![("User-Agent".into(), "otzaria".into())],
+            follow_redirects: true,
+            timeout: None,
+        }
+    }
+
+    pub(crate) fn header(mut self, name: &str, value: impl Into<String>) -> Self {
+        self.headers.push((name.to_string(), value.into()));
+        self
+    }
+}
+
+pub struct HttpResponse {
+    pub status: u16,
+    pub headers: Vec<(String, String)>,
+    pub body: Box<dyn Read + Send>,
+}
+
+impl HttpResponse {
+    pub fn has_header(&self, name: &str) -> bool {
+        self.headers
+            .iter()
+            .any(|(n, _)| n.eq_ignore_ascii_case(name))
+    }
+}
+
+pub trait HttpClient: Send + Sync {
+    fn send(&self, request: &HttpRequest) -> std::io::Result<HttpResponse>;
+
+    /// Answers from a local source, not the network: no cached release list, no page probe,
+    /// and no caller timeout (the source cuts a stuck call itself).
+    fn is_local_source(&self) -> bool {
+        false
+    }
+}
+
+/// HTTPS through rustls with the ring provider, installed once for the process.
+pub struct HttpsClient;
+
+impl HttpClient for HttpsClient {
+    fn send(&self, request: &HttpRequest) -> std::io::Result<HttpResponse> {
+        static PROVIDER: std::sync::Once = std::sync::Once::new();
+        // ring, not aws-lc: no C build for every mobile target; it lacks only post-quantum key
+        // exchange, which rustls marks with a deprecation.
+        #[allow(deprecated)]
+        PROVIDER.call_once(|| {
+            let _ = rustls::crypto::ring::default_provider().install_default();
+        });
+        if !request.url.starts_with("https://") {
+            return Err(std::io::Error::other(format!(
+                "{} is not an https:// URL",
+                request.url
+            )));
+        }
+        let agent = ureq::Agent::new_with_config(
+            ureq::Agent::config_builder()
+                .https_only(true)
+                .http_status_as_error(false)
+                .max_redirects(if request.follow_redirects { 10 } else { 0 })
+                .max_redirects_will_error(false)
+                .timeout_global(request.timeout)
+                .build(),
+        );
+        let call = |mut builder: ureq::RequestBuilder<ureq::typestate::WithoutBody>| {
+            for (name, value) in &request.headers {
+                builder = builder.header(name, value);
+            }
+            builder.call()
+        };
+        let response = match request.method {
+            Method::Get => call(agent.get(&request.url)),
+            Method::Head => call(agent.head(&request.url)),
+        }
+        .map_err(std::io::Error::other)?;
+        let status = response.status().as_u16();
+        let headers = response
+            .headers()
+            .iter()
+            .map(|(n, v)| {
+                (
+                    n.to_string(),
+                    String::from_utf8_lossy(v.as_bytes()).into_owned(),
+                )
+            })
+            .collect();
+        Ok(HttpResponse {
+            status,
+            headers,
+            body: Box::new(response.into_body().into_reader()),
+        })
+    }
+}
+
+/// The caller's ceiling for a call through `client`: none for a local source.
+pub(crate) fn caller_timeout(client: &dyn HttpClient, network: Duration) -> Option<Duration> {
+    (!client.is_local_source()).then_some(network)
+}
+
+pub(crate) fn upd(e: impl std::fmt::Display) -> Error {
+    Error::Update(e.to_string())
+}
+
+/// A 2xx response's body, up to `limit` bytes.
+pub(crate) fn read_body(response: HttpResponse, url: &str, limit: u64) -> Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    response
+        .body
+        .take(limit + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| upd(format!("GET {url}: {e}")))?;
+    if bytes.len() as u64 > limit {
+        return Err(upd(format!("GET {url}: the response is too large")));
+    }
+    Ok(bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A TLS handshake starts (and fails on a closed connection) instead of panicking for want
+    /// of a crypto provider; plain HTTP is refused.
+    #[test]
+    fn https_has_a_provider_and_plain_http_is_refused() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        std::thread::spawn(move || drop(listener.accept()));
+        let tls = HttpsClient.send(&HttpRequest::get(format!("https://{address}/x")));
+        assert!(tls.is_err());
+        let plain = HttpsClient
+            .send(&HttpRequest::get(format!("http://{address}/x")))
+            .err()
+            .unwrap();
+        assert!(plain.to_string().contains("not an https"), "{plain}");
+    }
+}

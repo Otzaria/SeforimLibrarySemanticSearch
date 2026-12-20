@@ -48,7 +48,8 @@ pub struct HighlightRequest {
     /// The query's words widen a span and choose which clauses to embed.
     pub query: String,
     /// The vector to compare clauses with; `None` embeds `query`, as search did (cached).
-    pub query_vector: Option<Vec<f32>>,
+    #[serde(skip)]
+    pub(crate) query_vector: Option<Vec<f32>>,
     /// The lines as the host shows them.
     pub texts: Vec<String>,
 }
@@ -858,7 +859,10 @@ mod tests {
             eprintln!("skipped: SEFORIM_REAL_VECTORS and SEFORIM_REAL_MODEL are not set");
             return;
         };
-        let engine = crate::Engine::open(crate::OpenRequest::new(&vectors, &model)).unwrap();
+        let engine =
+            crate::Engine::open_with_model(crate::OpenRequest::new(&vectors), model.as_ref())
+                .unwrap();
+        let never = crate::CancellationToken::new();
         let path = concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/tests/data/highlight_calibration.jsonl"
@@ -877,8 +881,11 @@ mod tests {
                 "clause rules changed: relabel {line}"
             );
             let texts: Vec<&str> = clauses.iter().map(|(c, _)| &item.text[c.clone()]).collect();
-            let query = engine.embed(&[&item.query], false).unwrap().remove(0);
-            let vectors = engine.embed(&texts, true).unwrap();
+            let query = engine
+                .embed(&[&item.query], false, &never)
+                .unwrap()
+                .remove(0);
+            let vectors = engine.embed(&texts, true, &never).unwrap();
             let wanted: HashSet<String> = tokens(&item.query).into_iter().collect();
             let shared: Vec<usize> = texts
                 .iter()
@@ -892,7 +899,10 @@ mod tests {
             let decision =
                 decisive(&shared).or_else(|| clear_best(&scores).map(|(best, _)| chosen[best]));
             let found = engine
-                .highlights(&HighlightRequest::new(&item.query, vec![item.text.clone()]))
+                .highlights(
+                    &HighlightRequest::new(&item.query, vec![item.text.clone()]),
+                    &never,
+                )
                 .unwrap();
             assert_eq!(found[0].is_some(), decision.is_some(), "{line}");
             let shared: Vec<f32> = shared.iter().map(|&n| n as f32).collect();

@@ -27,13 +27,14 @@ Created by pcinfogmach for use with the Otzaria and Kitvei HaKodesh programs.
    It turns each result's key into a book and line, so the app can show the text.
 7. **Highlights**: for the lines on screen, the app passes the text, and the engine returns the
    span of the clause closest to the query, which the app marks.
-8. **Updates**: each library version adds a delta (an IVF file of the new vectors, plus key file
-   and key extras deltas), with a full base now and then. The release index lists them, and the
-   engine picks the cheapest path. The engine also downloads the model the vectors need (int8
-   unless fp32 is asked for and published), checks it against the vectors, and keeps it beside
-   them, so opening needs only the directory. Otzaria's model catalogue says which model is current; when it moves to
-   a new model, the engine downloads the new model and a full new base while search keeps
-   using the old ones, then swaps both in at once.
+8. **Updates**: the app's own lookup, ported. Otzaria's model catalogue says which model is
+   current; the engine finds the vectors release of the host's library version for it on GitHub
+   (a base, and deltas from the version installed: an IVF file of the new vectors, plus key file
+   and key extras deltas), as the app does, and takes the deltas or the base the way the app
+   chooses. It downloads the catalogue's model, checks it against the catalogue, and keeps it
+   beside the vectors, so opening needs only the directory. When the catalogue moves to a new
+   model, the engine downloads the new model and a full new base while search keeps using the
+   old ones, then swaps both in at once.
 
 ## Roadmap
 
@@ -41,12 +42,12 @@ Created by pcinfogmach for use with the Otzaria and Kitvei HaKodesh programs.
 - ✅ Server plan built from the library through the text recipe, without the lexical index (identical to the old plan)
 - ✅ Key file, built on the server, with small per-version deltas
 - ✅ Rust API: search, book filters, similar lines, highlights, updates, compaction, verification
-- ✅ Release index tool, and updates by library version (cheapest chain of deltas or a full base)
+- ✅ Updates by library version through the app's release lookup (chain of deltas or a full base)
 - ✅ Highlights calibrated on labelled Hebrew data, and 5× faster
 - ✅ CI on Linux, Windows and macOS, with the FAISS IVF tests
 - ✅ Prebuilt FAISS for every target, published as a release
 - ✅ End-to-end test with the real model and vector set
-- ⬜ Vector build in SeforimLibrary running from this repository, with IVF, key file, key delta and release index: dry run end to end
+- ⬜ Vector build in SeforimLibrary running from this repository, publishing the IVF index, key file, key extras and their deltas as release assets: dry run end to end
 - ✅ IVF ids as text keys, with no `.oxv` on the device
 - ✅ The engine downloads the embedding model that matches its index
 - ✅ Switching to a new model family: new model and full new base, swapped in together
@@ -54,7 +55,7 @@ Created by pcinfogmach for use with the Otzaria and Kitvei HaKodesh programs.
 - ⬜ Instant highlights for the visible window on weak devices
 - ⬜ The engine ships its own ONNX runtime (reduced official build or an existing Rust runner, by measurement)
 - ⬜ Publish test to a prerelease, installed end to end through the engine's update check
-- ⬜ Built-in default index URLs per model family (overridable for a mirror); until then the host passes the URL
+- ⬜ Built-in default release and catalogue locations (overridable for a mirror); until then the host passes them
 - ⬜ Plug the engine into Otzaria, including merging with word-search results
 - ⬜ Optional reranker — assessed and set aside for now: too slow on devices ([notes](docs/RERANKER.md))
 

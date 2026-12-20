@@ -12,9 +12,12 @@ pub enum Error {
     /// The engine refused or failed: identity mismatch, damaged set, model error.
     #[error(transparent)]
     Engine(SemanticSearchError),
-    /// The update could not be fetched or checked: index, download, digest.
+    /// The update could not be checked or installed: the catalogue, the release, a digest.
     #[error("{0}")]
     Update(String),
+    /// A server could not be reached, or did not answer in time.
+    #[error("{0}")]
+    Network(String),
     /// The caller cancelled.
     #[error("cancelled")]
     Cancelled,

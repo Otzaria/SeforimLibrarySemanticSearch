@@ -15,6 +15,8 @@ faiss-ivf = ["otzaria-semantic-search/faiss-ivf"]
 onnx-backend = ["otzaria-semantic-search/onnx-backend"]
 # Test builds only: the hash stand-in, so tests run without ONNX Runtime.
 mock-embedding = ["otzaria-semantic-search/mock-embedding"]
+# Test builds only: open a set with a model from a path, not one the engine installed.
+test-support = []
 
 [dependencies]
 otzaria-semantic-search = { path = "../engine" }
@@ -23,7 +25,7 @@ serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 thiserror = "2.0"
 sha2 = "0.10"
-# Index and file URLs: file paths (drive letters, escapes) and relative references.
+# The catalogue's model URLs, read as the app's `Uri` reads them.
 url = "2"
 # Release files are published zstd-compressed.
 zstd = { version = "0.13", default-features = false }

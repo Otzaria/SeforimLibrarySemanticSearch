@@ -605,6 +605,15 @@ impl EmbeddingBackend for MockHashBackend {
             .map(|text| crate::semantic::embedding::mock::hash_embedding(text, self.dim))
             .collect())
     }
+
+    /// Words are hashed, never tokenized: no cap, a query's or a passage's, cuts one.
+    fn embed_batch_raw_capped(
+        &self,
+        texts: &[&str],
+        _max_tokens: usize,
+    ) -> Result<Vec<Vec<f32>>, EmbeddingError> {
+        self.embed_batch_raw(texts)
+    }
 }
 
 #[cfg(test)]

@@ -1,100 +1,74 @@
-//! The host API as a host calls it.
+//! The host API as a host calls it, against a stand-in GitHub.
 
-use seforim_semantic::update::{plan, IndexFile, IndexPackage, ReleaseIndex};
+#[path = "support/github.rs"]
+mod github;
+
 use seforim_semantic::*;
 
 #[test]
 fn errors_name_the_problem() {
-    let missing = Engine::open(OpenRequest::new(
-        "/nonexistent/vectors",
-        "/nonexistent/model.onnx",
-    ))
-    .err()
-    .unwrap();
+    let missing = Engine::open(OpenRequest::new("/nonexistent/vectors"))
+        .err()
+        .unwrap();
     assert!(
-        matches!(&missing, Error::Invalid(m) if m.contains("model.json")),
+        matches!(&missing, Error::NotFound(m) if m.contains("no vector set is installed")),
         "{missing}"
     );
-
-    let mut request = OpenRequest::new("/nonexistent/vectors", "/nonexistent/model.onnx");
-    request.model_json = Some("{}".into());
-    let not_identity = Engine::open(request).err().unwrap();
-    assert!(
-        not_identity.to_string().contains("not a model identity"),
-        "{not_identity}"
-    );
-
     assert!(
         Engine::vectors_info(std::path::Path::new("/nonexistent/vectors"))
             .unwrap()
             .is_none()
     );
 
+    // No catalogue can be read: nothing to choose a model or vectors by.
+    let server = github::FakeGithub::start();
+    let vectors = std::env::temp_dir().join(format!("sem-api-no-catalog-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&vectors);
     let update = Engine::check_for_updates(UpdateRequest {
-        model_path: Some("/nonexistent/model.onnx".into()),
+        client: Some(server.client()),
         ..UpdateRequest::new(
-            std::env::temp_dir().join("sem-api-no-index"),
-            "file:///nonexistent/index.json",
+            &vectors,
+            30,
+            github::CATALOG_URL,
+            ReleaseSource {
+                api_base: github::API_BASE.into(),
+                web_base: Some(github::WEB_BASE.into()),
+                cached_releases: None,
+            },
         )
     });
     let error = update.wait().unwrap_err();
     assert!(
-        matches!(&error, Error::Update(m) if m.contains("cannot read")),
+        matches!(&error, Error::Update(m) if m.contains("no model catalogue")),
         "{error}"
     );
     let progress = update.progress();
     assert_eq!(progress.state, UpdateState::Failed);
-    assert!(progress.error.unwrap().contains("cannot read"));
+    assert!(progress.error.unwrap().contains("no model catalogue"));
     assert!(matches!(update.wait(), Err(Error::Invalid(_))));
-}
-
-fn package(from: Option<u32>, to: u32, size: u64) -> IndexPackage {
-    let file = |size| IndexFile {
-        size,
-        ..IndexFile::default()
-    };
-    IndexPackage {
-        from,
-        to,
-        identity: None,
-        manifest: file(0),
-        ivf_index: file(size),
-        ivf_rotation: None,
-        keys: None,
-        key_extras: None,
-    }
-}
-
-fn route(index: &ReleaseIndex, current: Option<u32>) -> Option<Vec<(Option<u32>, u32)>> {
-    plan(index, current).map(|p| p.iter().map(|p| (p.from, p.to)).collect())
+    let _ = std::fs::remove_dir_all(&vectors);
 }
 
 #[test]
-fn the_smallest_download_that_reaches_the_latest() {
-    let index = ReleaseIndex {
-        format: String::new(),
-        format_version: 1,
-        latest: 44,
-        models: Vec::new(),
-        packages: vec![
-            package(None, 44, 1000),
-            package(Some(42), 43, 30),
-            package(Some(43), 44, 30),
-            package(Some(42), 44, 50),
-            package(Some(41), 44, 2000),
-        ],
-    };
-    assert_eq!(route(&index, Some(44)), Some(vec![]));
-    assert_eq!(route(&index, Some(43)), Some(vec![(Some(43), 44)]));
-    assert_eq!(route(&index, Some(42)), Some(vec![(Some(42), 44)]));
-    assert_eq!(route(&index, Some(41)), Some(vec![(None, 44)]));
-    assert_eq!(route(&index, None), Some(vec![(None, 44)]));
-    let no_base = ReleaseIndex {
-        packages: index.packages[1..4].to_vec(),
-        ..index
-    };
-    assert_eq!(route(&no_base, Some(42)), Some(vec![(Some(42), 44)]));
-    assert_eq!(route(&no_base, Some(40)), None);
+fn the_built_in_client_speaks_https_only() {
+    let request = UpdateRequest::new(
+        std::env::temp_dir().join(format!("sem-api-http-{}", std::process::id())),
+        30,
+        "http://catalog.test/catalog.json",
+        ReleaseSource {
+            api_base: "http://api.github.test/repos/a/b".into(),
+            web_base: None,
+            cached_releases: None,
+        },
+    );
+    let error = Engine::check_for_updates(request.clone())
+        .wait()
+        .unwrap_err();
+    assert!(
+        matches!(&error, Error::Update(m) if m.contains("no model catalogue")),
+        "{error}"
+    );
+    let _ = std::fs::remove_dir_all(&request.vectors_dir);
 }
 
 #[cfg(all(feature = "mock-embedding", not(feature = "onnx-backend")))]
@@ -102,10 +76,10 @@ fn the_smallest_download_that_reaches_the_latest() {
 mod fixture;
 
 #[cfg(all(feature = "mock-embedding", not(feature = "onnx-backend")))]
-mod with_a_set {
-    use super::*;
-    use otzaria_semantic_search::cancellation::CancellationToken;
+mod with_fixture {
+    use super::{fixture, github};
     use seforim_semantic::update::check_for_updates;
+    use seforim_semantic::*;
     use std::path::{Path, PathBuf};
     use std::sync::Mutex;
 
@@ -113,16 +87,14 @@ mod with_a_set {
 
     impl Scratch {
         fn new(name: &str) -> Self {
-            let path = std::env::temp_dir().join(format!(
-                "sem-api-{name}-{}-{}",
+            let dir = std::env::temp_dir().join(format!(
+                "sem-api-{name}-{}-{:?}",
                 std::process::id(),
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap()
-                    .as_nanos()
+                std::thread::current().id()
             ));
-            std::fs::create_dir_all(&path).unwrap();
-            Self(path)
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir)
         }
     }
 
@@ -132,32 +104,52 @@ mod with_a_set {
         }
     }
 
-    fn update_request(
-        vectors: &Path,
-        fixture: &fixture::Fixture,
-        index_url: String,
-    ) -> UpdateRequest {
+    fn request(vectors: &Path, fixture: &fixture::Fixture, version: u32) -> UpdateRequest {
         UpdateRequest {
-            vectors_dir: vectors.to_path_buf(),
-            model_path: Some(fixture.model_path.clone()),
-            model_json: None,
-            precision: None,
-            catalog_url: None,
-            line_text_version: None,
-            index_url,
+            client: Some(fixture.github.client()),
+            ..UpdateRequest::new(
+                vectors,
+                version,
+                github::CATALOG_URL,
+                ReleaseSource {
+                    api_base: github::API_BASE.into(),
+                    web_base: Some(github::WEB_BASE.into()),
+                    cached_releases: None,
+                },
+            )
         }
-    }
-
-    fn file_url(path: &Path) -> String {
-        url::Url::from_file_path(path).unwrap().to_string()
-    }
-
-    fn open(vectors: &Path, fixture: &fixture::Fixture) -> Result<Engine> {
-        Engine::open(OpenRequest::new(vectors, &fixture.model_path))
     }
 
     fn snapshot() -> Mutex<Progress> {
         Default::default()
+    }
+
+    fn run(request: &UpdateRequest) -> Result<update::UpdateOutcome> {
+        check_for_updates(request, &snapshot(), &CancellationToken::new())
+    }
+
+    fn open(vectors: &Path) -> Result<Engine> {
+        Engine::open(OpenRequest::new(vectors))
+    }
+
+    fn installed(name: &str) -> (Scratch, fixture::Fixture, PathBuf, Engine) {
+        let scratch = Scratch::new(name);
+        let fixture = fixture::write(&scratch.0.join("fixture"));
+        let vectors = scratch.0.join("vectors");
+        run(&request(&vectors, &fixture, fixture::LIBRARY_VERSION)).unwrap();
+        let engine = open(&vectors).unwrap();
+        (scratch, fixture, vectors, engine)
+    }
+
+    fn query() -> SearchRequest {
+        SearchRequest {
+            k: 5,
+            ..SearchRequest::new("ויאמר אלהים יהי אור")
+        }
+    }
+
+    fn never() -> CancellationToken {
+        CancellationToken::new()
     }
 
     /// Updates, opens, searches, finds similar lines, moves to a newer release, and keeps the
@@ -168,16 +160,23 @@ mod with_a_set {
         let fixture = fixture::write(&scratch.0.join("fixture"));
         let vectors = scratch.0.join("vectors");
 
-        assert!(open(&vectors, &fixture).is_err());
+        assert!(open(&vectors).is_err());
         assert!(Engine::vectors_info(&vectors).unwrap().is_none());
 
-        let check = update_request(&vectors, &fixture, file_url(&fixture.index));
+        let check = request(&vectors, &fixture, fixture::LIBRARY_VERSION);
         let update = Engine::check_for_updates(check.clone());
         let outcome = update.wait().unwrap();
         assert!(outcome.updated);
         assert_eq!(
             (outcome.from, outcome.to),
             (None, Some(fixture::LIBRARY_VERSION))
+        );
+        assert_eq!(outcome.packages[0].release_tag, fixture::release_tag(30));
+        let model = outcome.model.unwrap();
+        assert!(model.downloaded);
+        assert_eq!(
+            (model.label.as_str(), model.family_id.as_str()),
+            ("Test", fixture::FAMILY)
         );
         let progress = update.progress();
         assert_eq!(
@@ -187,77 +186,77 @@ mod with_a_set {
         assert_eq!(progress.bytes_done, progress.bytes_total);
         assert_eq!(progress.packages_done, 1);
 
-        let engine = open(&vectors, &fixture).unwrap();
+        let engine = open(&vectors).unwrap();
         assert_eq!(engine.library_version().unwrap(), fixture::LIBRARY_VERSION);
         let info = engine.info().unwrap();
-        assert_eq!((info.generation, info.set_books), (1, 2));
-        assert_eq!(info.model_family, "api-test-family");
+        assert_eq!((info.generation, info.set_books), (1, 3));
+        assert_eq!(info.model_family, fixture::FAMILY);
+        assert_eq!(engine.model_info().license[0].text, "A");
 
-        let query = SearchRequest {
-            k: 5,
-            ..SearchRequest::new("ויאמר אלהים יהי אור")
-        };
-        let result = engine.search(&query).unwrap();
+        let result = engine.search(&query(), &never()).unwrap();
         assert!(result.semantic_available, "{:?}", result.fallback_reason);
         assert_eq!((result.hits[0].book_id, result.hits[0].line_index), (1, 2));
 
-        // The scan itself runs, and filters by book.
-        let scan = engine.debug_scan(&query).unwrap();
-        assert_eq!(scan.hits.len(), 5);
-        let only_two = engine
-            .debug_scan(&SearchRequest {
-                books: Some(vec![2]),
-                ..query.clone()
-            })
-            .unwrap();
-        assert_eq!(only_two.hits.len(), 2);
-
         let bad_k = engine
-            .search(&SearchRequest {
-                k: 0,
-                ..SearchRequest::new("x")
-            })
+            .search(
+                &SearchRequest {
+                    k: 0,
+                    ..SearchRequest::new("x")
+                },
+                &never(),
+            )
             .unwrap_err();
         assert!(matches!(&bad_k, Error::Invalid(m) if m.contains("k must be")));
         let none = engine
-            .search(&SearchRequest {
-                books: Some(vec![]),
-                ..SearchRequest::new("x")
-            })
+            .search(
+                &SearchRequest {
+                    books: Some(vec![]),
+                    ..SearchRequest::new("x")
+                },
+                &never(),
+            )
             .unwrap();
         assert!(none.hits.is_empty());
+        let cancelled = CancellationToken::new();
+        cancelled.cancel();
+        assert!(matches!(
+            engine.search(&query(), &cancelled),
+            Err(Error::Cancelled)
+        ));
 
-        let similar = engine.similar(&SimilarRequest::new(1, 0)).unwrap();
+        let similar = engine
+            .similar(&SimilarRequest::new(1, 0), &never())
+            .unwrap();
         assert!(similar
             .hits
             .iter()
             .all(|h| (h.book_id, h.line_index) != (1, 0)));
         assert!(matches!(
-            engine.similar(&SimilarRequest::new(9, 0)),
+            engine.similar(&SimilarRequest::new(9, 0), &never()),
             Err(Error::NotFound(_))
         ));
 
-        let vectors_out = engine.embed(&["אור", "חושך"], true).unwrap();
+        let vectors_out = engine.embed(&["אור", "חושך"], true, &never()).unwrap();
         assert_eq!((vectors_out.len(), vectors_out[0].len()), (2, 64));
+        assert!(matches!(
+            engine.embed(&["אור"], false, &cancelled),
+            Err(Error::Cancelled)
+        ));
         // The hash stand-in has no tokenizer: the call reaches the backend and says so.
         let tokens = engine.query_tokens(&["ויאמר אלהים"]).unwrap_err();
         assert!(tokens.to_string().contains("cannot tokenize"), "{tokens}");
 
         // Up to date: nothing downloaded.
-        assert!(
-            !Engine::check_for_updates(check.clone())
-                .wait()
-                .unwrap()
-                .updated
-        );
+        let again = run(&check).unwrap();
+        assert!(!again.updated);
+        assert!(!again.model.unwrap().downloaded);
 
-        // The server publishes v31; the open engine moves to it on reload.
-        let out = fixture.index.parent().unwrap();
-        fixture::release(out, &fixture.model_path, 31, &fixture::LINES[1..]);
-        fixture::keys(out, 31, &fixture::LINES[1..], None);
-        fixture::index(out, 31, &[(None, 31)]);
-        let newer = Engine::check_for_updates(check).wait().unwrap();
+        // The host moves to v31, whose base the server publishes; the open engine moves to
+        // it on reload.
+        fixture.publish_base(31);
+        let newer = run(&request(&vectors, &fixture, 31)).unwrap();
         assert_eq!((newer.from, newer.to), (Some(30), Some(31)));
+        assert_eq!(newer.packages[0].from, None);
         assert_eq!(engine.library_version().unwrap(), 30);
         assert_eq!(
             engine.reload().unwrap(),
@@ -268,16 +267,14 @@ mod with_a_set {
         );
         assert_eq!(engine.library_version().unwrap(), 31);
         assert!(!engine.reload().unwrap().reloaded);
-        assert_eq!(
-            Engine::vectors_info(&vectors)
-                .unwrap()
-                .unwrap()
-                .library_version,
-            31
-        );
+        let added = engine
+            .search(&SearchRequest::new(fixture::ADDED.1), &never())
+            .unwrap();
+        assert_eq!((added.hits[0].book_id, added.hits[0].line_index), (2, 2));
 
         assert!(!engine.verify().unwrap().superseded);
-        assert!(engine.retire_previous().unwrap().retired);
+        // A role-capped identity with no FP32 package keeps no PREVIOUS to fall back to.
+        assert!(!engine.retire_previous().unwrap().retired);
 
         let compacted = engine
             .compact(&CompactPolicy {
@@ -290,23 +287,33 @@ mod with_a_set {
         assert!(!engine.compact(&CompactPolicy::default()).unwrap().compacted);
     }
 
+    /// The host's library version has no vectors yet: nothing is installed, and the outcome
+    /// says which version is unpublished.
     #[test]
-    fn searches_page_filter_and_find_similar_lines() {
-        let scratch = Scratch::new("resolver");
+    fn an_unpublished_version_is_reported() {
+        let scratch = Scratch::new("unpublished");
         let fixture = fixture::write(&scratch.0.join("fixture"));
         let vectors = scratch.0.join("vectors");
-        Engine::check_for_updates(update_request(&vectors, &fixture, file_url(&fixture.index)))
-            .wait()
-            .unwrap();
-        let engine = open(&vectors, &fixture).unwrap();
+        let outcome = run(&request(&vectors, &fixture, 33)).unwrap();
+        assert!(!outcome.updated);
+        assert_eq!(outcome.unpublished_version, Some(33));
+        assert!(Engine::vectors_info(&vectors).unwrap().is_none());
+    }
+
+    #[test]
+    fn searches_page_filter_and_find_similar_lines() {
+        let (_scratch, _fixture, _vectors, engine) = installed("resolver");
         let search = |k, offset, books| {
             engine
-                .search(&SearchRequest {
-                    query: "ויאמר אלהים יהי אור".into(),
-                    k,
-                    offset,
-                    books,
-                })
+                .search(
+                    &SearchRequest {
+                        query: "ויאמר אלהים יהי אור".into(),
+                        k,
+                        offset,
+                        books,
+                    },
+                    &never(),
+                )
                 .unwrap()
         };
         let all = search(5, 0, None);
@@ -322,11 +329,14 @@ mod with_a_set {
 
         let similar = |books| {
             engine
-                .similar(&SimilarRequest {
-                    k: 3,
-                    books,
-                    ..SimilarRequest::new(1, 2)
-                })
+                .similar(
+                    &SimilarRequest {
+                        k: 3,
+                        books,
+                        ..SimilarRequest::new(1, 2)
+                    },
+                    &never(),
+                )
                 .unwrap()
         };
         let like = similar(None);
@@ -341,22 +351,178 @@ mod with_a_set {
     }
 
     #[test]
-    fn highlights_point_at_the_clause_nearest_the_query() {
-        let scratch = Scratch::new("highlights");
-        let fixture = fixture::write(&scratch.0.join("fixture"));
-        let vectors = scratch.0.join("vectors");
-        Engine::check_for_updates(update_request(&vectors, &fixture, file_url(&fixture.index)))
-            .wait()
+    fn nearest_finds_each_point_s_lines() {
+        let (_scratch, _fixture, _vectors, engine) = installed("nearest");
+        let point = |text: &str| NearestPoint {
+            text: Some(text.into()),
+            ..Default::default()
+        };
+        let base = NearestRequest {
+            points: vec![point(fixture::LINES[2].1), point(fixture::LINES[4].1)],
+            top_k: 5,
+            books: None,
+            exclude: Vec::new(),
+            min_score: None,
+            pool: NearestPool::PerPoint,
+            max_candidates: 100,
+            rescore: false,
+        };
+        let per_point = engine.nearest(&base, &never()).unwrap();
+        assert!(per_point.hits.is_empty());
+        assert_eq!(per_point.per_point.len(), 2);
+        let first = |hits: &[NearestHit]| (hits[0].book_id, hits[0].line_index);
+        assert_eq!(first(&per_point.per_point[0]), (1, 2));
+        assert_eq!(first(&per_point.per_point[1]), (2, 1));
+        assert_eq!(per_point.vectors_library_version, fixture::LIBRARY_VERSION);
+
+        // One pool, each line at its best point, every line scored for every point.
+        let best = engine
+            .nearest(
+                &NearestRequest {
+                    pool: NearestPool::Best,
+                    rescore: true,
+                    ..base.clone()
+                },
+                &never(),
+            )
             .unwrap();
-        let engine = open(&vectors, &fixture).unwrap();
-        // The fixture's normalization keeps points, which the query's strips: plain text here.
+        assert!(best.per_point.is_empty());
+        assert!(best.hits.windows(2).all(|w| w[0].score >= w[1].score));
+        for hit in &best.hits {
+            assert_eq!(hit.point_scores.len(), 2);
+            let top = hit.point_scores[hit.point as usize];
+            assert!((top - hit.score).abs() < 1e-4, "{hit:?}");
+        }
+        let lines: Vec<(u64, u64)> = best
+            .hits
+            .iter()
+            .map(|h| (h.book_id, h.line_index))
+            .collect();
+        assert!(lines.contains(&(1, 2)) && lines.contains(&(2, 1)));
+
+        // A vector point, the passage itself excluded, one book.
+        let vector = engine
+            .embed(&[fixture::LINES[2].1], false, &never())
+            .unwrap()
+            .remove(0);
+        let scaled: Vec<f32> = vector.iter().map(|v| v * 3.0).collect();
+        let only = engine
+            .nearest(
+                &NearestRequest {
+                    points: vec![NearestPoint {
+                        vector: Some(scaled),
+                        ..Default::default()
+                    }],
+                    books: Some(vec![1]),
+                    exclude: vec![LineSpan {
+                        book_id: 1,
+                        from_line: 2,
+                        to_line: 2,
+                    }],
+                    ..base.clone()
+                },
+                &never(),
+            )
+            .unwrap();
+        assert!(only.per_point[0]
+            .iter()
+            .all(|h| h.book_id == 1 && h.line_index != 2));
+
+        let refused = |request: NearestRequest| engine.nearest(&request, &never()).unwrap_err();
+        assert!(matches!(
+            refused(NearestRequest {
+                points: Vec::new(),
+                ..base.clone()
+            }),
+            Error::Invalid(_)
+        ));
+        assert!(matches!(
+            refused(NearestRequest {
+                points: vec![NearestPoint::default(); 65],
+                ..base.clone()
+            }),
+            Error::Invalid(_)
+        ));
+        assert!(matches!(
+            refused(NearestRequest {
+                points: vec![NearestPoint {
+                    vector: Some(vec![1.0; 3]),
+                    ..Default::default()
+                }],
+                ..base.clone()
+            }),
+            Error::Invalid(m) if m.contains("64-dimensional")
+        ));
+        assert!(matches!(
+            refused(NearestRequest {
+                books: Some(Vec::new()),
+                ..base.clone()
+            }),
+            Error::Invalid(_)
+        ));
+        let cancelled = CancellationToken::new();
+        cancelled.cancel();
+        assert!(matches!(
+            engine.nearest(&base, &cancelled),
+            Err(Error::Cancelled)
+        ));
+    }
+
+    #[test]
+    fn coverage_counts_the_lines_the_set_holds() {
+        let (_scratch, fixture, vectors, engine) = installed("coverage");
+        let lines = fixture::library(30).len() as u64;
+        let coverage = Engine::coverage(&vectors, &never()).unwrap();
+        assert_eq!(
+            (coverage.live_keyed_lines, coverage.covered_lines),
+            (lines, lines)
+        );
+        assert_eq!((coverage.books_live, coverage.books_covered), (3, 3));
+        assert_eq!(coverage.vectors_library_version, 30);
+        assert_eq!(coverage.ratio, 1.0);
+        let books = Engine::covered_books(&vectors, &never()).unwrap();
+        assert_eq!(books.book_ids, vec![1, 2, 3]);
+        assert_eq!(books.generation, 1);
+        let stamp = Engine::covered_books_stamp(&vectors).unwrap().unwrap();
+
+        // v31 adds a line: until its vectors come, the coverage is v30's; after, all again.
+        fixture.publish_base(31);
+        run(&request(&vectors, &fixture, 31)).unwrap();
+        assert!(engine.reload().unwrap().reloaded);
+        let after = Engine::coverage(&vectors, &never()).unwrap();
+        assert_eq!(after.live_keyed_lines, lines + 1);
+        assert_eq!(after.covered_lines, lines + 1);
+        let moved = Engine::covered_books(&vectors, &never()).unwrap();
+        assert_ne!(moved.set_key, books.set_key);
+        assert_ne!(
+            Engine::covered_books_stamp(&vectors).unwrap().unwrap(),
+            stamp
+        );
+
+        let cancelled = CancellationToken::new();
+        cancelled.cancel();
+        assert!(matches!(
+            Engine::coverage(&vectors, &cancelled),
+            Err(Error::Cancelled)
+        ));
+        let empty = vectors.with_file_name("none");
+        assert!(Engine::covered_books_stamp(&empty).unwrap().is_none());
+        assert!(matches!(
+            Engine::coverage(&empty, &never()),
+            Err(Error::NotFound(_))
+        ));
+    }
+
+    #[test]
+    fn highlights_point_at_the_clause_nearest_the_query() {
+        let (_scratch, _fixture, _vectors, engine) = installed("highlights");
         let line = "אמר רבי יוחנן הלכה כרבי מאיר׃ ואמר רבי אלעזר בן עזריה בשמו \
                     (כדאיתא בברכות דף ב) ועוד אמרו חכמים זכרונם לברכה – שכל המקיים";
         let clause = "ועוד אמרו חכמים זכרונם לברכה – שכל המקיים";
         let query = "ועוד אמרו חכמים זכרונם לברכה";
         let texts = vec![line.to_string(), fixture::LINES[0].1.to_string()];
         let found = engine
-            .highlights(&HighlightRequest::new(query, texts.clone()))
+            .highlights(&HighlightRequest::new(query, texts), &never())
             .unwrap();
         let span = found[0].expect("a clear clause");
         let units: Vec<u16> = line.encode_utf16().collect();
@@ -366,13 +532,6 @@ mod with_a_set {
         );
         assert_eq!(span.score, None, "its five query words chose it");
         assert_eq!(found[1], None, "a short line");
-
-        let vector = engine.embed(&[query], false).unwrap().remove(0);
-        let by_vector = HighlightRequest {
-            query_vector: Some(vector),
-            ..HighlightRequest::new(query, texts)
-        };
-        assert_eq!(engine.highlights(&by_vector).unwrap(), found);
     }
 
     #[test]
@@ -380,19 +539,20 @@ mod with_a_set {
         let scratch = Scratch::new("refusals");
         let fixture = fixture::write(&scratch.0.join("fixture"));
         let vectors = scratch.0.join("vectors");
-        let request = update_request(&vectors, &fixture, file_url(&fixture.index));
+        let request = request(&vectors, &fixture, 30);
 
         let cancelled = CancellationToken::new();
         cancelled.cancel();
         let error = check_for_updates(&request, &snapshot(), &cancelled).unwrap_err();
         assert!(matches!(error, Error::Cancelled), "{error}");
 
-        let text = std::fs::read_to_string(&fixture.index).unwrap();
-        let mut index: serde_json::Value = serde_json::from_str(&text).unwrap();
-        index["packages"][0]["ivf_index"]["sha256"] = serde_json::json!("00".repeat(32));
-        std::fs::write(&fixture.index, index.to_string()).unwrap();
-        let error =
-            check_for_updates(&request, &snapshot(), &CancellationToken::new()).unwrap_err();
+        // The served index is not the one its manifest lists.
+        let manifest = fixture::read_manifest(&fixture.out, 30);
+        let name = &manifest.files[0].file;
+        fixture
+            .github
+            .corrupt_asset(&fixture::release_tag(30), name, b"not the index".to_vec());
+        let error = run(&request).unwrap_err();
         assert!(
             matches!(&error, Error::Update(m) if m.contains("SHA-256")),
             "{error}"
@@ -400,149 +560,119 @@ mod with_a_set {
         assert!(Engine::vectors_info(&vectors).unwrap().is_none());
     }
 
-    /// Serves `root` over HTTP/1.1 with byte ranges, one connection at a time.
-    fn serve(root: PathBuf) -> String {
-        use std::io::{BufRead, BufReader, Write};
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let address = listener.local_addr().unwrap();
-        std::thread::spawn(move || {
-            for stream in listener.incoming().flatten() {
-                let mut reader = BufReader::new(stream.try_clone().unwrap());
-                let mut first = String::new();
-                reader.read_line(&mut first).unwrap();
-                let mut start = 0usize;
-                loop {
-                    let mut line = String::new();
-                    if reader.read_line(&mut line).unwrap() == 0 || line == "\r\n" {
-                        break;
-                    }
-                    if let Some(range) = line.to_ascii_lowercase().strip_prefix("range: bytes=") {
-                        start = range.trim().trim_end_matches('-').parse().unwrap();
-                    }
-                }
-                let path = first.split(' ').nth(1).unwrap().trim_start_matches('/');
-                let mut stream = stream;
-                match std::fs::read(root.join(path)) {
-                    Ok(body) => {
-                        let status = if start > 0 {
-                            "206 Partial Content"
-                        } else {
-                            "200 OK"
-                        };
-                        let body = &body[start..];
-                        write!(
-                            stream,
-                            "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                            body.len()
-                        )
-                        .unwrap();
-                        stream.write_all(body).unwrap();
-                    }
-                    Err(_) => {
-                        write!(
-                            stream,
-                            "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-                        )
-                        .unwrap();
-                    }
-                }
-            }
-        });
-        format!("http://{address}")
+    #[test]
+    fn a_release_without_its_key_file_is_refused() {
+        let scratch = Scratch::new("no-keys");
+        let fixture = fixture::write(&scratch.0.join("fixture"));
+        let vectors = scratch.0.join("vectors");
+        fixture
+            .github
+            .edit_release(&fixture::release_tag(30), |release| {
+                release["assets"]
+                    .as_array_mut()
+                    .unwrap()
+                    .retain(|a| a["name"] != line_keys::FILE_NAME);
+            });
+        let error = run(&request(&vectors, &fixture, 30)).unwrap_err();
+        assert!(
+            matches!(&error, Error::Update(m) if m.contains("keys.olk")),
+            "{error}"
+        );
+        assert!(Engine::vectors_info(&vectors).unwrap().is_none());
+    }
+
+    /// Without the key file of its library version the engine refuses what needs one, and
+    /// says so, rather than answering with nothing.
+    #[test]
+    fn no_key_file_is_refused_clearly() {
+        let (_scratch, _fixture, vectors, engine) = installed("lost-keys");
+        drop(engine);
+        std::fs::remove_file(vectors.join("keys/v30.olk")).unwrap();
+        let error = open(&vectors).err().unwrap();
+        assert!(error.to_string().contains("keys/v30.olk"), "{error}");
     }
 
     #[test]
     fn over_http_resuming_a_partial_download() {
-        let scratch = Scratch::new("http");
+        let scratch = Scratch::new("resume");
         let fixture = fixture::write(&scratch.0.join("fixture"));
         let vectors = scratch.0.join("vectors");
-        let base = serve(fixture.index.parent().unwrap().to_path_buf());
 
         // Half of the index arrived before the connection dropped.
-        let index: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(&fixture.index).unwrap()).unwrap();
-        let segment = &index["packages"][0]["ivf_index"];
-        let url = segment["url"].as_str().unwrap();
-        let bytes = std::fs::read(fixture.index.parent().unwrap().join(url)).unwrap();
+        let manifest = fixture::read_manifest(&fixture.out, 30);
+        let file = &manifest.files[0];
+        let bytes = std::fs::read(fixture.out.join("release-v30").join(&file.file)).unwrap();
         let incoming = vectors.join("incoming");
         std::fs::create_dir_all(&incoming).unwrap();
         std::fs::write(
-            incoming.join(format!("dl-{}.part", segment["sha256"].as_str().unwrap())),
+            incoming.join(format!("dl-{}.part", file.sha256)),
             &bytes[..bytes.len() / 2],
         )
         .unwrap();
 
-        let request = update_request(&vectors, &fixture, format!("{base}/index.json"));
         let progress = snapshot();
-        let outcome = check_for_updates(&request, &progress, &CancellationToken::new()).unwrap();
+        let outcome = check_for_updates(
+            &request(&vectors, &fixture, 30),
+            &progress,
+            &CancellationToken::new(),
+        )
+        .unwrap();
         assert_eq!(outcome.to, Some(fixture::LIBRARY_VERSION));
         let progress = progress.into_inner().unwrap();
         assert_eq!(progress.bytes_done, progress.bytes_total);
-        assert_eq!(outcome.downloaded_bytes, outcome.packages[0].bytes);
-        let engine = open(&vectors, &fixture).unwrap();
+        let ranged = fixture
+            .github
+            .log()
+            .iter()
+            .filter(|l| l.ends_with(&file.file))
+            .count();
+        assert_eq!(ranged, 1);
+        let engine = open(&vectors).unwrap();
         assert_eq!(engine.library_version().unwrap(), fixture::LIBRARY_VERSION);
         assert_eq!(std::fs::read_dir(&incoming).unwrap().count(), 0);
     }
 
-    /// A base and its key file, then the next version's package and its key delta: the update
-    /// writes each version's key file before the install, and searches resolve over it.
+    /// A base with its key file, then the delta to the next version with the key delta: the
+    /// update writes each version's key file before the install, and searches resolve over
+    /// it.
     #[test]
-    fn key_files_ride_in_the_packages() {
-        let scratch = Scratch::new("keys");
-        let fixture = fixture::write(&scratch.0.join("fixture"));
-        let out = fixture.index.parent().unwrap();
-        let vectors = scratch.0.join("vectors");
-        let check = update_request(&vectors, &fixture, file_url(&fixture.index));
-        Engine::check_for_updates(check.clone()).wait().unwrap();
+    fn key_files_ride_in_the_releases() {
+        let (_scratch, fixture, vectors, engine) = installed("keys");
         let read = |p: PathBuf| std::fs::read(p).unwrap();
         assert_eq!(
             read(vectors.join("keys/v30.olk")),
-            read(out.join("keys-v30.olk"))
+            read(fixture.out.join("keys-v30.olk"))
         );
-
-        let engine = open(&vectors, &fixture).unwrap();
-        let query = SearchRequest {
-            k: 5,
-            ..SearchRequest::new("ויאמר אלהים יהי אור")
-        };
-        let result = engine.search(&query).unwrap();
-        assert!(result.semantic_available, "{:?}", result.fallback_reason);
-        assert_eq!(result.hits.len(), 5);
+        let result = engine.search(&query(), &never()).unwrap();
         assert_eq!((result.hits[0].book_id, result.hits[0].line_index), (1, 2));
-        let like = engine
-            .similar(&SimilarRequest {
-                k: 3,
-                ..SimilarRequest::new(1, 2)
-            })
-            .unwrap();
-        assert_eq!(like.hits.len(), 3);
-        assert!(like
-            .hits
-            .iter()
-            .all(|h| (h.book_id, h.line_index) != (1, 2)));
 
-        // v31 drops the first line: its package carries the key delta from v30.
-        fixture::release(out, &fixture.model_path, 31, &fixture::LINES[1..]);
-        fixture::keys(out, 31, &fixture::LINES[1..], Some(30));
-        fixture::index(out, 31, &[(None, 30), (Some(30), 31)]);
-        let newer = Engine::check_for_updates(check).wait().unwrap();
+        // v31 adds a line: its base and the delta to it are published.
+        fixture.publish_base(31);
+        fixture.publish_delta(30, 31);
+        let newer = run(&request(&vectors, &fixture, 31)).unwrap();
         assert_eq!((newer.from, newer.to), (Some(30), Some(31)));
+        assert_eq!(newer.packages.len(), 1);
+        assert_eq!(newer.packages[0].release_tag, fixture::delta_tag(31));
         assert_eq!(newer.packages[0].from, Some(30));
         assert_eq!(
             read(vectors.join("keys/v31.olk")),
-            read(out.join("keys-v31.olk"))
+            read(fixture.out.join("keys-v31.olk"))
+        );
+        assert_eq!(
+            read(vectors.join("keys/v31.oka")),
+            read(fixture.out.join("keys-v31.oka"))
         );
         assert!(vectors.join("keys/v30.olk").exists());
         assert!(engine.reload().unwrap().reloaded);
-        let result = engine.search(&query).unwrap();
-        assert_eq!((result.hits[0].book_id, result.hits[0].line_index), (1, 1));
-        assert!(result
-            .hits
-            .iter()
-            .all(|h| h.book_id != 1 || h.line_index < 2));
+        assert_eq!(engine.info().unwrap().segments, 2);
+        let added = engine
+            .search(&SearchRequest::new(fixture::ADDED.1), &never())
+            .unwrap();
+        assert_eq!((added.hits[0].book_id, added.hits[0].line_index), (2, 2));
+        let result = engine.search(&query(), &never()).unwrap();
+        assert_eq!((result.hits[0].book_id, result.hits[0].line_index), (1, 2));
 
         // A compaction (a new generation of v31) keeps resolving through v31's key file.
-        assert!(engine.retire_previous().unwrap().retired);
         let compacted = engine
             .compact(&CompactPolicy {
                 force: Some(true),
@@ -550,53 +680,64 @@ mod with_a_set {
             })
             .unwrap();
         assert!(compacted.compacted && compacted.reloaded);
-        let result = engine.search(&query).unwrap();
-        assert_eq!((result.hits[0].book_id, result.hits[0].line_index), (1, 1));
+        let added = engine
+            .search(&SearchRequest::new(fixture::ADDED.1), &never())
+            .unwrap();
+        assert_eq!((added.hits[0].book_id, added.hits[0].line_index), (2, 2));
     }
 
+    /// A delta that does not install — its key delta not what GitHub vouches for, or
+    /// vouched for and damaged inside — gives way to the base (`_isBrokenDelta`).
     #[test]
-    fn a_bad_key_delta_installs_nothing() {
-        let scratch = Scratch::new("bad-keys");
-        let fixture = fixture::write(&scratch.0.join("fixture"));
-        let out = fixture.index.parent().unwrap();
-        let vectors = scratch.0.join("vectors");
-        let request = update_request(&vectors, &fixture, file_url(&fixture.index));
-        check_for_updates(&request, &snapshot(), &CancellationToken::new()).unwrap();
-
-        fixture::release(out, &fixture.model_path, 31, &fixture::LINES[1..]);
-        fixture::keys(out, 31, &fixture::LINES[1..], Some(30));
-        let rewrite = |edit: &dyn Fn(&mut serde_json::Value)| {
-            fixture::index(out, 31, &[(None, 30), (Some(30), 31)]);
-            let mut index: serde_json::Value =
-                serde_json::from_slice(&std::fs::read(&fixture.index).unwrap()).unwrap();
-            edit(&mut index);
-            std::fs::write(&fixture.index, index.to_string()).unwrap();
-        };
-        let installs_nothing = |what: &str| {
-            let error =
-                check_for_updates(&request, &snapshot(), &CancellationToken::new()).unwrap_err();
-            assert!(
-                matches!(&error, Error::Update(m) if m.contains(what)),
-                "{error}"
+    fn a_broken_delta_falls_back_to_the_base() {
+        for damage in ["digest", "inside"] {
+            let (_scratch, fixture, vectors, engine) = installed(&format!("broken-{damage}"));
+            fixture.publish_base(31);
+            fixture.publish_delta(30, 31);
+            let path = fixture.out.join("keys-v31.kdelta");
+            let mut bytes = std::fs::read(&path).unwrap();
+            let at = bytes.len() / 2;
+            bytes[at] ^= 1;
+            let tag = fixture::delta_tag(31);
+            if damage == "inside" {
+                let digest = format!("sha256:{}", github::sha256_hex(&bytes));
+                fixture.github.edit_release(&tag, |release| {
+                    for asset in release["assets"].as_array_mut().unwrap() {
+                        if asset["name"] == line_keys::DELTA_FILE_NAME {
+                            asset["digest"] = digest.clone().into();
+                        }
+                    }
+                });
+            }
+            fixture
+                .github
+                .corrupt_asset(&tag, line_keys::DELTA_FILE_NAME, bytes);
+            let progress = snapshot();
+            let outcome = check_for_updates(
+                &request(&vectors, &fixture, 31),
+                &progress,
+                &CancellationToken::new(),
+            )
+            .unwrap();
+            assert_eq!(outcome.to, Some(31), "{damage}");
+            let tags: Vec<(&str, Option<u32>)> = outcome
+                .packages
+                .iter()
+                .map(|p| (p.release_tag.as_str(), p.from))
+                .collect();
+            assert_eq!(
+                tags,
+                [(fixture::release_tag(31).as_str(), None)],
+                "{damage}"
             );
-            let info = Engine::vectors_info(&vectors).unwrap().unwrap();
-            assert_eq!(info.library_version, 30);
-            assert!(!vectors.join("keys/v31.olk").exists());
-        };
-
-        // The index's SHA-256 of the key delta is not the file's.
-        rewrite(&|index| {
-            index["packages"][1]["keys"]["sha256"] = serde_json::json!("00".repeat(32));
-        });
-        installs_nothing("SHA-256");
-
-        // The index vouches for the file, but the key delta inside is damaged.
-        let path = out.join("keys-v31.kdelta");
-        let mut bytes = std::fs::read(&path).unwrap();
-        let at = bytes.len() / 2;
-        bytes[at] ^= 1;
-        std::fs::write(&path, &bytes).unwrap();
-        rewrite(&|_| {});
-        installs_nothing("key file");
+            let progress = progress.into_inner().unwrap();
+            assert_eq!(progress.packages_done, progress.packages_total);
+            assert!(engine.reload().unwrap().reloaded);
+            assert_eq!(engine.info().unwrap().segments, 1);
+            let added = engine
+                .search(&SearchRequest::new(fixture::ADDED.1), &never())
+                .unwrap();
+            assert_eq!((added.hits[0].book_id, added.hits[0].line_index), (2, 2));
+        }
     }
 }

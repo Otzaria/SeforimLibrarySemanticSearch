@@ -1,9 +1,9 @@
 //! The query model the engine keeps beside its set (S2a): one directory per model package,
 //! `<vectors_dir>/models/<package checksum>/`, assembled and verified under a staging name
 //! and renamed into place whole, never changed after. A set's identity names the packages
-//! its vectors accept, so the set itself says which installed model to open: installing a
-//! new model before the vectors that need it, and removing the old one only after, leaves no
-//! moment in which the two disagree.
+//! its vectors accept, so the set itself says which installed model to open: a new model is
+//! installed before the vectors that need it, and an old one stays, as the app keeps every
+//! catalogue profile's model.
 
 use crate::error::{Error, Result};
 use otzaria_semantic_search::semantic::model_package::{validate_model, ONNX_TOKENIZER_FILE};
@@ -69,14 +69,6 @@ pub(crate) fn safe_name(name: &str) -> bool {
         && !name.contains("..")
 }
 
-/// Whether `name` is a licence or notice file a model directory carries.
-pub(crate) fn is_license_name(name: &str) -> bool {
-    let upper = name.to_ascii_uppercase();
-    ["LICENSE", "LICENCE", "NOTICE", "COPYING"]
-        .iter()
-        .any(|p| upper.starts_with(p))
-}
-
 /// Every model installed under `vectors_dir`, as its record says.
 pub(crate) fn installed(vectors_dir: &Path) -> Vec<Installed> {
     let Ok(entries) = fs::read_dir(models_dir(vectors_dir)) else {
@@ -105,19 +97,15 @@ fn accepts(family: &ModelIdentity, record: &Record) -> bool {
             .any(|p| p.checksum == record.checksum && p.quantization == record.quantization)
 }
 
-/// The installed model `family` accepts: of `precision` when asked, else int8, else any.
+/// The installed model `family` accepts: int8, else any.
 pub(crate) fn choose<'a>(
     installed: &'a [Installed],
     family: &ModelIdentity,
-    precision: Option<&str>,
 ) -> Option<&'a Installed> {
     let accepted = || installed.iter().filter(|m| accepts(family, &m.record));
-    match precision {
-        Some(precision) => accepted().find(|m| m.record.quantization == precision),
-        None => accepted()
-            .find(|m| m.record.quantization == DEFAULT_PRECISION)
-            .or_else(|| accepted().next()),
-    }
+    accepted()
+        .find(|m| m.record.quantization == DEFAULT_PRECISION)
+        .or_else(|| accepted().next())
 }
 
 /// The precisions of the installed models `family` accepts.
@@ -219,24 +207,16 @@ pub(crate) fn install(
     Ok(Installed { dir, record })
 }
 
-/// Removes every model but `keep`, and what an interrupted install or removal left. Each is
-/// renamed aside first, so none is ever seen half removed; one still in use (Windows) stays
-/// until a later call.
-pub(crate) fn prune(vectors_dir: &Path, keep: &[&str]) {
-    let root = models_dir(vectors_dir);
-    let Ok(entries) = fs::read_dir(&root) else {
+/// Removes what an interrupted install left. Installed models stay, as the app keeps every
+/// catalogue profile's model folder: only a removal of the whole set takes them.
+pub(crate) fn remove_leftovers(vectors_dir: &Path) {
+    let Ok(entries) = fs::read_dir(models_dir(vectors_dir)) else {
         return;
     };
     for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
-        let path = entry.path();
         if name.starts_with(STAGING) || name.starts_with(TRASH) {
-            let _ = fs::remove_dir_all(&path);
-        } else if !keep.contains(&name.as_str()) {
-            let trash = root.join(format!("{TRASH}{name}"));
-            if fs::rename(&path, &trash).is_ok() {
-                let _ = fs::remove_dir_all(&trash);
-            }
+            let _ = fs::remove_dir_all(entry.path());
         }
     }
 }
@@ -252,20 +232,6 @@ pub(crate) fn license_texts(dir: &Path, names: &[String]) -> Vec<LicenseText> {
             })
         })
         .collect()
-}
-
-/// The licence and notice files beside a graph the host named.
-pub(crate) fn license_names(dir: &Path) -> Vec<String> {
-    let mut names: Vec<String> = fs::read_dir(dir)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter(|e| e.path().is_file())
-        .map(|e| e.file_name().to_string_lossy().into_owned())
-        .filter(|n| is_license_name(n) && !n.ends_with(".lock") && !n.ends_with(".part"))
-        .collect();
-    names.sort();
-    names
 }
 
 #[cfg(test)]

@@ -7,16 +7,14 @@ use crate::model::{self, LicenseText};
 use crate::resolver::{book_id_of, book_key, resolver_for, RecordingResolver};
 use crate::update::{Update, UpdateRequest};
 use line_keys::DirectorySource;
-use otzaria_semantic_search::cancellation::CancellationToken;
-use otzaria_semantic_search::config::profiles::DEFAULT_WINDOW_PENALTY;
+pub use otzaria_semantic_search::cancellation::CancellationToken;
 use otzaria_semantic_search::hybrid::coordinator::{HybridCoordinator, HybridSearchParams};
 use otzaria_semantic_search::semantic::embedding::EmbeddingDeployment;
 use otzaria_semantic_search::semantic::keyed_set::{self, IvfFiles};
-use otzaria_semantic_search::semantic::model_package::validate_model;
 use otzaria_semantic_search::semantic::official_index::{
     readable_store_for, LocalModel, OfficialIndexConfig, OfficialSemanticIndex, ReloadOutcome,
 };
-use otzaria_semantic_search::semantic::resolve::{BookSet, CandidateResolver};
+use otzaria_semantic_search::semantic::resolve::CandidateResolver;
 use otzaria_semantic_search::semantic::segment_set::{
     CompactionPolicy, InstallExpectation, ReleaseManifest,
 };
@@ -37,44 +35,21 @@ pub const MAX_K: usize = 10_000;
 pub const DEFAULT_K: usize = 20;
 
 /// What to open: the set directory, and where the ONNX Runtime library is; nothing about the
-/// host's library.
+/// host's library. The query model is the one [`Engine::check_for_updates`] installed for the
+/// set.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OpenRequest {
     pub vectors_dir: PathBuf,
-    /// A query model the host keeps itself (its ONNX graph, `tokenizer.json` beside it);
-    /// `None` opens the model [`Engine::check_for_updates`] installed for the set.
-    pub model_path: Option<PathBuf>,
-    /// With `model_path`: the family's `model.json` text; `None` reads the one beside it.
-    pub model_json: Option<String>,
-    /// The installed model's precision, `"int8"` or `"fp32"`; `None` takes int8 when it is
-    /// installed, else whichever is.
-    #[serde(default)]
-    pub precision: Option<String>,
     pub onnx_runtime: Option<PathBuf>,
-    /// `None` is [`LINE_TEXT_VERSION`].
-    pub line_text_version: Option<u32>,
     pub scan_threads: Option<usize>,
 }
 
 impl OpenRequest {
-    /// The set at `vectors_dir` with the model installed for it.
-    pub fn installed(vectors_dir: impl Into<PathBuf>) -> Self {
+    pub fn new(vectors_dir: impl Into<PathBuf>) -> Self {
         Self {
             vectors_dir: vectors_dir.into(),
-            model_path: None,
-            model_json: None,
-            precision: None,
             onnx_runtime: None,
-            line_text_version: None,
             scan_threads: None,
-        }
-    }
-
-    /// The set at `vectors_dir` with the host's own model at `model_path`.
-    pub fn new(vectors_dir: impl Into<PathBuf>, model_path: impl Into<PathBuf>) -> Self {
-        Self {
-            model_path: Some(model_path.into()),
-            ..Self::installed(vectors_dir)
         }
     }
 }
@@ -196,8 +171,6 @@ pub struct ModelInfo {
     pub quantization: String,
     pub embedding_dim: u32,
     pub graph: PathBuf,
-    /// Installed by the engine, not named by the host.
-    pub managed: bool,
     /// The model's licence and notices, to show the user.
     pub license: Vec<LicenseText>,
 }
@@ -247,29 +220,6 @@ pub struct QueryTokens {
     pub overhead_tokens: u32,
 }
 
-/// A scan hit before resolution: where its text was when the set was built.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ScanHit {
-    pub key: String,
-    pub score: f32,
-    pub window: u8,
-    pub records: Vec<ScanRecord>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ScanRecord {
-    pub book: String,
-    pub book_id: Option<u64>,
-    pub line_index: u32,
-    pub window: u8,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct DebugScan {
-    pub generation: u64,
-    pub hits: Vec<ScanHit>,
-}
-
 /// What an install did (inside [`crate::update`]).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct InstallReport {
@@ -285,11 +235,12 @@ pub struct InstallReport {
 /// An installed vector set, open for search. Every method takes `&self`, so one engine
 /// serves many threads.
 pub struct Engine {
-    coordinator: HybridCoordinator,
-    vectors_dir: PathBuf,
+    pub(crate) coordinator: HybridCoordinator,
+    pub(crate) vectors_dir: PathBuf,
     /// Each generation's key directory, opened or built as the engine opens it.
-    directories: Arc<DirectorySource>,
-    resolver: RwLock<Arc<dyn CandidateResolver>>,
+    pub(crate) directories: Arc<DirectorySource>,
+    /// The key file's resolver of the open generation's library version; `None` without one.
+    pub(crate) resolver: RwLock<Option<Arc<dyn CandidateResolver>>>,
     /// The query model, for the highlight cache's keys.
     model_key: String,
     model: OpenedModel,
@@ -298,7 +249,6 @@ pub struct Engine {
 
 struct OpenedModel {
     spec: ModelSpec,
-    managed: bool,
     license: Vec<String>,
 }
 
@@ -319,7 +269,15 @@ fn check_k(k: usize) -> Result<()> {
     Ok(())
 }
 
-fn book_keys(ids: &[u64]) -> Result<Vec<String>> {
+/// [`Error::Cancelled`] once `cancel` is.
+pub(crate) fn cancel_check(cancel: &CancellationToken) -> Result<()> {
+    if cancel.is_cancelled() {
+        return Err(Error::Cancelled);
+    }
+    Ok(())
+}
+
+pub(crate) fn book_keys(ids: &[u64]) -> Result<Vec<String>> {
     ids.iter().map(|&id| check_id(id).map(book_key)).collect()
 }
 
@@ -338,9 +296,9 @@ impl ModelSpec {
     }
 }
 
-/// The installed model the set at `vectors_dir` accepts, of `precision` when asked; refused
-/// with what the set needs and what is there.
-fn installed_model(vectors_dir: &Path, precision: Option<&str>) -> Result<model::Installed> {
+/// The installed model the set at `vectors_dir` accepts; refused with what the set needs and
+/// what is there.
+fn installed_model(vectors_dir: &Path) -> Result<model::Installed> {
     let info = keyed_set::info(vectors_dir)?.ok_or_else(|| {
         Error::NotFound(format!(
             "no vector set is installed at {}; check for updates first",
@@ -349,7 +307,7 @@ fn installed_model(vectors_dir: &Path, precision: Option<&str>) -> Result<model:
     })?;
     let family = info.identity.model;
     let installed = model::installed(vectors_dir);
-    if let Some(found) = model::choose(&installed, &family, precision) {
+    if let Some(found) = model::choose(&installed, &family) {
         return Ok(found.clone());
     }
     let list = |packages: Vec<String>| match packages.is_empty() {
@@ -357,7 +315,7 @@ fn installed_model(vectors_dir: &Path, precision: Option<&str>) -> Result<model:
         false => packages.join(", "),
     };
     Err(Error::Invalid(format!(
-        "the vectors at {} need a model of family {} ({}{}), and the installed models are {}; \
+        "the vectors at {} need a model of family {} ({}), and the installed models are {}; \
          check for updates to download it",
         vectors_dir.display(),
         family.family_id,
@@ -368,7 +326,6 @@ fn installed_model(vectors_dir: &Path, precision: Option<&str>) -> Result<model:
                 .map(|p| format!("{} {}", p.quantization, p.checksum))
                 .collect()
         ),
-        precision.map_or(String::new(), |p| format!("; {p} asked")),
         list(
             installed
                 .iter()
@@ -381,8 +338,11 @@ fn installed_model(vectors_dir: &Path, precision: Option<&str>) -> Result<model:
     )))
 }
 
-/// The family `model_json` declares, and the package at `model_path` as one of its members.
+/// The family `model_json` declares, and the package at `model_path` as one of its members:
+/// for tests that open a fixed model instead of the installed one.
+#[cfg(any(test, feature = "test-support"))]
 pub(crate) fn explicit_model(model_path: &Path, model_json: Option<&str>) -> Result<ModelSpec> {
+    use otzaria_semantic_search::semantic::model_package::validate_model;
     let text = match model_json {
         Some(text) => text.to_string(),
         None => {
@@ -417,28 +377,38 @@ pub(crate) fn explicit_model(model_path: &Path, model_json: Option<&str>) -> Res
 
 impl Engine {
     pub fn open(request: OpenRequest) -> Result<Self> {
-        let opened = match &request.model_path {
-            Some(path) => OpenedModel {
-                spec: explicit_model(path, request.model_json.as_deref())?,
-                managed: false,
-                license: model::license_names(&model_package_dir(path)),
+        let found = installed_model(&request.vectors_dir)?;
+        let family = keyed_set::info(&request.vectors_dir)?
+            .map(|info| info.identity.model)
+            .ok_or_else(|| Error::NotFound("the vector set is gone".into()))?;
+        Self::open_with(
+            request,
+            OpenedModel {
+                spec: ModelSpec {
+                    graph: found.graph(),
+                    package: found.package(),
+                    family,
+                },
+                license: found.record.license,
             },
-            None => {
-                let found = installed_model(&request.vectors_dir, request.precision.as_deref())?;
-                let family = keyed_set::info(&request.vectors_dir)?
-                    .map(|info| info.identity.model)
-                    .ok_or_else(|| Error::NotFound("the vector set is gone".into()))?;
-                OpenedModel {
-                    spec: ModelSpec {
-                        graph: found.graph(),
-                        package: found.package(),
-                        family,
-                    },
-                    managed: true,
-                    license: found.record.license,
-                }
-            }
-        };
+        )
+    }
+
+    /// The set at `request.vectors_dir` with the fixed model at `model_path` (its
+    /// `model.json` beside it), for tests.
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn open_with_model(request: OpenRequest, model_path: &Path) -> Result<Self> {
+        Self::open_with(
+            request,
+            OpenedModel {
+                spec: explicit_model(model_path, None)?,
+                license: Vec::new(),
+            },
+        )
+    }
+
+    fn open_with(request: OpenRequest, opened: OpenedModel) -> Result<Self> {
         let (family, package) = (&opened.spec.family, &opened.spec.package);
         let model = opened.spec.local();
         let model_key = format!("{}/{}", family.family_id, package.checksum);
@@ -446,9 +416,7 @@ impl Engine {
         let index = OfficialSemanticIndex::open_keyed(
             OfficialIndexConfig {
                 vectors_dir: request.vectors_dir.clone(),
-                text: TextIdentity::with_line_text_version(
-                    request.line_text_version.unwrap_or(LINE_TEXT_VERSION),
-                ),
+                text: TextIdentity::with_line_text_version(LINE_TEXT_VERSION),
                 model,
                 deployment: EmbeddingDeployment {
                     onnx_runtime: request.onnx_runtime.clone(),
@@ -498,17 +466,30 @@ impl Engine {
         }))
     }
 
-    fn generation(&self) -> u64 {
+    pub(crate) fn generation(&self) -> u64 {
         self.coordinator
             .vector_set_info()
             .map_or(0, |info| info.generation)
     }
 
-    fn current_resolver(&self) -> Arc<dyn CandidateResolver> {
+    /// The open generation's resolver; refused when its library version has no key file, as
+    /// no hit can be tied to a line without one.
+    pub(crate) fn current_resolver(&self) -> Result<Arc<dyn CandidateResolver>> {
         self.resolver
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .clone()
+            .ok_or_else(|| {
+                let version = self
+                    .coordinator
+                    .vector_set_info()
+                    .map_or(String::new(), |info| format!(" {}", info.library_version));
+                Error::NotFound(format!(
+                    "the vectors at {} have no key file for their library version{version}: \
+                     no result can be tied to a line; check for updates",
+                    self.vectors_dir.display()
+                ))
+            })
     }
 
     /// The library version the open data is for; the host compares it with its own
@@ -556,7 +537,6 @@ impl Engine {
             quantization: spec.package.quantization.clone(),
             embedding_dim: spec.family.embedding_dim,
             graph: spec.graph.clone(),
-            managed: self.model.managed,
             license: model::license_texts(&model_package_dir(&spec.graph), &self.model.license),
         }
     }
@@ -591,40 +571,31 @@ impl Engine {
         })
     }
 
-    pub fn search(&self, request: &SearchRequest) -> Result<SearchResult> {
-        self.search_with(request, self.current_resolver().as_ref())
-    }
-
-    /// [`Self::search`] through `resolver` instead of the seam's.
-    #[doc(hidden)]
-    pub fn search_with(
+    pub fn search(
         &self,
         request: &SearchRequest,
-        resolver: &dyn CandidateResolver,
+        cancel: &CancellationToken,
     ) -> Result<SearchResult> {
+        let resolver = self.current_resolver()?;
         self.run(
             &request.query,
             None,
             request.k,
             request.offset,
             request.books.as_deref(),
-            resolver,
+            resolver.as_ref(),
+            cancel,
         )
     }
 
     /// Lines like a line of the library, the line itself left out.
-    pub fn similar(&self, request: &SimilarRequest) -> Result<SearchResult> {
-        self.similar_with(request, self.current_resolver().as_ref())
-    }
-
-    /// [`Self::similar`] through `resolver` instead of the seam's.
-    #[doc(hidden)]
-    pub fn similar_with(
+    pub fn similar(
         &self,
         request: &SimilarRequest,
-        resolver: &dyn CandidateResolver,
+        cancel: &CancellationToken,
     ) -> Result<SearchResult> {
         check_k(request.k)?;
+        let resolver = self.current_resolver()?;
         let vector = self.line_vector(request.book_id, request.line_index)?;
         let mut result = self.run(
             "",
@@ -632,7 +603,8 @@ impl Engine {
             request.k + 1,
             0,
             request.books.as_deref(),
-            resolver,
+            resolver.as_ref(),
+            cancel,
         )?;
         result
             .hits
@@ -666,6 +638,7 @@ impl Engine {
             })
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn run(
         &self,
         query: &str,
@@ -674,6 +647,7 @@ impl Engine {
         offset: usize,
         books: Option<&[u64]>,
         resolver: &dyn CandidateResolver,
+        cancel: &CancellationToken,
     ) -> Result<SearchResult> {
         check_k(k)?;
         if offset > MAX_K {
@@ -706,13 +680,9 @@ impl Engine {
             ..Default::default()
         };
         let recording = RecordingResolver::new(resolver);
-        let result = self.coordinator.search_cancellable(
-            query,
-            Vec::new(),
-            &params,
-            &recording,
-            &CancellationToken::new(),
-        )?;
+        let result =
+            self.coordinator
+                .search_cancellable(query, Vec::new(), &params, &recording, cancel)?;
         let hits = result
             .results
             .iter()
@@ -737,12 +707,16 @@ impl Engine {
     }
 
     /// Each text's vector in the open model, as a query or as a stored line.
-    pub fn embed(&self, texts: &[&str], as_passage: bool) -> Result<Vec<Vec<f32>>> {
-        let cancel = CancellationToken::new();
+    pub fn embed(
+        &self,
+        texts: &[&str],
+        as_passage: bool,
+        cancel: &CancellationToken,
+    ) -> Result<Vec<Vec<f32>>> {
         Ok(if as_passage {
-            self.coordinator.embed_passages(texts, &cancel)?
+            self.coordinator.embed_passages(texts, cancel)?
         } else {
-            self.coordinator.embed_queries(texts, &cancel)?
+            self.coordinator.embed_queries(texts, cancel)?
         })
     }
 
@@ -750,8 +724,11 @@ impl Engine {
     /// short or no clause clearly fits; in order, one entry per text. A clause that shares
     /// two or more query words, more than any other, is chosen by them; the clauses left go
     /// to the model together, in as few padded runs as pay.
-    pub fn highlights(&self, request: &HighlightRequest) -> Result<Vec<Option<Highlight>>> {
-        let cancel = CancellationToken::new();
+    pub fn highlights(
+        &self,
+        request: &HighlightRequest,
+        cancel: &CancellationToken,
+    ) -> Result<Vec<Option<Highlight>>> {
         highlight::highlights(
             request,
             &self.model_key,
@@ -759,9 +736,9 @@ impl Engine {
             || {
                 Ok(self
                     .coordinator
-                    .embed_query_cached(&request.query, &cancel)?)
+                    .embed_query_cached(&request.query, cancel)?)
             },
-            |texts| Ok(self.coordinator.embed_passages(texts, &cancel)?),
+            |texts| Ok(self.coordinator.embed_passages(texts, cancel)?),
         )
     }
 
@@ -842,53 +819,6 @@ impl Engine {
             generation: report.generation,
             retired: report.retired,
             retired_generation: report.retired_generation,
-        })
-    }
-
-    /// Diagnostics: the scan's own hits, before any resolver.
-    pub fn debug_scan(&self, request: &SearchRequest) -> Result<DebugScan> {
-        check_k(request.k)?;
-        let cancel = CancellationToken::new();
-        let vector = self
-            .coordinator
-            .embed_query_cached(&request.query, &cancel)?;
-        let books = request
-            .books
-            .as_deref()
-            .map(|ids| book_keys(ids).map(|keys| keys.into_iter().collect::<BookSet>()))
-            .transpose()?;
-        let found = self.coordinator.vector_hits_many(
-            &[&vector],
-            request.k,
-            books.as_ref(),
-            DEFAULT_WINDOW_PENALTY,
-            &cancel,
-        )?;
-        let hits = found
-            .per_query
-            .into_iter()
-            .next()
-            .unwrap_or_default()
-            .iter()
-            .map(|hit| ScanHit {
-                key: hit.key.to_hex(),
-                score: hit.score,
-                window: hit.window,
-                records: hit
-                    .records
-                    .iter()
-                    .map(|r| ScanRecord {
-                        book: r.book.to_string(),
-                        book_id: book_id_of(&r.book),
-                        line_index: r.hint,
-                        window: r.window,
-                    })
-                    .collect(),
-            })
-            .collect();
-        Ok(DebugScan {
-            generation: found.generation,
-            hits,
         })
     }
 }

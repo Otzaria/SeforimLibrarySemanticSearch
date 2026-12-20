@@ -1,36 +1,39 @@
-//! Otzaria's model catalogue, ported from the app (`semantic_model_catalog.dart`,
-//! `semantic_catalog_store.dart`, the catalogue part of `semantic_search_repository.dart`):
-//! which model family is current, and where each family's model files are. The catalogue's
-//! location is the host's input, as the release index's is; finding the family's vectors from
-//! its `vectorReleasePrefix` is not ported (the host passes the index).
-//!
-//! The current model is the `recommended` profile; with none, the installed vectors' family
-//! stays. A catalogue older than the last one read from the same URL, or the same revision
-//! with other content, is refused; when the catalogue cannot be fetched, the last one read
-//! is used.
+//! Otzaria's model catalogue, ported from the app: the profile and catalogue checks
+//! (`semantic_model_catalog.dart`), the store that keeps the last good one with every profile
+//! it ever named (`semantic_catalog_store.dart`), and its fetch (`SemanticCatalogClient`). The
+//! catalogue's location is the host's input; the current model is its `recommended` profile.
 
 use crate::error::{Error, Result};
-use crate::model::safe_name;
-use crate::update::{IndexFile, IndexModel, IndexModelPackage};
-use otzaria_semantic_search::semantic::backend::Pooling;
-use otzaria_semantic_search::semantic::model_package::{onnx_package_checksum, PackageFile};
-use otzaria_semantic_search::semantic::recipe::{EmbeddingTextRecipe, TextNormalizationRecipe};
+use crate::http::{caller_timeout, read_body, HttpClient, HttpRequest};
 use otzaria_semantic_search::semantic::versioning::ModelIdentity;
-use serde_json::Value;
+use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 pub const MAX_CATALOG_BYTES: usize = 262_144;
-const CACHE: &str = "catalog.json";
-/// Families the app bundles; a catalogue profile must bring a new one.
+const MAX_CACHE_BYTES: u64 = 1_048_576;
+const MAX_HISTORY: usize = 64;
+/// The cache file in the set directory (`kSemanticCatalogCacheFileName`'s role).
+pub const CACHE_FILE: &str = "semantic-catalog.json";
+const FETCH_TIMEOUT: Duration = Duration::from_secs(10);
+
 const BUNDLED_FAMILIES: [&str; 3] = [
     "otzaria/Meivin-Embed-QA491-native256",
     "otzaria/Pardes-QA491-int8-384",
     "ArieLLL123/judaic-semantic-round2-onnx-zayit@1ec8dc68888bcea774ae9f735b2fe7cd9dc7f3ca",
 ];
-const OFFICIAL_ORIGIN: &str =
-    "https://github.com/Otzaria/otzaria-semantic-search/releases/download/";
+
+/// `knownRecipes`: chunking identity → (normalization, embedding text). The app keys them as
+/// Dart's signed 64-bit view of the identity.
+const KNOWN_RECIPES: [(i64, (u32, u32)); 5] = [
+    (320260894818558297, (1, 2)),
+    (2685558872390372738, (1, 2)),
+    (-5112591541559345004, (2, 3)),
+    (-5976147488481617769, (1, 4)),
+    (5649720201833056504, (4, 3)),
+];
 
 /// One file of a profile's model release, its SHA-256 pinned by the catalogue.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -46,6 +49,7 @@ pub struct CatalogProfile {
     pub label: String,
     pub identity: ModelIdentity,
     pub identity_json: String,
+    /// `<baseUrl>/<name>` is a file's URL.
     pub base_url: String,
     pub vector_release_prefix: String,
     pub graph: CatalogFile,
@@ -57,7 +61,7 @@ pub struct CatalogProfile {
 
 #[derive(Debug, Clone)]
 pub struct Catalog {
-    pub revision: u64,
+    pub revision: i64,
     pub recommended: Option<String>,
     pub replace_legacy_selection: bool,
     pub profiles: Vec<CatalogProfile>,
@@ -68,10 +72,11 @@ fn bad(what: &str) -> Error {
     Error::Update(format!("the model catalogue: {what}"))
 }
 
-fn is_sha256(s: &str) -> bool {
-    s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+fn utf16_len(s: &str) -> usize {
+    s.encode_utf16().count()
 }
 
+/// `^[a-z0-9][a-z0-9-]{0,63}$`.
 fn is_slug(s: &str) -> bool {
     let mut chars = s.chars();
     chars
@@ -81,8 +86,21 @@ fn is_slug(s: &str) -> bool {
         && chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
 }
 
-/// `^[A-Za-z0-9][A-Za-z0-9_.+-]{0,127}$`, no `..`, not `latest`: a release tag.
-fn is_tag(s: &str) -> bool {
+/// `^vectors-[a-z0-9][a-z0-9-]*-$`.
+fn is_vectors_prefix(s: &str) -> bool {
+    s.strip_prefix("vectors-")
+        .and_then(|p| p.strip_suffix('-'))
+        .is_some_and(|middle| {
+            let mut chars = middle.chars();
+            chars
+                .next()
+                .is_some_and(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
+                && chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+        })
+}
+
+/// `^[A-Za-z0-9][A-Za-z0-9_.+-]{0,127}$`, no `..`, not `latest`.
+fn is_release_tag(s: &str) -> bool {
     let mut chars = s.chars();
     chars.next().is_some_and(|c| c.is_ascii_alphanumeric())
         && s.len() <= 128
@@ -91,38 +109,27 @@ fn is_tag(s: &str) -> bool {
         && s != "latest"
 }
 
-/// The model release's location: the official releases, or, for a catalogue read from a
-/// local folder (a mirror, a test), a folder there.
-fn trusted_base(base: &str, local: bool) -> bool {
-    if let Some(tag) = base.strip_prefix(OFFICIAL_ORIGIN) {
-        return is_tag(tag);
-    }
-    local
-        && url::Url::parse(base)
-            .is_ok_and(|u| u.scheme() == "file" && u.query().is_none() && u.fragment().is_none())
+/// `^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$`, no `..`.
+pub(crate) fn is_file_name(s: &str) -> bool {
+    let mut chars = s.chars();
+    chars.next().is_some_and(|c| c.is_ascii_alphanumeric())
+        && s.len() <= 128
+        && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'))
+        && !s.contains("..")
 }
 
-fn file(value: Option<&Value>) -> Result<CatalogFile> {
-    let value = value
-        .and_then(Value::as_object)
-        .ok_or_else(|| bad("a model file is missing"))?;
-    let name = value
-        .get("name")
-        .and_then(Value::as_str)
-        .unwrap_or_default();
-    let size = value.get("size").and_then(Value::as_u64).unwrap_or(0);
-    let sha256 = value
-        .get("sha256")
-        .and_then(Value::as_str)
-        .unwrap_or_default();
-    if !safe_name(name) || !(1..=2_000_000_000).contains(&size) || !is_sha256(sha256) {
-        return Err(bad(&format!("the model file {name:?} is not valid")));
-    }
-    Ok(CatalogFile {
-        name: name.to_string(),
-        size,
-        sha256: sha256.to_string(),
-    })
+fn is_sha256(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// Dart's `value == n` for a JSON number: `4.0 == 4`.
+fn num_eq(value: Option<&Value>, n: u32) -> bool {
+    value.and_then(Value::as_f64) == Some(f64::from(n))
+}
+
+/// A Dart `int` from JSON: an integer within 64 signed bits.
+fn dart_int(value: Option<&Value>) -> Option<i64> {
+    value.filter(|v| v.is_i64() || v.is_u64())?.as_i64()
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {
@@ -132,42 +139,133 @@ fn sha256_hex(bytes: &[u8]) -> String {
         .collect()
 }
 
+/// `baseUrl` as the app trusts it: `https://github.com/Otzaria/otzaria-semantic-search/
+/// releases/download/<tag>`.
+fn trusted_base(base: &str) -> bool {
+    let Ok(uri) = url::Url::parse(base) else {
+        return false;
+    };
+    let segments: Vec<String> = uri
+        .path_segments()
+        .into_iter()
+        .flatten()
+        .map(|s| percent_decode(s).unwrap_or_else(|| "\0".to_string()))
+        .collect();
+    uri.scheme() == "https"
+        && uri.host_str() == Some("github.com")
+        && uri.port_or_known_default() == Some(443)
+        && uri.query().is_none()
+        && uri.fragment().is_none()
+        && uri.username().is_empty()
+        && uri.password().is_none()
+        && segments.len() == 5
+        && segments[..4].join("/") == "Otzaria/otzaria-semantic-search/releases/download"
+        && is_release_tag(&segments[4])
+}
+
+fn percent_decode(segment: &str) -> Option<String> {
+    let bytes = segment.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            let hex = std::str::from_utf8(bytes.get(i + 1..i + 3)?).ok()?;
+            out.push(u8::from_str_radix(hex, 16).ok()?);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+fn file(value: Option<&Value>) -> Result<CatalogFile> {
+    let value = value
+        .and_then(Value::as_object)
+        .ok_or_else(|| bad("a model file is missing"))?;
+    let name = value.get("name").and_then(Value::as_str);
+    let size = dart_int(value.get("size"));
+    let sha256 = value.get("sha256").and_then(Value::as_str);
+    match (name, size, sha256) {
+        (Some(name), Some(size), Some(sha256))
+            if is_file_name(name) && (1..=2_000_000_000).contains(&size) && is_sha256(sha256) =>
+        {
+            Ok(CatalogFile {
+                name: name.to_string(),
+                size: size as u64,
+                sha256: sha256.to_string(),
+            })
+        }
+        _ => Err(bad("a model file is not valid")),
+    }
+}
+
+/// `SemanticModelIdentity.parse`'s checks on `model.json`, then the engine's reading of it.
+fn identity(raw: &str) -> Result<(Map<String, Value>, ModelIdentity)> {
+    let invalid = || bad("a profile's model.json is not valid");
+    let decoded: Value = serde_json::from_str(raw).map_err(|_| invalid())?;
+    let object = decoded.as_object().ok_or_else(invalid)?;
+    let non_empty = |v: Option<&Value>| v.and_then(Value::as_str).is_some_and(|s| !s.is_empty());
+    let packages = object.get("query_packages").and_then(Value::as_array);
+    if packages.is_none_or(Vec::is_empty)
+        || !non_empty(object.get("family_id"))
+        || !non_empty(object.get("tokenizer_checksum"))
+        || dart_int(object.get("embedding_dim")).is_none()
+        || object
+            .get("chunking_identity")
+            .and_then(Value::as_u64)
+            .is_none()
+        || packages.into_iter().flatten().any(|p| {
+            p.as_object()
+                .is_some_and(|p| !non_empty(p.get("checksum")) || !non_empty(p.get("quantization")))
+        })
+    {
+        return Err(invalid());
+    }
+    let parsed: ModelIdentity = serde_json::from_str(raw).map_err(|_| invalid())?;
+    Ok((object.clone(), parsed))
+}
+
 impl CatalogProfile {
-    fn parse(json: &Value, local: bool) -> Result<Self> {
+    pub fn parse(json: &Value) -> Result<Self> {
+        let json = json
+            .as_object()
+            .ok_or_else(|| bad("a profile is not an object"))?;
         let id = json.get("id").and_then(Value::as_str).unwrap_or_default();
         if !is_slug(id) {
-            return Err(bad(&format!("the profile ID {id:?} is not valid")));
+            return Err(bad("a profile ID is not valid"));
         }
-        let label = json
-            .get("label")
-            .and_then(Value::as_str)
-            .unwrap_or_default();
-        let raw = json
-            .get("identityJson")
-            .and_then(Value::as_str)
-            .unwrap_or_default();
-        if label.is_empty() || label.chars().count() > 120 || raw.is_empty() || raw.len() > 16384 {
+        let label = json.get("label").and_then(Value::as_str);
+        let raw = json.get("identityJson").and_then(Value::as_str);
+        let (Some(label), Some(raw)) = (label, raw) else {
+            return Err(bad(&format!("the profile {id} is not valid")));
+        };
+        if label.is_empty() || utf16_len(label) > 120 || utf16_len(raw) > 16384 {
             return Err(bad(&format!("the profile {id} is not valid")));
         }
-        let identity: ModelIdentity = serde_json::from_str(raw)
-            .map_err(|e| bad(&format!("the profile {id}'s identity: {e}")))?;
-        if identity.query_packages.is_empty() {
-            return Err(bad(&format!("the profile {id} declares no query package")));
-        }
+        let (parsed, identity) = identity(raw)?;
         if BUNDLED_FAMILIES.contains(&identity.family_id.as_str()) {
             return Err(bad(&format!(
                 "the profile {id} must use a new model family"
             )));
         }
-        // A new text algorithm still needs a software update: never reinterpret one.
+        // A new text algorithm still needs a software update. Never reinterpret it.
+        let recipe = KNOWN_RECIPES
+            .iter()
+            .find(|(chunking, _)| *chunking as u64 == identity.chunking_identity)
+            .map(|(_, recipe)| *recipe);
         let query_package = identity
             .query_packages
             .iter()
             .find(|p| p.quantization == "int8");
-        let supported = EmbeddingTextRecipe::from_version(identity.embedding_text_version).is_ok()
-            && TextNormalizationRecipe::from_version(identity.normalization_version).is_ok()
-            && Pooling::parse(&identity.pooling).is_ok()
-            && (1..=4096).contains(&identity.embedding_dim);
+        let supported = recipe.is_some_and(|(normalization, text)| {
+            num_eq(parsed.get("normalization_version"), normalization)
+                && num_eq(parsed.get("embedding_text_version"), text)
+        }) && (1..=4096).contains(&identity.embedding_dim)
+            && num_eq(parsed.get("max_tokens"), 512)
+            && num_eq(parsed.get("query_max_tokens"), 128)
+            && parsed.get("pooling").and_then(Value::as_str) == Some("in-graph");
         let Some(query_package) = query_package.filter(|_| supported) else {
             return Err(bad(&format!(
                 "the profile {id}'s model contract is not one this build supports"
@@ -177,18 +275,14 @@ impl CatalogProfile {
             .get("vectorReleasePrefix")
             .and_then(Value::as_str)
             .unwrap_or_default();
-        let middle = prefix
-            .strip_prefix("vectors-")
-            .and_then(|p| p.strip_suffix('-'))
-            .unwrap_or_default();
-        if !is_slug(middle) {
+        if !is_vectors_prefix(prefix) {
             return Err(bad(&format!("the profile {id}'s vectors release prefix")));
         }
         let base_url = json
             .get("baseUrl")
             .and_then(Value::as_str)
             .unwrap_or_default();
-        if !trusted_base(base_url, local) {
+        if !trusted_base(base_url) {
             return Err(bad(&format!(
                 "the profile {id}'s model is not at a trusted origin"
             )));
@@ -201,19 +295,22 @@ impl CatalogProfile {
             None | Some(Value::Null) => None,
             value => Some(file(value)?),
         };
-        let checksum = onnx_package_checksum(&[&graph, &tokenizer].map(|f| PackageFile {
-            relpath: f.name.clone(),
-            path: Default::default(),
-            size: f.size,
-            sha256: f.sha256.clone(),
-        }));
+        let mut model_files = [&graph, &tokenizer];
+        model_files.sort_by(|a, b| a.name.cmp(&b.name));
+        let package_manifest: String = std::iter::once("otzaria-onnx-package-v1\n".to_string())
+            .chain(
+                model_files
+                    .iter()
+                    .map(|f| format!("{}\t{}\t{}\n", f.name, f.size, f.sha256)),
+            )
+            .collect();
         let names: BTreeSet<&str> = [&graph, &tokenizer, &identity_file, &license]
             .into_iter()
             .chain(notice.as_ref())
             .map(|f| f.name.as_str())
             .collect();
         if !graph.name.ends_with(".onnx")
-            || checksum != query_package.checksum
+            || sha256_hex(package_manifest.as_bytes()) != query_package.checksum
             || tokenizer.name != "tokenizer.json"
             || identity_file.name != "model.json"
             || identity_file.size != raw.len() as u64
@@ -230,7 +327,7 @@ impl CatalogProfile {
             label: label.to_string(),
             identity,
             identity_json: raw.to_string(),
-            base_url: base_url.trim_end_matches('/').to_string(),
+            base_url: base_url.to_string(),
             vector_release_prefix: prefix.to_string(),
             graph,
             tokenizer,
@@ -240,10 +337,13 @@ impl CatalogProfile {
         })
     }
 
-    /// The profile's model as a release index lists one: its int8 package, every file at
-    /// `<baseUrl>/<name>`, the notice before the licence.
-    pub fn model(&self) -> IndexModel {
-        let files = [
+    pub fn url_of(&self, file: &CatalogFile) -> String {
+        format!("{}/{}", self.base_url, file.name)
+    }
+
+    /// The files of the model's first install (`SemanticModelRelease.downloadSize`'s).
+    pub fn files(&self) -> Vec<&CatalogFile> {
+        [
             &self.graph,
             &self.tokenizer,
             &self.identity_file,
@@ -251,52 +351,31 @@ impl CatalogProfile {
         ]
         .into_iter()
         .chain(self.notice.as_ref())
-        .map(|f| {
-            let file = IndexFile {
-                url: format!("{}/{}", self.base_url, f.name),
-                size: f.size,
-                sha256: f.sha256.clone(),
-                ..IndexFile::default()
-            };
-            (f.name.clone(), file)
-        })
-        .collect();
-        let package = self
-            .identity
-            .query_packages
-            .iter()
-            .find(|p| p.quantization == "int8")
-            .expect("checked when parsed");
-        IndexModel {
-            family_id: self.identity.family_id.clone(),
-            tokenizer_checksum: self.identity.tokenizer_checksum.clone(),
-            packages: vec![IndexModelPackage {
-                checksum: package.checksum.clone(),
-                quantization: package.quantization.clone(),
-                graph: self.graph.name.clone(),
-            }],
-            files,
-            license: self
-                .notice
-                .iter()
-                .chain([&self.license])
-                .map(|f| f.name.clone())
-                .collect(),
-        }
+        .collect()
+    }
+
+    /// The licence and notice files, to show the user.
+    pub fn license_files(&self) -> Vec<&CatalogFile> {
+        std::iter::once(&self.license)
+            .chain(self.notice.as_ref())
+            .collect()
     }
 }
 
 impl Catalog {
-    /// `raw` checked as the app checks it; `local` for a catalogue read from a local folder.
-    pub fn parse(raw: &str, local: bool) -> Result<Self> {
+    pub fn parse(raw: &str) -> Result<Self> {
         if raw.len() > MAX_CATALOG_BYTES {
             return Err(bad("it is too large"));
         }
         let json: Value = serde_json::from_str(raw).map_err(|e| bad(&e.to_string()))?;
-        let revision = json.get("revision").and_then(Value::as_u64).unwrap_or(0);
+        let revision = dart_int(json.get("revision"));
         let profiles = json.get("profiles").and_then(Value::as_array);
         let replace = json.get("replaceLegacySelection");
-        if json.get("schemaVersion").and_then(Value::as_u64) != Some(1)
+        let Some(revision) = revision else {
+            return Err(bad("it is not a catalogue this build reads"));
+        };
+        if !json.is_object()
+            || !num_eq(json.get("schemaVersion"), 1)
             || revision < 1
             || profiles.is_none_or(|p| p.len() > 16)
             || replace.is_some_and(|r| !r.is_null() && !r.is_boolean())
@@ -305,7 +384,7 @@ impl Catalog {
         }
         let mut parsed: Vec<CatalogProfile> = Vec::new();
         for item in profiles.into_iter().flatten() {
-            let profile = CatalogProfile::parse(item, local)?;
+            let profile = CatalogProfile::parse(item)?;
             if parsed
                 .iter()
                 .any(|p| p.id == profile.id || p.identity.family_id == profile.identity.family_id)
@@ -322,7 +401,7 @@ impl Catalog {
         Ok(Self {
             revision,
             recommended,
-            replace_legacy_selection: replace.and_then(Value::as_bool).unwrap_or(false),
+            replace_legacy_selection: replace == Some(&Value::Bool(true)),
             profiles: parsed,
             raw: raw.to_string(),
         })
@@ -332,6 +411,42 @@ impl Catalog {
         let id = self.recommended.as_deref()?;
         self.profiles.iter().find(|p| p.id == id)
     }
+}
+
+/// The last verified catalogue and every profile any catalogue named, kept so an installed
+/// set can be reopened; a network failure never removes them (`SemanticCatalogStore`).
+pub struct CatalogStore {
+    path: PathBuf,
+    /// The catalogue's source, as the app's build revision: a cache from another source is
+    /// not held against a rollback.
+    source: String,
+    pub current: Option<Catalog>,
+    source_revision: Option<String>,
+    migration_revision: i64,
+    history: Vec<(String, Value)>,
+    profiles: Vec<CatalogProfile>,
+}
+
+impl CatalogStore {
+    pub fn new(vectors_dir: &Path, source: &str) -> Self {
+        Self {
+            path: vectors_dir.join(CACHE_FILE),
+            source: source.to_string(),
+            current: None,
+            source_revision: None,
+            migration_revision: 0,
+            history: Vec::new(),
+            profiles: Vec::new(),
+        }
+    }
+
+    pub fn profiles(&self) -> &[CatalogProfile] {
+        &self.profiles
+    }
+
+    pub fn preferred(&self) -> Option<&CatalogProfile> {
+        self.current.as_ref()?.preferred()
+    }
 
     pub fn for_family(&self, family_id: &str) -> Option<&CatalogProfile> {
         self.profiles
@@ -339,61 +454,200 @@ impl Catalog {
             .find(|p| p.identity.family_id == family_id)
     }
 
-    /// The model to update to: the recommended one, else the installed family's.
-    pub fn current(&self, installed_family: Option<&str>) -> Option<&CatalogProfile> {
-        self.preferred()
-            .or_else(|| installed_family.and_then(|f| self.for_family(f)))
+    fn has_current_source(&self) -> bool {
+        self.current.is_some() && self.source_revision.as_deref() == Some(self.source.as_str())
+    }
+
+    pub fn load(&mut self) -> Result<()> {
+        let Ok(meta) = std::fs::metadata(&self.path) else {
+            return Ok(());
+        };
+        if meta.len() > MAX_CACHE_BYTES {
+            return Err(bad("the cache is too large"));
+        }
+        let invalid = || bad("the cache is not valid");
+        let text = std::fs::read_to_string(&self.path).map_err(|_| invalid())?;
+        let json: Value = serde_json::from_str(&text).map_err(|_| invalid())?;
+        let catalogue = json.get("catalogue").and_then(Value::as_str);
+        let history = json.get("history").and_then(Value::as_array);
+        let migration = dart_int(json.get("migrationRevision"));
+        let source = json.get("sourceRevision");
+        let (Some(catalogue), Some(history), Some(migration)) = (catalogue, history, migration)
+        else {
+            return Err(invalid());
+        };
+        if history.len() > MAX_HISTORY || source.is_some_and(|s| !s.is_null() && !s.is_string()) {
+            return Err(invalid());
+        }
+        let catalog = Catalog::parse(catalogue)?;
+        let mut entries: Vec<(String, Value)> = Vec::new();
+        for raw in history {
+            let profile = CatalogProfile::parse(raw)?;
+            if entries.iter().any(|(id, _)| *id == profile.id) {
+                return Err(bad("the cache's history names a profile twice"));
+            }
+            entries.push((profile.id, raw.clone()));
+        }
+        check_history(&catalog, &mut entries)?;
+        if catalog.revision < self.current.as_ref().map_or(0, |c| c.revision) {
+            return Ok(());
+        }
+        self.current = Some(catalog);
+        self.source_revision = source.and_then(Value::as_str).map(str::to_string);
+        self.migration_revision = migration;
+        for (id, raw) in entries {
+            upsert(&mut self.history, id, raw);
+        }
+        self.index()
+    }
+
+    /// `raw` as the newest catalogue: refused when its revision goes back, or repeats with
+    /// other content, against the last one from the same source, or when it changes a
+    /// profile any catalogue named before.
+    pub fn refresh(&mut self, raw: &str) -> Result<()> {
+        let catalog = Catalog::parse(raw)?;
+        let _lock = CacheLock::take(&self.path);
+        // A valid trusted response can repair a corrupt cache; keep in-memory history.
+        let _ = self.load();
+        if let Some(previous) = self.current.as_ref().filter(|_| self.has_current_source()) {
+            let same = serde_json::from_str::<Value>(raw).ok()
+                == serde_json::from_str::<Value>(&previous.raw).ok();
+            if catalog.revision < previous.revision
+                || (catalog.revision == previous.revision && !same)
+            {
+                return Err(bad(
+                    "its revision went back, or was reused for other content",
+                ));
+            }
+        }
+        let mut history = self.history.clone();
+        check_history(&catalog, &mut history)?;
+        if history.len() > MAX_HISTORY {
+            return Err(bad("its history is past capacity"));
+        }
+        let migration = if self.has_current_source() {
+            self.migration_revision
+        } else {
+            0
+        };
+        self.write(&catalog, &history, migration)?;
+        self.current = Some(catalog);
+        self.source_revision = Some(self.source.clone());
+        self.migration_revision = migration;
+        self.history = history;
+        self.index()
+    }
+
+    fn index(&mut self) -> Result<()> {
+        self.profiles = self
+            .history
+            .iter()
+            .map(|(_, raw)| CatalogProfile::parse(raw))
+            .collect::<Result<_>>()?;
+        Ok(())
+    }
+
+    fn write(&self, catalog: &Catalog, history: &[(String, Value)], migration: i64) -> Result<()> {
+        let encoded = serde_json::to_vec(&serde_json::json!({
+            "catalogue": catalog.raw,
+            "history": history.iter().map(|(_, raw)| raw.clone()).collect::<Vec<_>>(),
+            "migrationRevision": migration,
+            "sourceRevision": self.source,
+        }))
+        .map_err(|e| bad(&e.to_string()))?;
+        if encoded.len() as u64 > MAX_CACHE_BYTES {
+            return Err(bad("the cache is too large"));
+        }
+        if let Some(dir) = self.path.parent() {
+            std::fs::create_dir_all(dir).map_err(|e| bad(&format!("cannot keep it: {e}")))?;
+        }
+        let partial = PathBuf::from(format!("{}.part", self.path.display()));
+        std::fs::write(&partial, encoded)
+            .and_then(|()| std::fs::rename(&partial, &self.path))
+            .map_err(|e| bad(&format!("cannot keep it: {e}")))
     }
 }
 
-#[derive(serde::Serialize, serde::Deserialize)]
-struct Cached {
-    url: String,
-    catalogue: String,
+fn upsert(history: &mut Vec<(String, Value)>, id: String, raw: Value) {
+    match history.iter_mut().find(|(i, _)| *i == id) {
+        Some(entry) => entry.1 = raw,
+        None => history.push((id, raw)),
+    }
 }
 
-/// The catalogue at `url`, held against the last one read from it (kept in `vectors_dir`);
-/// that one when `url` cannot be fetched.
-pub(crate) fn load(
-    vectors_dir: &Path,
-    url: &str,
-    fetch: impl Fn(&str) -> Result<Vec<u8>>,
-) -> Result<Catalog> {
-    let local = url.starts_with("file:");
-    let path = vectors_dir.join(CACHE);
-    let cached: Option<Cached> = std::fs::read(&path)
-        .ok()
-        .and_then(|bytes| serde_json::from_slice(&bytes).ok());
-    let previous = cached
-        .as_ref()
-        .filter(|c| c.url == url)
-        .and_then(|c| Catalog::parse(&c.catalogue, local).ok());
-    let raw = match fetch(url) {
-        Ok(bytes) => String::from_utf8(bytes).map_err(|_| bad("it is not UTF-8"))?,
-        Err(error) => return previous.ok_or(error),
-    };
-    let catalog = Catalog::parse(&raw, local)?;
-    if let Some(previous) = &previous {
-        let same = serde_json::from_str::<Value>(&raw).ok()
-            == serde_json::from_str::<Value>(&previous.raw).ok();
-        if catalog.revision < previous.revision || (catalog.revision == previous.revision && !same)
-        {
-            return Err(bad(
-                "its revision went back, or was reused for other content",
-            ));
+/// Every profile of `catalog` into `history`, refused when it changes one already there or
+/// when two profiles of the history share a model family.
+fn check_history(catalog: &Catalog, history: &mut Vec<(String, Value)>) -> Result<()> {
+    let raw: Value = serde_json::from_str(&catalog.raw).map_err(|e| bad(&e.to_string()))?;
+    for entry in raw["profiles"].as_array().into_iter().flatten() {
+        let id = entry["id"].as_str().unwrap_or_default().to_string();
+        if let Some((_, existing)) = history.iter().find(|(i, _)| *i == id) {
+            if existing != entry {
+                return Err(bad("a catalogue profile ID is immutable"));
+            }
+        }
+        upsert(history, id, entry.clone());
+    }
+    let mut families = BTreeSet::new();
+    for (_, raw) in history.iter() {
+        if !families.insert(CatalogProfile::parse(raw)?.identity.family_id) {
+            return Err(bad("a model family needs one immutable profile"));
         }
     }
-    std::fs::create_dir_all(vectors_dir).map_err(|e| bad(&e.to_string()))?;
-    let encoded = serde_json::to_vec(&Cached {
-        url: url.to_string(),
-        catalogue: raw,
-    })
-    .map_err(|e| bad(&e.to_string()))?;
-    let partial = path.with_extension("json.part");
-    std::fs::write(&partial, encoded)
-        .and_then(|()| std::fs::rename(&partial, &path))
-        .map_err(|e| bad(&format!("cannot keep it: {e}")))?;
-    Ok(catalog)
+    Ok(())
+}
+
+/// The writers' lock beside the cache (`<cache>.lock`); none where the platform has none.
+struct CacheLock(Option<std::fs::File>);
+
+impl CacheLock {
+    fn take(cache: &Path) -> Self {
+        if let Some(dir) = cache.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(format!("{}.lock", cache.display()))
+            .ok()
+            .filter(|f| f.lock().is_ok());
+        Self(file)
+    }
+}
+
+impl Drop for CacheLock {
+    fn drop(&mut self) {
+        if let Some(file) = &self.0 {
+            let _ = file.unlock();
+        }
+    }
+}
+
+/// The catalogue at `url`, through `client` (`SemanticCatalogClient.fetch`: 10 s, 256 KiB).
+pub(crate) fn fetch(client: &dyn HttpClient, url: &str) -> Result<String> {
+    let mut request = HttpRequest::get(url);
+    request.timeout = caller_timeout(client, FETCH_TIMEOUT);
+    let response = client
+        .send(&request)
+        .map_err(|e| bad(&format!("GET {url}: {e}")))?;
+    if response.status != 200 {
+        return Err(bad(&format!("GET {url}: HTTP {}", response.status)));
+    }
+    let bytes = read_body(response, url, MAX_CATALOG_BYTES as u64)?;
+    String::from_utf8(bytes).map_err(|_| bad("it is not UTF-8"))
+}
+
+/// The store for `vectors_dir`, loaded, then refreshed from `url`; a failed or refused
+/// refresh is logged and the last good catalogue stays (`_refreshCatalog`).
+pub(crate) fn refreshed(vectors_dir: &Path, url: &str, client: &dyn HttpClient) -> CatalogStore {
+    let mut store = CatalogStore::new(vectors_dir, url);
+    if let Err(error) = store.load() {
+        log::warn!("semantic catalogue cache: {error}");
+    }
+    if let Err(error) = fetch(client, url).and_then(|raw| store.refresh(&raw)) {
+        log::warn!("semantic catalogue refresh: {error}");
+    }
+    store
 }
 
 #[cfg(test)]
@@ -402,66 +656,175 @@ mod tests {
 
     const OTZARIA: &str = include_str!("../tests/data/otzaria_catalog.json");
 
+    fn refused(json: &Value) -> bool {
+        Catalog::parse(&serde_json::to_string(json).unwrap()).is_err()
+    }
+
     #[test]
     fn otzaria_s_catalogue_reads() {
-        let catalog = Catalog::parse(OTZARIA, false).unwrap();
+        let catalog = Catalog::parse(OTZARIA).unwrap();
         assert!(catalog.revision >= 1);
-        let current = catalog.current(None).unwrap();
+        let current = catalog.preferred().unwrap();
         assert_eq!(current.identity.family_id, "otzaria/Daas-P256-v1");
-        let model = current.model();
-        assert_eq!(model.packages[0].quantization, "int8");
-        assert_eq!(model.license.last().unwrap(), "LICENSE");
-        assert!(model.files["model.onnx"].url.starts_with(OFFICIAL_ORIGIN));
-        assert_eq!(
-            catalog.current(Some("otzaria/Daas-P256-v1")).unwrap().id,
-            current.id
-        );
+        assert_eq!(current.license_files()[0].name, "LICENSE");
+        assert!(current
+            .url_of(&current.graph)
+            .starts_with("https://github.com/Otzaria/otzaria-semantic-search/releases/download/"));
     }
 
     #[test]
     fn what_the_app_refuses_is_refused() {
-        let mut json: Value = serde_json::from_str(OTZARIA).unwrap();
-        let refused = |json: &Value, local: bool| {
-            Catalog::parse(&serde_json::to_string(json).unwrap(), local).is_err()
+        let json: Value = serde_json::from_str(OTZARIA).unwrap();
+        assert!(!refused(&json));
+        let with = |edit: &dyn Fn(&mut Value)| {
+            let mut json = json.clone();
+            edit(&mut json);
+            json
         };
-        assert!(!refused(&json, false));
-        fn profile(json: &mut Value) -> &mut Value {
-            &mut json["profiles"][0]
+        let profile = |edit: &'static dyn Fn(&mut Value)| {
+            with(&move |json: &mut Value| edit(&mut json["profiles"][0]))
+        };
+        for base in [
+            "https://example.com/model",
+            "file:///mirror/model",
+            "http://github.com/Otzaria/otzaria-semantic-search/releases/download/m",
+            "https://github.com/Otzaria/otzaria-semantic-search/releases/download/latest",
+            "https://github.com/Otzaria/otzaria-semantic-search/releases/download/m/",
+            "https://github.com/Otzaria/otzaria-semantic-search/releases/download/m?x=1",
+        ] {
+            let mut json = json.clone();
+            json["profiles"][0]["baseUrl"] = base.into();
+            assert!(refused(&json), "{base}");
         }
-        let base = profile(&mut json)["baseUrl"].clone();
-        profile(&mut json)["baseUrl"] = "https://example.com/model".into();
-        assert!(refused(&json, false));
-        profile(&mut json)["baseUrl"] = "file:///mirror/model".into();
-        assert!(refused(&json, false) && !refused(&json, true));
-        profile(&mut json)["baseUrl"] = base;
-        profile(&mut json)["graph"]["size"] = 1.into();
-        assert!(refused(&json, false));
+        let mut encoded = json.clone();
+        encoded["profiles"][0]["baseUrl"] =
+            "https://github.com/Otzaria/otzaria-semantic-search/releases/download/model-%61".into();
+        assert!(
+            !refused(&encoded),
+            "a percent-encoded tag reads as the app reads it"
+        );
+        assert!(refused(&profile(&|p| p["graph"]["size"] = 1.into())));
+        assert!(refused(&profile(&|p| p["graph"]["size"] = 12.0.into())));
+        assert!(refused(&with(&|j| j["recommended"] = "nothing".into())));
+        assert!(refused(&with(&|j| j["revision"] = 0.into())));
+        assert!(refused(&with(&|j| j["revision"] = 2.0.into())));
+        assert!(!refused(&with(&|j| j["schemaVersion"] = 1.0.into())));
+        assert!(refused(&with(
+            &|j| j["replaceLegacySelection"] = "yes".into()
+        )));
+        assert!(!refused(&with(&|j| j["recommended"] = Value::Null)));
+    }
+
+    /// The identity's contract fields, each changed, are refused (the app's `knownRecipes`,
+    /// recipe pair, token caps and pooling).
+    #[test]
+    fn the_model_contract_is_the_app_s() {
+        let json: Value = serde_json::from_str(OTZARIA).unwrap();
+        let raw = json["profiles"][0]["identityJson"].as_str().unwrap();
+        for (from, to) in [
+            ("\"max_tokens\": 512", "\"max_tokens\": 256"),
+            ("\"query_max_tokens\": 128", "\"query_max_tokens\": 64"),
+            ("\"pooling\": \"in-graph\"", "\"pooling\": \"mean\""),
+            (
+                "\"normalization_version\": 4",
+                "\"normalization_version\": 1",
+            ),
+            (
+                "\"embedding_text_version\": 3",
+                "\"embedding_text_version\": 2",
+            ),
+            ("5649720201833056504", "5649720201833056505"),
+        ] {
+            assert!(raw.contains(from), "{from}");
+            let changed = raw.replace(from, to);
+            let mut json = json.clone();
+            let profile = &mut json["profiles"][0];
+            profile["identityJson"] = changed.clone().into();
+            profile["identity"]["size"] = changed.len().into();
+            profile["identity"]["sha256"] = sha256_hex(changed.as_bytes()).into();
+            let error = Catalog::parse(&serde_json::to_string(&json).unwrap()).unwrap_err();
+            assert!(error.to_string().contains("contract"), "{from}: {error}");
+        }
+    }
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("sem-catalog-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        dir
+    }
+
+    fn revised(revision: i64, edit: impl Fn(&mut Value)) -> String {
         let mut json: Value = serde_json::from_str(OTZARIA).unwrap();
-        json["recommended"] = "nothing".into();
-        assert!(refused(&json, false));
-        json["recommended"] = Value::Null;
-        json["revision"] = 0.into();
-        assert!(refused(&json, false));
+        json["revision"] = revision.into();
+        edit(&mut json);
+        serde_json::to_string(&json).unwrap()
     }
 
     #[test]
-    fn a_catalogue_that_goes_back_is_refused_and_a_lost_one_is_remembered() {
-        let dir = std::env::temp_dir().join(format!("sem-catalog-{}", std::process::id()));
+    fn a_rollback_is_refused_and_the_last_good_catalogue_stays() {
+        let dir = scratch("rollback");
+        let mut store = CatalogStore::new(&dir, "u");
+        store.refresh(&revised(5, |_| {})).unwrap();
+        assert!(store.refresh(&revised(4, |_| {})).is_err());
+        assert!(store
+            .refresh(&revised(5, |j| j["recommended"] = Value::Null))
+            .is_err());
+        assert_eq!(store.current.as_ref().unwrap().revision, 5);
+
+        // Read again from disk, the same holds; another source starts over.
+        let mut again = CatalogStore::new(&dir, "u");
+        again.load().unwrap();
+        assert_eq!(again.preferred().unwrap().id, "daas-p256-e4l8-v2");
+        assert!(again.refresh(&revised(4, |_| {})).is_err());
+        let mut elsewhere = CatalogStore::new(&dir, "elsewhere");
+        elsewhere.refresh(&revised(4, |_| {})).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
-        let serve = |raw: String| move |_: &str| Ok(raw.clone().into_bytes());
-        let mut json: Value = serde_json::from_str(OTZARIA).unwrap();
-        json["revision"] = 5.into();
-        let newer = serde_json::to_string(&json).unwrap();
-        assert_eq!(load(&dir, "u", serve(newer.clone())).unwrap().revision, 5);
-        let lost = |_: &str| Err(Error::Update("offline".into()));
-        assert_eq!(load(&dir, "u", lost).unwrap().revision, 5);
-        json["revision"] = 4.into();
-        let older = serde_json::to_string(&json).unwrap();
-        assert!(load(&dir, "u", serve(older.clone())).is_err());
-        json["revision"] = 5.into();
-        json["recommended"] = Value::Null;
-        assert!(load(&dir, "u", serve(serde_json::to_string(&json).unwrap())).is_err());
-        assert!(load(&dir, "elsewhere", serve(older)).is_ok());
+    }
+
+    #[test]
+    fn a_profile_is_immutable_and_one_per_family() {
+        let dir = scratch("immutable");
+        let mut store = CatalogStore::new(&dir, "u");
+        store.refresh(&revised(1, |_| {})).unwrap();
+        // The same ID with another label.
+        assert!(store
+            .refresh(&revised(2, |j| j["profiles"][0]["label"] = "other".into()))
+            .unwrap_err()
+            .to_string()
+            .contains("immutable"));
+        // A new ID for the same family.
+        assert!(store
+            .refresh(&revised(2, |j| j["profiles"][0]["id"] = "daas-again".into()))
+            .is_err());
+        // A catalogue that drops the profile keeps it in the history.
+        store
+            .refresh(&revised(3, |j| {
+                j["profiles"] = Value::Array(Vec::new());
+                j["recommended"] = Value::Null;
+            }))
+            .unwrap();
+        assert!(store.preferred().is_none());
+        assert!(store.for_family("otzaria/Daas-P256-v1").is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_failed_fetch_keeps_the_last_good_catalogue() {
+        struct Offline;
+        impl HttpClient for Offline {
+            fn send(&self, _: &HttpRequest) -> std::io::Result<crate::http::HttpResponse> {
+                Err(std::io::Error::other("offline"))
+            }
+        }
+        let dir = scratch("offline");
+        CatalogStore::new(&dir, "https://x/c.json")
+            .refresh(&revised(7, |_| {}))
+            .unwrap();
+        let store = refreshed(&dir, "https://x/c.json", &Offline);
+        assert_eq!(store.current.as_ref().unwrap().revision, 7);
+        assert!(refreshed(&scratch("never"), "https://x/c.json", &Offline)
+            .current
+            .is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

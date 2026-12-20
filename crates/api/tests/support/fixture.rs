@@ -1,19 +1,33 @@
-//! A tiny release package and the stub model it was built with (mock embedding only).
+//! A tiny library, the stub model, Otzaria's catalogue naming it, and its vectors released
+//! as the pipeline publishes them on a stand-in GitHub (mock embedding only).
+#![allow(dead_code)]
 
-use otzaria_semantic_search::distribution::assemble::release_with_ivf;
+use super::github::{sha256_hex, Asset, FakeGithub, CATALOG_URL};
+use otzaria_semantic_search::distribution::assemble::{
+    asset_stem, release_with_files, release_with_ivf,
+};
 use otzaria_semantic_search::distribution::builder::{build, BuildRequest};
 use otzaria_semantic_search::distribution::corpus::{
     CorpusIdentity, CorpusLine, CorpusLineRecord, JsonlCorpus,
 };
+use otzaria_semantic_search::distribution::package::PackageKind;
 use otzaria_semantic_search::semantic::chunker::ChunkerConfig;
 use otzaria_semantic_search::semantic::embedding::mock;
 use otzaria_semantic_search::semantic::ivf::fixture::index_of_segment;
+use otzaria_semantic_search::semantic::ivf::layout::IvfLayout;
 use otzaria_semantic_search::semantic::model_package::validate_model;
 use otzaria_semantic_search::semantic::oxv::reader::Segment;
+use otzaria_semantic_search::semantic::segment_set::ReleaseManifest;
 use otzaria_semantic_search::semantic::versioning::{ModelIdentity, ModelPackage, TextIdentity};
+use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 
 pub const LIBRARY_VERSION: u32 = 30;
+/// The profile's `vectorReleasePrefix`.
+pub const PREFIX: &str = "vectors-test-p64-";
+pub const FAMILY: &str = "otzaria/Test-P64-v1";
+pub const MODEL_BASE: &str =
+    "https://github.com/Otzaria/otzaria-semantic-search/releases/download/model-test";
 
 /// `(book.id, text)` in reading order; a line's index is its place among its book's lines.
 pub const LINES: [(u64, &str); 5] = [
@@ -27,18 +41,73 @@ pub const LINES: [(u64, &str); 5] = [
     (2, "עד סוף האשמורה הראשונה דברי רבי אליעזר"),
 ];
 
-pub struct Fixture {
-    pub model_path: PathBuf,
-    /// `release-v30/`; only some test binaries read it.
-    #[allow(dead_code)]
-    pub package_dir: PathBuf,
-    /// `index.json` offering `package_dir` as the latest base.
-    pub index: PathBuf,
+/// A line v31 adds to book 2.
+pub const ADDED: (u64, &str) = (
+    2,
+    "וחכמים אומרים עד חצות רבן גמליאל אומר עד שיעלה עמוד השחר",
+);
+
+/// Book 3: lines enough that a delta of one line is a small share of a base.
+pub fn filler() -> Vec<(u64, String)> {
+    const WORDS: [&str; 10] = [
+        "אבן", "בית", "גן", "דלת", "הר", "ורד", "זית", "חלון", "טל", "ים",
+    ];
+    (0..60)
+        .map(|n| {
+            let w = |d: usize| WORDS[(n / d) % 10];
+            (
+                3,
+                format!("{} {} {} שדה {} נחל {}", w(1), w(10), w(1), w(10), n),
+            )
+        })
+        .collect()
+}
+
+/// The library of `version`: v30's lines, and from v31 on, [`ADDED`] too.
+pub fn library(version: u32) -> Vec<(u64, String)> {
+    let mut lines: Vec<(u64, String)> = LINES.iter().map(|(b, t)| (*b, t.to_string())).collect();
+    if version > LIBRARY_VERSION {
+        lines.insert(5, (ADDED.0, ADDED.1.to_string()));
+    }
+    lines.extend(filler());
+    lines
+}
+
+pub fn library_tag(version: u32) -> String {
+    format!("v{version}-20261201000000")
+}
+
+pub fn release_tag(version: u32) -> String {
+    format!("{PREFIX}{}", library_tag(version))
+}
+
+pub fn delta_tag(version: u32) -> String {
+    format!("{PREFIX}delta-{}", library_tag(version))
+}
+
+/// The chunking of Otzaria's Daas profile: a recipe the catalogue knows.
+pub fn chunking() -> ChunkerConfig {
+    ChunkerConfig {
+        min_meaningful_chars: 20,
+        context_window_lines: 2,
+        max_chunk_chars: 512,
+        min_embeddable_chars: 5,
+        chunking_version: 3,
+        embedding_text_version: 3,
+        normalization_version: 4,
+        window_chars: 512,
+        window_overlap_chars: 128,
+        max_windows_per_line: 255,
+    }
 }
 
 pub fn model_identity(model_path: &Path) -> ModelIdentity {
+    model_identity_of(FAMILY, model_path)
+}
+
+pub fn model_identity_of(family: &str, model_path: &Path) -> ModelIdentity {
     ModelIdentity {
-        family_id: "api-test-family".to_string(),
+        family_id: family.to_string(),
         tokenizer_checksum: mock::stub_tokenizer_checksum(),
         query_packages: vec![ModelPackage {
             checksum: validate_model(model_path).unwrap().checksum().to_string(),
@@ -47,47 +116,302 @@ pub fn model_identity(model_path: &Path) -> ModelIdentity {
         embedding_dim: 64,
         pooling: "in-graph".to_string(),
         max_tokens: 512,
-        query_max_tokens: None,
-        embedding_text_version: 1,
-        normalization_version: 1,
-        chunking_identity: ChunkerConfig::default().identity(),
+        query_max_tokens: Some(128),
+        embedding_text_version: 3,
+        normalization_version: 4,
+        chunking_identity: chunking().identity(),
     }
 }
 
-/// Writes `model/` (graph, tokenizer, model.json), `release-v30/` (release.json, the IVF
-/// index, the key file and key extras) and `index.json` under `out`.
-pub fn write(out: &Path) -> Fixture {
-    std::fs::create_dir_all(out).unwrap();
-    let model_path = mock::write_stub_onnx_package(&out.join("model"));
+pub struct Fixture {
+    pub out: PathBuf,
+    pub model_path: PathBuf,
+    pub github: FakeGithub,
+    /// The profile's `vectorReleasePrefix`.
+    pub prefix: String,
+}
+
+/// The stub model at `dir/model.onnx` with its `model.json` (family `family`) and `LICENSE`
+/// (`license`); the model's identity.
+pub fn model(dir: &Path, family: &str, license: &str) -> (PathBuf, ModelIdentity) {
+    let graph = mock::write_stub_onnx_package(dir);
+    let identity = model_identity_of(family, &graph);
     std::fs::write(
-        model_path.with_file_name("model.json"),
-        serde_json::to_vec_pretty(&model_identity(&model_path)).unwrap(),
+        graph.with_file_name("model.json"),
+        serde_json::to_string_pretty(&identity).unwrap(),
     )
     .unwrap();
-    let package_dir = release(out, &model_path, LIBRARY_VERSION, &LINES);
-    keys(out, LIBRARY_VERSION, &LINES, None);
-    let index = index(out, LIBRARY_VERSION, &[(None, LIBRARY_VERSION)]);
-    Fixture {
-        model_path,
-        package_dir,
-        index,
+    std::fs::write(graph.with_file_name("LICENSE"), license).unwrap();
+    (graph, identity)
+}
+
+/// The catalogue profile `id` of the model at `graph`, its files served at `base`.
+pub fn profile(id: &str, label: &str, graph: &Path, base: &str, prefix: &str) -> Value {
+    let dir = graph.parent().unwrap();
+    let entry = |name: &str| {
+        let bytes = std::fs::read(dir.join(name)).unwrap();
+        json!({"name": name, "size": bytes.len(), "sha256": sha256_hex(&bytes)})
+    };
+    json!({
+        "id": id,
+        "label": label,
+        "identityJson": std::fs::read_to_string(dir.join("model.json")).unwrap(),
+        "baseUrl": base,
+        "vectorReleasePrefix": prefix,
+        "graph": entry(graph.file_name().unwrap().to_str().unwrap()),
+        "tokenizer": entry("tokenizer.json"),
+        "identity": entry("model.json"),
+        "license": entry("LICENSE"),
+    })
+}
+
+/// Serves `graph`'s files at `base` and a catalogue of `profiles` at [`CATALOG_URL`].
+pub fn serve_model(github: &FakeGithub, graph: &Path, base: &str) {
+    let dir = graph.parent().unwrap();
+    for name in [
+        graph.file_name().unwrap().to_str().unwrap(),
+        "tokenizer.json",
+        "model.json",
+        "LICENSE",
+    ] {
+        github.put(
+            &format!("{base}/{name}"),
+            std::fs::read(dir.join(name)).unwrap(),
+        );
     }
 }
 
-/// A base release of `lines` for `version`, at `out/release-v<version>`.
-pub fn release(out: &Path, model_path: &Path, version: u32, lines: &[(u64, &str)]) -> PathBuf {
-    release_as(out, model_path, model_identity(model_path), version, lines)
+pub fn serve_catalogue(github: &FakeGithub, revision: u64, recommended: &str, profiles: &[Value]) {
+    let catalogue = json!({
+        "schemaVersion": 1,
+        "revision": revision,
+        "recommended": recommended,
+        "profiles": profiles,
+    });
+    github.put(CATALOG_URL, catalogue.to_string().into_bytes());
 }
 
-/// [`release`], its vectors declaring the family `model`.
-pub fn release_as(
+/// The model, its catalogue, and v30's base released, with v30's library release, under
+/// `out`.
+pub fn write(out: &Path) -> Fixture {
+    std::fs::create_dir_all(out).unwrap();
+    let github = FakeGithub::start();
+    let (model_path, _) = model(&out.join("model"), FAMILY, "A");
+    serve_model(&github, &model_path, MODEL_BASE);
+    serve_catalogue(
+        &github,
+        1,
+        "test-p64",
+        &[profile("test-p64", "Test", &model_path, MODEL_BASE, PREFIX)],
+    );
+    let fixture = Fixture {
+        out: out.to_path_buf(),
+        model_path,
+        github,
+        prefix: PREFIX.to_string(),
+    };
+    fixture.publish_base(LIBRARY_VERSION);
+    fixture
+}
+
+impl Fixture {
+    /// Releases of the model at `model_path` under `prefix`, built in `out`, on the same server.
+    pub fn for_model(&self, out: &Path, model_path: &Path, prefix: &str) -> Fixture {
+        Fixture {
+            out: out.to_path_buf(),
+            model_path: model_path.to_path_buf(),
+            github: self.github.clone(),
+            prefix: prefix.to_string(),
+        }
+    }
+
+    fn identity(&self) -> ModelIdentity {
+        read_json(&self.model_path.with_file_name("model.json"))
+    }
+
+    pub fn release_tag(&self, version: u32) -> String {
+        format!("{}{}", self.prefix, library_tag(version))
+    }
+
+    pub fn delta_tag(&self, version: u32) -> String {
+        format!("{}delta-{}", self.prefix, library_tag(version))
+    }
+
+    /// v`version`'s library release and its vectors base, published as the pipeline does.
+    pub fn publish_base(&self, version: u32) -> ReleaseManifest {
+        let lines = library(version);
+        build_release(
+            &self.out,
+            &self.model_path,
+            self.identity(),
+            version,
+            &lines,
+        );
+        keys(&self.out, version, &lines, None);
+        self.github.publish_library(&library_tag(version));
+        let dir = self.out.join(format!("release-v{version}"));
+        publish(
+            &self.github,
+            &self.release_tag(version),
+            &dir.join("release.json"),
+            &[
+                (
+                    line_keys::FILE_NAME,
+                    self.out.join(format!("keys-v{version}.olk")),
+                ),
+                (
+                    line_keys::extras::FILE_NAME,
+                    self.out.join(format!("keys-v{version}.oka")),
+                ),
+            ],
+            false,
+        )
+    }
+
+    /// The delta from v`from` to v`version` (its base built first, as the pipeline does): the
+    /// lines v`version` adds, indexed on v`from`'s quantizer, with the key file's and extras'
+    /// deltas.
+    pub fn publish_delta(&self, from: u32, version: u32) -> ReleaseManifest {
+        let lines = library(version);
+        if !self.out.join(format!("release-v{version}")).exists() {
+            build_release(
+                &self.out,
+                &self.model_path,
+                self.identity(),
+                version,
+                &lines,
+            );
+        }
+        keys(&self.out, version, &lines, Some(from));
+        let old = library(from);
+        let added: Vec<(u64, String)> =
+            lines.iter().filter(|l| !old.contains(l)).cloned().collect();
+        let dir = self.out.join(format!("delta-v{version}"));
+        build_package(
+            &self.out,
+            &dir,
+            &self.model_path,
+            self.identity(),
+            version,
+            &added,
+        );
+        let base_dir = self.out.join(format!("release-v{from}"));
+        let base: ReleaseManifest = read_json(&base_dir.join("release.json"));
+        let base_layout =
+            IvfLayout::open(&base_dir.join(format!("{}.ivf.faiss", base.segment_id))).unwrap();
+        let segment = Segment::open(&dir.join("segment.oxv")).unwrap();
+        let index = dir.join(format!("{}.ivf.faiss", hex(&segment.segment_id())));
+        index_of_segment(&segment, Some(&base_layout), 2, &index).unwrap();
+        let release = dir.join("release.json");
+        release_with_ivf(&release, &index, None, &release).unwrap();
+        let mut manifest: ReleaseManifest = read_json(&release);
+        manifest.kind = PackageKind::Delta;
+        manifest.from_library_version = from;
+        manifest.package_digest = manifest.package().digest();
+        std::fs::write(&release, manifest.to_json()).unwrap();
+        publish(
+            &self.github,
+            &self.delta_tag(version),
+            &release,
+            &[
+                (
+                    line_keys::DELTA_FILE_NAME,
+                    self.out.join(format!("keys-v{version}.kdelta")),
+                ),
+                (
+                    line_keys::extras::DELTA_FILE_NAME,
+                    self.out.join(format!("keys-v{version}.okadelta")),
+                ),
+            ],
+            true,
+        )
+    }
+}
+
+/// The manifest published for v`version`'s base.
+pub fn read_manifest(out: &Path, version: u32) -> ReleaseManifest {
+    let dir = out.join(format!("release-v{version}"));
+    let release: ReleaseManifest = read_json(&dir.join("release.json"));
+    read_json(&dir.join(format!("{}.manifest.json", asset_stem(&release))))
+}
+
+fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> T {
+    serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
+}
+
+/// Publishes the release at `release` (its IVF index beside it) under `tag`: the manifest
+/// listing the compressed index, the index, and `extra` assets; the notes name the manifest's
+/// SHA-256. Returns the manifest.
+pub fn publish(
+    github: &FakeGithub,
+    tag: &str,
+    release: &Path,
+    extra: &[(&str, PathBuf)],
+    prerelease: bool,
+) -> ReleaseManifest {
+    let dir = release.parent().unwrap();
+    let manifest: ReleaseManifest = read_json(release);
+    let stem = asset_stem(&manifest);
+    let index = std::fs::read(dir.join(format!("{}.ivf.faiss", manifest.segment_id))).unwrap();
+    let compressed = dir.join(format!("{stem}.ivf.faiss.zst"));
+    std::fs::write(&compressed, zstd::encode_all(&index[..], 3).unwrap()).unwrap();
+    let manifest_path = dir.join(format!("{stem}.manifest.json"));
+    let (manifest, sha) = release_with_files(
+        release,
+        std::slice::from_ref(&compressed),
+        "zstd",
+        &manifest_path,
+    )
+    .unwrap();
+    let name = |p: &Path| p.file_name().unwrap().to_str().unwrap().to_string();
+    let mut assets = vec![
+        Asset::new(name(&manifest_path), std::fs::read(&manifest_path).unwrap()),
+        Asset::new(name(&compressed), std::fs::read(&compressed).unwrap()),
+    ];
+    for (asset, path) in extra {
+        assets.push(Asset::new(*asset, std::fs::read(path).unwrap()));
+    }
+    github.publish(
+        tag,
+        Some(format!(
+            "Manifest: `{}`, SHA-256 `{sha}`",
+            name(&manifest_path)
+        )),
+        assets,
+        prerelease,
+    );
+    manifest
+}
+
+/// A base release of `lines` for `version`, at `out/release-v<version>`, with its IVF index.
+pub fn build_release(
     out: &Path,
     model_path: &Path,
     model: ModelIdentity,
     version: u32,
-    lines: &[(u64, &str)],
+    lines: &[(u64, String)],
 ) -> PathBuf {
-    let identity_path = out.join(format!("corpus-identity-{version}.json"));
+    let package_dir = out.join(format!("release-v{version}"));
+    build_package(out, &package_dir, model_path, model, version, lines);
+    let segment = Segment::open(&package_dir.join("segment.oxv")).unwrap();
+    let index = package_dir.join(format!("{}.ivf.faiss", hex(&segment.segment_id())));
+    index_of_segment(&segment, None, 2, &index).unwrap();
+    let release = package_dir.join("release.json");
+    release_with_ivf(&release, &index, None, &release).unwrap();
+    package_dir
+}
+
+/// The builder's package of `lines` for `version` at `package_dir`.
+fn build_package(
+    out: &Path,
+    package_dir: &Path,
+    model_path: &Path,
+    model: ModelIdentity,
+    version: u32,
+    lines: &[(u64, String)],
+) {
+    let name = package_dir.file_name().unwrap().to_str().unwrap();
+    let identity_path = out.join(format!("corpus-identity-{name}.json"));
     let identity = CorpusIdentity {
         text: TextIdentity::with_line_text_version(4),
         library_version: version,
@@ -95,7 +419,7 @@ pub fn release_as(
         document_id_scheme_version: 1,
     };
     std::fs::write(&identity_path, serde_json::to_vec(&identity).unwrap()).unwrap();
-    let lines_path = out.join(format!("corpus-lines-{version}.jsonl"));
+    let lines_path = out.join(format!("corpus-lines-{name}.jsonl"));
     let body: String = lines
         .iter()
         .enumerate()
@@ -114,7 +438,7 @@ pub fn release_as(
                     line_hash: 0,
                     content_hash: *book,
                     facets: Vec::new(),
-                    text: text.to_string(),
+                    text: text.clone(),
                 },
             })
             .unwrap()
@@ -123,13 +447,12 @@ pub fn release_as(
         .collect();
     std::fs::write(&lines_path, body).unwrap();
 
-    let package_dir = out.join(format!("release-v{version}"));
     build(
         BuildRequest {
-            output_path: package_dir.clone(),
+            output_path: package_dir.to_path_buf(),
             model_path: model_path.to_path_buf(),
             model,
-            chunking: ChunkerConfig::default(),
+            chunking: chunking(),
             created_at: "2026-12-01T00:00:00Z".to_string(),
             batch_size: 2,
             codec: Default::default(),
@@ -138,13 +461,6 @@ pub fn release_as(
         &JsonlCorpus::load(&identity_path, &lines_path).unwrap(),
     )
     .unwrap();
-    // What devices download: the segment's IVF index, ids its slots' keys.
-    let segment = Segment::open(&package_dir.join("segment.oxv")).unwrap();
-    let index = package_dir.join(format!("{}.ivf.faiss", hex(&segment.segment_id())));
-    index_of_segment(&segment, None, 2, &index).unwrap();
-    let release = package_dir.join("release.json");
-    release_with_ivf(&release, &index, None, &release).unwrap();
-    package_dir
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -153,10 +469,9 @@ fn hex(bytes: &[u8]) -> String {
 
 /// The server's key file for `out/release-v<version>`, built from its segment's records
 /// (`lines` as given to [`release`]) and published against `previous`'s, at
-/// `out/keys-v<version>.olk`, and its key extras at `out/keys-v<version>.oka`; into the
-/// package go the key file and extras themselves (no `previous`), else their deltas from
-/// `previous` go to `out/keys-v<version>.kdelta` and `.okadelta` (see [`index`]).
-pub fn keys(out: &Path, version: u32, lines: &[(u64, &str)], previous: Option<u32>) {
+/// `out/keys-v<version>.olk`, and its key extras at `out/keys-v<version>.oka`; with
+/// `previous`, their deltas from it at `out/keys-v<version>.kdelta` and `.okadelta`.
+pub fn keys(out: &Path, version: u32, lines: &[(u64, String)], previous: Option<u32>) {
     use line_keys::{delta, Extras, KeyFile, KeyFileWriter};
     let dir = out.join(format!("release-v{version}"));
     let segment = Segment::open(&dir.join("segment.oxv")).unwrap();
@@ -191,10 +506,11 @@ pub fn keys(out: &Path, version: u32, lines: &[(u64, &str)], previous: Option<u3
     w.finish().unwrap();
     let published = out.join(format!("keys-v{version}.olk"));
     let fresh_file = KeyFile::open(&fresh).unwrap();
-    let hashes = lines
+    let mut hashes: Vec<(i64, u64)> = lines
         .iter()
         .map(|(book, _)| (*book as i64, 1000 + *book))
         .collect();
+    hashes.dedup();
     let extras = Extras::new(version, Vec::new(), hashes);
     extras
         .write(&out.join(format!("keys-v{version}.oka")))
@@ -202,10 +518,6 @@ pub fn keys(out: &Path, version: u32, lines: &[(u64, &str)], previous: Option<u3
     match previous {
         None => {
             delta::publish(None, &fresh_file, &published).unwrap();
-            std::fs::copy(&published, dir.join(line_keys::FILE_NAME)).unwrap();
-            extras
-                .write(&dir.join(line_keys::extras::FILE_NAME))
-                .unwrap();
         }
         Some(previous) => {
             let old = KeyFile::open(&out.join(format!("keys-v{previous}.olk"))).unwrap();
@@ -219,40 +531,7 @@ pub fn keys(out: &Path, version: u32, lines: &[(u64, &str)], previous: Option<u3
                 &out.join(format!("keys-v{version}.okadelta")),
             )
             .unwrap();
-            for name in [line_keys::FILE_NAME, line_keys::extras::FILE_NAME] {
-                let _ = std::fs::remove_file(dir.join(name));
-            }
         }
     }
     std::fs::remove_file(fresh).unwrap();
-}
-
-/// `out/index.json` through the server's writer: each `(from, to)` names `out/release-v<to>`.
-/// The builder makes bases only, so a delta here is that base's vectors with the key delta
-/// and key extras delta [`keys`] left beside it; the engine installs a base's vectors alike.
-pub fn index(out: &Path, latest: u32, packages: &[(Option<u32>, u32)]) -> PathBuf {
-    use seforim_semantic::release_index;
-    let packages = packages
-        .iter()
-        .map(|&(from, to)| {
-            let dir = format!("release-v{to}");
-            let mut package = release_index::package(&out.join(&dir), &format!("{dir}/"))
-                .unwrap()
-                .unwrap();
-            if from.is_some() {
-                let delta = format!("keys-v{to}.kdelta");
-                package.from = from;
-                package.keys = Some(release_index::index_file(&out.join(&delta), delta).unwrap());
-                let extras = format!("keys-v{to}.okadelta");
-                package.key_extras =
-                    Some(release_index::index_file(&out.join(&extras), extras).unwrap());
-            }
-            package
-        })
-        .collect();
-    let index = release_index::index(packages).unwrap();
-    assert_eq!(index.latest, latest);
-    let path = out.join("index.json");
-    release_index::write(&index, &path).unwrap();
-    path
 }

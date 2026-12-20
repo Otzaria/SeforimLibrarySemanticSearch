@@ -1,9 +1,0 @@
-[package]
-name = "release-index"
-version = "0.0.0"
-edition = "2021"
-publish = false
-description = "The server's release index: every package directory hashed, checked and listed for the engine's updater."
-
-[dependencies]
-seforim-semantic = { path = "../../crates/api" }

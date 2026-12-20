@@ -10,8 +10,7 @@
 use line_keys::{DirectorySource, KeyFileResolver};
 use otzaria_semantic_search::cancellation::CancellationToken;
 use otzaria_semantic_search::semantic::resolve::{
-    BookSet, CandidateResolver, NoResolver, ResolveError, ResolvedLine, SelectedSlot, SlotRef,
-    VectorHit,
+    BookSet, CandidateResolver, ResolveError, ResolvedLine, SelectedSlot, SlotRef, VectorHit,
 };
 use otzaria_semantic_search::semantic::types::SearchFilters;
 use std::collections::HashMap;
@@ -34,8 +33,8 @@ pub fn extras_path(vectors_dir: &Path, library_version: u32) -> PathBuf {
 }
 
 /// The resolver of generation `generation` of the set at `vectors_dir`: over the directory
-/// `source` opened when the engine opened that generation; without one, the engine's
-/// `NoResolver`, whose hits resolve to nothing.
+/// `source` opened when the engine opened that generation; `None` without one, for want of
+/// the key file of its library version.
 ///
 /// Its `ResolvedLine`s name the book as `id:<book.id>` and the line by `segment` =
 /// `lineIndex`; `line_id` only has to be unique within a book (the coordinator merges on
@@ -44,11 +43,12 @@ pub fn resolver_for(
     source: &DirectorySource,
     vectors_dir: &Path,
     generation: u64,
-) -> Arc<dyn CandidateResolver> {
-    match source.cached(&vectors_dir.join(format!("gen-{generation:06}"))) {
-        Some(directory) => Arc::new(KeyFileResolver::new(directory, generation)),
-        None => Arc::new(NoResolver),
-    }
+) -> Option<Arc<dyn CandidateResolver>> {
+    source
+        .cached(&vectors_dir.join(format!("gen-{generation:06}")))
+        .map(|directory| {
+            Arc::new(KeyFileResolver::new(directory, generation)) as Arc<dyn CandidateResolver>
+        })
 }
 
 /// The engine's key for a book of the official library.
