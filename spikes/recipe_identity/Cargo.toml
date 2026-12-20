@@ -3,9 +3,11 @@ name = "recipe-identity"
 version = "0.0.0"
 edition = "2021"
 publish = false
-description = "Spike: every window of seforim.db through seforim-text, written as the old plan's records, timed."
+description = "Spike: every window of seforim.db through seforim-text, read by a stand-in host, written as the old plan's records, timed."
 
 [dependencies]
 seforim-text = { path = "../../crates/seforim-text" }
 rayon = "1.10"
 libc = "0.2"
+rusqlite = { version = "0.37", features = ["bundled"] }
+zstd = { version = "0.13", default-features = false }

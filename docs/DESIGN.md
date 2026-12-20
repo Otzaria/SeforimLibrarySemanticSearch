@@ -290,9 +290,9 @@ What changes from the working engine:
       ordinal stays unused.
 
   The new crate `crates/seforim-text` computes it from the decoded rows and note rows the
-  host passes. Its present reader of `seforim.db` (`source.rs`: `rusqlite`, the zstd
-  dictionaries, the row query) moves out of the library into the test harness that plays the
-  host (R10).
+  host passes (`for_each_window(rows, notes, f)`). Its former reader of `seforim.db`
+  (`rusqlite`, the zstd dictionaries, the row and note queries) now sits in the harness that
+  plays the host, `spikes/recipe_identity/src/host.rs` (R10).
 - **Practice.** Freeze the input contract of a published embedding set. A vector is only
   reusable if the exact text it was made from can be rebuilt. The external write-up the user
   passed on found that chunk size mattered little to retrieval, which also argues against
@@ -308,8 +308,10 @@ What changes from the working engine:
   - **Result:** `compare.py`, counts only: **12,725,971 of 12,725,971 windows identical**
     (same position, same window ordinal, same SHA-256). 0 differ, 0 missing, 0 extra. It was
     run twice: once with the whole-book reader, once with the streaming reader. Both
-    readers sat inside the crate; the comparison is to be re-run with the input passed
-    through the API.
+    readers sat inside the crate.
+  - **Input through the API:** the same run with the rows and notes read by `host.rs` and
+    passed to the crate writes a `records.bin` byte-identical (`cmp`) to the in-crate
+    reader's at f817a78: 12,725,971 windows, 12,104,852 distinct keys.
 - **What is kept, and its cost.** Only what the computation reaches, ported verbatim and
   then cut down until rustc reports no dead code:
 
@@ -317,7 +319,7 @@ What changes from the working engine:
   |---|---|---|---|
   | `normalize_text_for_indexing`: HTML strip with the word-breaking and hanging-letter tag rule, presentation-form folding, attached-mark stripping, whitespace collapse | plugin `hebrew_query.rs` | 5,826 | 520 (424) |
   | notes put back in their lines (`rehydrate_row`) | plugin `inline_notes.rs` | 675 | 305 (250) |
-  | the book read: dictionaries, row order, note matching, the BOM and `data:` rules (`read_book_for_indexing_buffered`, `prepare_row`, `strip_data_uris_for_index`, `decode_frame`), now streamed row by row | plugin `line_source.rs` | 3,254 | 273 (235) |
+  | the book read from the host's decoded rows and notes: note matching, the BOM and `data:` rules (`read_book_for_indexing_buffered`, `prepare_row`, `strip_data_uris_for_index`), streamed row by row; row order, dictionaries and `decode_frame` are the host's | plugin `line_source.rs` | 3,254 | 192 (157) |
   | the line split and section rule | plugin `api/search_engine.rs` | 23,000+ | about 10, in `lib.rs` |
   | Daas windows: the three span helpers verbatim, `windows_of` / `anchored_text` specialised to this one recipe | sidecar `chunker.rs` | 2,165 | 229 (199) |
   | Daas cleaning | sidecar `daas_clean.rs` | 123 | 55 (45) |
@@ -591,7 +593,7 @@ What changes from the working engine:
 
 | Folder | What it measures | Run |
 |---|---|---|
-| `spikes/recipe_identity` | today's recipe through `crates/seforim-text`: every window written as the old plan's records, timed; `compare.py` holds them against the old build's plan (counts only); `overlap.py` measures published-vector reuse | `cargo run --release -p recipe-identity -- <seforim.db> [--out r.bin] [--threads N] [--books a,b]`; `python compare.py <plan dir> r.bin`; `python overlap.py <set.oxv> r.bin [old_books.tsv seforim.db]` |
+| `spikes/recipe_identity` | today's recipe through `crates/seforim-text`, `seforim.db` read by a stand-in host (`host.rs`): every window written as the old plan's records, timed; `compare.py` holds them against the old build's plan (counts only); `overlap.py` measures published-vector reuse | `cargo run --release -p recipe-identity -- <seforim.db> [--out r.bin] [--threads N] [--books a,b]`; `python compare.py <plan dir> r.bin`; `python overlap.py <set.oxv> r.bin [old_books.tsv seforim.db]` |
 | `spikes/recipe_closure` | the identifier closure of the old code from given roots (upper bound) | `python closure.py <file.rs> <root>... [--extract out.rs]` |
 | `spikes/keymap` | key-map variants on the real windows: size, build, lookup, RSS | `cargo run --release -p keymap-spike -- build r.bin <dir>`; `... probe <variant> <dir>` |
 | `spikes/keys` | the withdrawn fresh recipe: every window's key from `seforim.db`; whole library, per book, peak RSS; optional SQLite key map | `cargo run --release -- <seforim.db> [--threads N] [--books a,b] [--repeat R] [--sqlite out.db]` |
@@ -600,8 +602,8 @@ What changes from the working engine:
 | `spikes/embed_cost` | model throughput on CPU, tokens per text | `python spike.py <seforim.db> <model dir> [samples] [threads]` (onnxruntime, zstandard, `tokenizers<1`) |
 | `spikes/host_abi` | the C ABI from C# (`[LibraryImport]`) and Dart (`dart:ffi`) | `cargo build --release` in `rust/`; `dotnet run -- <db> <title>`; `dart run abi_check.dart <dylib> <db> <title>` |
 
-Under R10, `recipe_identity` and `host_abi` read `seforim.db` inside library code: both
-are to be redone with a harness that plays the host. The Python scripts are measurement
+Under R10, `host_abi` reads `seforim.db` inside library code: it is to be redone with a
+harness that plays the host, as `recipe_identity` now is. The Python scripts are measurement
 tools, not part of the library.
 
 **Data.**
