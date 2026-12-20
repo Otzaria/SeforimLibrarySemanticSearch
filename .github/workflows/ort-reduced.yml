@@ -72,12 +72,14 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
+        # Each platform with the flags ONNX Runtime's own packaging pipelines use for its
+        # official package (c-api-linux-cpu.yml, win-ci.yml, mac-cpu-packaging-steps.yml,
+        # default_full_aar_build_settings.json), plus the reduced operator set.
         include:
-          # - { name: linux-x64, os: ubuntu-22.04, arch: x64, dir: build/Linux/Release, args: "" }
-          - { name: windows-x64, os: windows-2022, arch: x64, dir: build/Windows/Release, args: "--cmake_generator \"Visual Studio 17 2022\"" }
-          # - { name: macos-arm64, os: macos-15, arch: arm64, dir: build/MacOS/Release, args: "--osx_arch arm64 --apple_deploy_target 14.0" }
-          # - { name: android-arm64, os: ubuntu-24.04, arch: arm64, dir: build/Android/Release, args: "--android --android_abi arm64-v8a --android_api 27 --android_sdk_path $ANDROID_HOME --android_ndk_path $ANDROID_NDK_LATEST_HOME" }
-          # - { name: ios-arm64, os: macos-15, arch: arm64, dir: build/iOS/Release, args: "--ios --use_xcode --apple_sysroot iphoneos --osx_arch arm64 --apple_deploy_target 15.1" }
+          - { name: linux-x64, os: ubuntu-22.04, arch: x64, config: Release, dir: build/Linux/Release, args: "--enable_lto --use_binskim_compliant_compile_flags" }
+          - { name: windows-x64, os: windows-2022, arch: x64, config: RelWithDebInfo, dir: build/Windows/RelWithDebInfo, args: "--enable_lto --disable_rtti --use_binskim_compliant_compile_flags --cmake_generator \"Visual Studio 17 2022\"" }
+          - { name: macos-arm64, os: macos-15, arch: arm64, config: Release, dir: build/MacOS/Release, args: "--use_binskim_compliant_compile_flags --osx_arch arm64 --apple_deploy_target 14.0" }
+          - { name: android-arm64, os: ubuntu-24.04, arch: arm64, config: Release, dir: build/Android/Release, args: "--enable_lto --android --android_abi arm64-v8a --android_api 24 --android_sdk_path $ANDROID_HOME --android_ndk_path $ANDROID_NDK_LATEST_HOME" }
     runs-on: ${{ matrix.os }}
     timeout-minutes: 300
     steps:
@@ -94,7 +96,7 @@ jobs:
         working-directory: ort
         run: |
           pip install -q -r tools/ci_build/requirements/pybind/requirements.txt 2>/dev/null || pip install -q numpy
-          python tools/ci_build/build.py --build_dir "$(dirname ${{ matrix.dir }})" --config Release --build_shared_lib --parallel --skip_tests \
+          python tools/ci_build/build.py --build_dir "$(dirname ${{ matrix.dir }})" --config ${{ matrix.config }} --build_shared_lib --parallel --skip_tests \
             --compile_no_warning_as_error --disable_ml_ops \
             --include_ops_by_config "$GITHUB_WORKSPACE/required_ops.${{ matrix.arch }}.config" \
             --cmake_extra_defines onnxruntime_BUILD_UNIT_TESTS=OFF ${{ matrix.args }}
