@@ -330,18 +330,19 @@ package), `release.json` (the release manifest of
 version's ledger: `ledger-vN.keys`, `pairs-vN.bin` and `ledger-vN.manifest.json`. The ledger also
 records the passage package, and a delta from a warehouse of another package is refused.
 
-**Published files.** After compressing (and splitting) the segment, the manifest that is
-published lists the files, each entry in the shape of the updater's `PatchFileEntry`:
+**Published files.** After compressing (and splitting) the IVF index (below), the manifest that
+is published lists the files, each entry in the shape of the updater's `PatchFileEntry`:
 
 ```sh
 otzaria-semantic-search release-files --release $R/release.json --compression zstd \
-    --files otzaria-vectors-<id8>-v29-v30.oxv.zst --out otzaria-vectors-<id8>-v29-v30.manifest.json
+    --files otzaria-vectors-<id8>-v29-v30.ivf.faiss.zst --out otzaria-vectors-<id8>-v29-v30.manifest.json
 ```
 
 Each entry is `{file, compression, sha256, size, uncompressedSha256, uncompressedSize}`.
-The uncompressed values are the whole segment's, also for one part of a split file. The
-command prints the SHA-256 of the manifest it wrote: that is the value published outside
-it, which an install checks. `files` is not part of the package digest.
+The uncompressed values are the whole index's, also for one part of a split file. The
+command prints the stem the files are named after (`otzaria-vectors-<id8>-v<to>-base`, or
+`-v<from>-v<to>` for a delta) and the SHA-256 of the manifest it wrote: that is the value
+published outside it, which an install checks. `files` is not part of the package digest.
 
 **The IVF index.** What a device downloads and searches, outside the package. Built on the
 server from the warehouse's original vectors, its ids the slots' keys, then named in the

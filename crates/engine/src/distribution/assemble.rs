@@ -881,7 +881,7 @@ pub fn release_with_ivf(
     Ok((manifest, hex(&sha256(json.as_bytes()))))
 }
 
-/// The name a release's segment is published under, before `.oxv.zst`:
+/// The name a release's IVF index is published under, before `.ivf.faiss.zst`:
 /// `otzaria-vectors-<id8>-v<from>-v<to>` for a delta, `otzaria-vectors-<id8>-v<to>-base`
 /// for a base.
 pub fn asset_stem(manifest: &ReleaseManifest) -> String {
