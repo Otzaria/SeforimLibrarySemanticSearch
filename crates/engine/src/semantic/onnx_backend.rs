@@ -63,7 +63,7 @@
 //! ≥ 0.9999999 with the unpadded ones.
 //! A highlight session also drops that per-run cost
 //! ([`EmbeddingDeployment::int8_arithmetic`](crate::semantic::embedding::EmbeddingDeployment::int8_arithmetic)):
-//! an in-memory copy of the graph with `accuracy_level` 4 on every `MatMulNBits`, which
+//! a temporary copy of the graph with `accuracy_level` 4 on every `MatMulNBits`, which
 //! multiplies in int8 against weights packed once at load; cosine ~0.998 to the default.
 //!
 //! # Concurrency
@@ -991,26 +991,16 @@ fn build_session_as(
 fn build_session_with_kernel_policy(
     environment: &Environment,
     graph: &Path,
-    rewritten: Option<&[u8]>,
     intra_threads: usize,
     disable_kleidiai: bool,
 ) -> ort::Result<Session> {
-    let Some(model) = rewritten else {
-        return build_session_as_with_kernel_policy(
-            environment,
-            graph,
-            intra_threads,
-            x86_int8().sets_entry(),
-            disable_kleidiai,
-        );
-    };
-    session_builder(
+    build_session_as_with_kernel_policy(
         environment,
+        graph,
         intra_threads,
         x86_int8().sets_entry(),
         disable_kleidiai,
-    )?
-    .commit_from_memory(model)
+    )
 }
 
 fn build_session_as_with_kernel_policy(
@@ -1020,23 +1010,13 @@ fn build_session_as_with_kernel_policy(
     exact_x86_int8: bool,
     disable_kleidiai: bool,
 ) -> ort::Result<Session> {
-    session_builder(environment, intra_threads, exact_x86_int8, disable_kleidiai)?
-        .commit_from_file(graph)
-}
-
-fn session_builder(
-    environment: &Environment,
-    intra_threads: usize,
-    exact_x86_int8: bool,
-    disable_kleidiai: bool,
-) -> ort::Result<ort::session::builder::SessionBuilder> {
     let builder = Session::builder(environment)?;
     let builder = if disable_kleidiai {
         builder.with_config_entry("mlas.disable_kleidiai", "1")?
     } else {
         builder
     };
-    Ok(builder
+    builder
         .with_optimization_level(GRAPH_OPTIMIZATION)?
         .with_config_entry(X64_QUANT_PRECISION, if exact_x86_int8 { "1" } else { "0" })?
         .with_intra_threads(intra_threads)?
@@ -1046,13 +1026,60 @@ fn session_builder(
         // Sequential execution has no inter-op pool; said explicitly so a changed
         // runtime default cannot start one.
         .with_parallel_execution(false)?
-        .with_inter_threads(1)?)
+        .with_inter_threads(1)?
+        .commit_from_file(graph)
+}
+
+/// A copy of a graph with int8 arithmetic ([`with_int8_arithmetic`]) in the temporary
+/// directory, removed when dropped. Mapped and streamed: with the graph read into the heap,
+/// or its rewrite built there, the process stayed ~420 MB larger (M4, ONNX Runtime 1.28).
+struct Int8Graph(PathBuf);
+
+impl Int8Graph {
+    /// `None` for a graph with nothing to change.
+    fn of(graph: &Path) -> std::io::Result<Option<Self>> {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let model = unsafe { memmap2::Mmap::map(&std::fs::File::open(graph)?)? };
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let copy = Self(
+            std::env::temp_dir().join(format!("otzaria-int8-{}-{n}.onnx", std::process::id())),
+        );
+        let mut out = std::io::BufWriter::new(std::fs::File::create(&copy.0)?);
+        if !write_with_int8_arithmetic(&model, &mut out)? {
+            return Ok(None);
+        }
+        out.into_inner()
+            .map_err(std::io::IntoInnerError::into_error)?
+            .sync_all()?;
+        Ok(Some(copy))
+    }
+}
+
+impl Drop for Int8Graph {
+    fn drop(&mut self) {
+        if let Err(e) = std::fs::remove_file(&self.0) {
+            log::warn!("could not remove {}: {e}", self.0.display());
+        }
+    }
 }
 
 /// `model`, an ONNX `ModelProto`, with `accuracy_level` 4 on every top-level `MatMulNBits`
 /// node that sets none, so that it multiplies in int8 rather than dequantizing its weights
 /// on every run; `None` when there is no such node, or the bytes are not a model.
+#[cfg(test)]
 fn with_int8_arithmetic(model: &[u8]) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    write_with_int8_arithmetic(model, &mut out)
+        .ok()?
+        .then_some(out)
+}
+
+/// [`with_int8_arithmetic`] written to `out`, streamed; `false`, with nothing written, when
+/// there is nothing to change.
+fn write_with_int8_arithmetic(
+    model: &[u8],
+    out: &mut impl std::io::Write,
+) -> std::io::Result<bool> {
     /// A protobuf field: its number, all its bytes, and a length-delimited one's payload.
     type Field<'a> = (u64, &'a [u8], Option<&'a [u8]>);
     fn fields(buf: &[u8]) -> Option<Vec<Field<'_>>> {
@@ -1091,18 +1118,20 @@ fn with_int8_arithmetic(model: &[u8]) -> Option<Vec<u8>> {
         }
         Some(out)
     }
-    fn put(out: &mut Vec<u8>, number: u64, payload: &[u8]) {
-        for mut value in [(number << 3) | 2, payload.len() as u64] {
+    /// A length-delimited field's tag and length.
+    fn header(number: u64, len: usize) -> Vec<u8> {
+        let mut out = Vec::new();
+        for mut value in [(number << 3) | 2, len as u64] {
             while value >= 0x80 {
                 out.push((value as u8) | 0x80);
                 value >>= 7;
             }
             out.push(value as u8);
         }
-        out.extend_from_slice(payload);
+        out
     }
-    // AttributeProto { name: "accuracy_level" (1), i: 4 (3), type: INT (20) }.
-    const ATTRIBUTE: &[u8] = b"\x0a\x0eaccuracy_level\x18\x04\xa0\x01\x02";
+    // NodeProto.attribute (5): AttributeProto { name: "accuracy_level", i: 4, type: INT }.
+    const ATTRIBUTE: &[u8] = b"\x2a\x15\x0a\x0eaccuracy_level\x18\x04\xa0\x01\x02";
     let wants_attribute = |node: &[u8]| -> Option<bool> {
         let parsed = fields(node)?;
         let is_matmul = parsed
@@ -1117,28 +1146,60 @@ fn with_int8_arithmetic(model: &[u8]) -> Option<Vec<u8>> {
         });
         Some(is_matmul && !has_level)
     };
+    let Some(model_fields) = fields(model) else {
+        return Ok(false);
+    };
+    // Each graph field's parts, with the nodes to mark, and its new length.
+    let mut graphs = Vec::new();
     let mut changed = 0;
-    let mut out = Vec::with_capacity(model.len() + 4096);
-    for (number, whole, payload) in fields(model)? {
+    for (index, &(number, _, payload)) in model_fields.iter().enumerate() {
         let Some(graph) = payload.filter(|_| number == 7) else {
-            out.extend_from_slice(whole);
             continue;
         };
-        let mut rewritten = Vec::with_capacity(graph.len() + 4096);
-        for (number, whole, payload) in fields(graph)? {
-            match payload.filter(|_| number == 1) {
-                Some(node) if wants_attribute(node)? => {
-                    let mut node = node.to_vec();
-                    put(&mut node, 5, ATTRIBUTE);
-                    put(&mut rewritten, 1, &node);
+        let Some(graph_fields) = fields(graph) else {
+            return Ok(false);
+        };
+        let (mut len, mut parts) = (0, Vec::new());
+        for (number, whole, payload) in graph_fields {
+            let node = payload.filter(|_| number == 1);
+            match node.map(|node| (node, wants_attribute(node))) {
+                Some((_, None)) => return Ok(false),
+                Some((node, Some(true))) => {
+                    let node_len = node.len() + ATTRIBUTE.len();
+                    len += header(1, node_len).len() + node_len;
+                    parts.push((whole, Some(node)));
                     changed += 1;
                 }
-                _ => rewritten.extend_from_slice(whole),
+                _ => {
+                    len += whole.len();
+                    parts.push((whole, None));
+                }
             }
         }
-        put(&mut out, 7, &rewritten);
+        graphs.push((index, parts, len));
     }
-    (changed > 0).then_some(out)
+    if changed == 0 {
+        return Ok(false);
+    }
+    let mut graphs = graphs.into_iter().peekable();
+    for (index, &(_, whole, _)) in model_fields.iter().enumerate() {
+        let Some((_, parts, len)) = graphs.next_if(|(at, _, _)| *at == index) else {
+            out.write_all(whole)?;
+            continue;
+        };
+        out.write_all(&header(7, len))?;
+        for (whole, node) in parts {
+            match node {
+                Some(node) => {
+                    out.write_all(&header(1, node.len() + ATTRIBUTE.len()))?;
+                    out.write_all(node)?;
+                    out.write_all(ATTRIBUTE)?;
+                }
+                None => out.write_all(whole)?,
+            }
+        }
+    }
+    Ok(true)
 }
 
 /// What a run needs besides the session: which output to fetch. A `RunOptions` with a
@@ -1525,17 +1586,17 @@ impl OnnxBackend {
             path: graph.display().to_string(),
             reason,
         };
-        let rewritten = if deployment.int8_arithmetic {
-            let model = std::fs::read(graph)
-                .map_err(|e| invalid(format!("could not read the graph: {e}")))?;
-            with_int8_arithmetic(&model)
+        let int8_graph = if deployment.int8_arithmetic {
+            Int8Graph::of(graph).map_err(|e| {
+                invalid(format!("could not copy the graph for int8 arithmetic: {e}"))
+            })?
         } else {
             None
         };
+        let session_graph = int8_graph.as_ref().map_or(graph, |copy| copy.0.as_path());
         let first = build_session_with_kernel_policy(
             &environment,
-            graph,
-            rewritten.as_deref(),
+            session_graph,
             tuning.intra_threads,
             disable_kleidiai,
         )
@@ -1552,13 +1613,13 @@ impl OnnxBackend {
         let worker_failed = |e: ort::Error| EmbeddingError::LoadFailed {
             reason: format!("could not prepare an inference session: {e}"),
         };
+        let int8_arithmetic = int8_graph.is_some();
         workers.push(Worker::new(first, &wiring).map_err(worker_failed)?);
         for index in 1..tuning.sessions {
             // The file is evidently valid by now, so a failure here is a resource one.
             let session = build_session_with_kernel_policy(
                 &environment,
-                graph,
-                rewritten.as_deref(),
+                session_graph,
                 tuning.intra_threads,
                 disable_kleidiai,
             )
@@ -1574,6 +1635,7 @@ impl OnnxBackend {
             })?;
             workers.push(Worker::new(session, &wiring).map_err(worker_failed)?);
         }
+        drop(int8_graph);
 
         let truncation = tokenizer_impl
             .get_truncation()
@@ -1597,13 +1659,13 @@ impl OnnxBackend {
             x86_int8: x86_int8(),
             graph: graph.to_path_buf(),
             runtime: runtime_location,
-            run_cost_in_tokens: if rewritten.is_some() {
+            run_cost_in_tokens: if int8_arithmetic {
                 INT8_RUN_COST_IN_TOKENS
             } else {
                 RUN_COST_IN_TOKENS
             },
         };
-        if rewritten.is_some() {
+        if int8_arithmetic {
             log::info!(
                 "Embedding backend '{}': int8 arithmetic in MatMulNBits",
                 Self::ID
