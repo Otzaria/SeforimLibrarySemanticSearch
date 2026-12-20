@@ -180,10 +180,34 @@ a real search for the query (the first three such lines per query), labelled wit
   | **Padded runs, three preselected, words decide (adopted)** | 24.4 | **310 ms** (max 419) | **688 ms** (max 963) |
   | **`highlights_now`, no model** | 0 | **0.2 ms** | **0.4 ms** |
 
-  What is left is the model's arithmetic (~170 MFLOP a token): a whole screen under 100 ms is out of reach on two
-  CPUs with this model. So `highlights_now` returns at once every line settled without it, final (83 of the 175 set
-  lines, 59% of the labelled ones: words decide), and which are pending; `highlights` brings the rest.
-- Rejected: int8 arithmetic (`accuracy_level` 4) runs a clause in 6 ms (M4) / 15 ms (x86) alone, but needs a
-  rewritten graph and moves vectors (cosine 0.997); KleidiAI on makes a padded run 2.6x faster on the M4, but the
-  Pardes policy turns it off in the one session; showing the most-shared-words clause while a line is pending would
-  agree with the model's mark on 62 of the 92 pending set lines, so a third of them would jump.
+  `highlights_now` returns at once every line settled without the model, final (83 of the 175 set lines, 59% of
+  the labelled ones: words decide), and which are pending; `highlights` brings the rest.
+- Q1, the per-run cost removed (2026-12-20): highlights run on a second session of the same int8 graph, loaded on
+  the first call, with `accuracy_level` 4 set on every `MatMulNBits` in an in-memory copy (int8 products against
+  weights packed once; `EmbeddingDeployment::int8_arithmetic`). Calibration unchanged: right 94.3%, abstain 100%,
+  joint 95.4%; vectors at cosine ≥ 0.997 to the default on both machines. Same 17 screens, measured side by side in
+  one process (the M4 under load ~27, so its numbers are high):
+
+  | Clause session | Screen, M4 | Screen, x86 2 CPUs | One pending line (3 clauses), M4 / x86 | Extra RSS, M4 / x86 |
+  |---|---|---|---|---|
+  | The query session (dequantizes per run) | 570 ms | 525 ms | 136 / 121 ms | none |
+  | **int8 arithmetic session (adopted)** | **133 ms** | **300 ms** | **18 / 41 ms** | 320 / 203 MB |
+
+  The x86 "2 CPUs" (`AllowedCPUs=4,5`) are the two threads of one physical core. Also measured, in Python on ORT
+  1.28 (screen means, the M4 under load ~6; float `MatMul` vectors equal the default's, cosine 1.00000):
+
+  | Variant | Screen, M4 | Screen, x86 2 CPUs | Extra RSS, M4 / x86 |
+  |---|---|---|---|
+  | Dequantized once into float `MatMul` (as the 736 MB FP32 release graph would run) | 195 ms | 361 ms | 449 / 510 MB |
+  | The same with KleidiAI on | 63 ms | (ARM only) | 449 MB |
+  | The query graph with KleidiAI on | 132 ms | (ARM only) | 259 MB |
+  | int8 arithmetic | 88–91 ms | 291 ms | 320 / 203 MB |
+
+  int8 arithmetic is the fastest on x86, the weak machine, and the smallest; float `MatMul` with KleidiAI wins on
+  ARM only, at 450 MB. ONNX Runtime has no session option that changes an existing `MatMulNBits` node.
+  What is left is the model's arithmetic (~170 MFLOP a token, ~360 tokens a screen): two x86 threads cannot run a
+  whole screen in tens of ms with this model; a line scrolling into view takes ~40 ms there, and `highlights_now`
+  shows the lines the words settle at once.
+- Rejected: KleidiAI on in the query session (the Pardes policy turns it off there); showing the
+  most-shared-words clause while a line is pending would agree with the model's mark on 62 of the 92 pending set
+  lines, so a third of them would jump.

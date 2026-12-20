@@ -61,6 +61,10 @@
 //! (`MatMulNBits`) that per-run cost is most of a short text's time, so one run for a
 //! screen's clauses is ~7x faster than one per clause, and its vectors measured cosine
 //! ≥ 0.9999999 with the unpadded ones.
+//! A highlight session also drops that per-run cost
+//! ([`EmbeddingDeployment::int8_arithmetic`](crate::semantic::embedding::EmbeddingDeployment::int8_arithmetic)):
+//! an in-memory copy of the graph with `accuracy_level` 4 on every `MatMulNBits`, which
+//! multiplies in int8 against weights packed once at load; cosine ~0.998 to the default.
 //!
 //! # Concurrency
 //!
@@ -987,16 +991,26 @@ fn build_session_as(
 fn build_session_with_kernel_policy(
     environment: &Environment,
     graph: &Path,
+    rewritten: Option<&[u8]>,
     intra_threads: usize,
     disable_kleidiai: bool,
 ) -> ort::Result<Session> {
-    build_session_as_with_kernel_policy(
+    let Some(model) = rewritten else {
+        return build_session_as_with_kernel_policy(
+            environment,
+            graph,
+            intra_threads,
+            x86_int8().sets_entry(),
+            disable_kleidiai,
+        );
+    };
+    session_builder(
         environment,
-        graph,
         intra_threads,
         x86_int8().sets_entry(),
         disable_kleidiai,
-    )
+    )?
+    .commit_from_memory(model)
 }
 
 fn build_session_as_with_kernel_policy(
@@ -1006,13 +1020,23 @@ fn build_session_as_with_kernel_policy(
     exact_x86_int8: bool,
     disable_kleidiai: bool,
 ) -> ort::Result<Session> {
+    session_builder(environment, intra_threads, exact_x86_int8, disable_kleidiai)?
+        .commit_from_file(graph)
+}
+
+fn session_builder(
+    environment: &Environment,
+    intra_threads: usize,
+    exact_x86_int8: bool,
+    disable_kleidiai: bool,
+) -> ort::Result<ort::session::builder::SessionBuilder> {
     let builder = Session::builder(environment)?;
     let builder = if disable_kleidiai {
         builder.with_config_entry("mlas.disable_kleidiai", "1")?
     } else {
         builder
     };
-    builder
+    Ok(builder
         .with_optimization_level(GRAPH_OPTIMIZATION)?
         .with_config_entry(X64_QUANT_PRECISION, if exact_x86_int8 { "1" } else { "0" })?
         .with_intra_threads(intra_threads)?
@@ -1022,8 +1046,99 @@ fn build_session_as_with_kernel_policy(
         // Sequential execution has no inter-op pool; said explicitly so a changed
         // runtime default cannot start one.
         .with_parallel_execution(false)?
-        .with_inter_threads(1)?
-        .commit_from_file(graph)
+        .with_inter_threads(1)?)
+}
+
+/// `model`, an ONNX `ModelProto`, with `accuracy_level` 4 on every top-level `MatMulNBits`
+/// node that sets none, so that it multiplies in int8 rather than dequantizing its weights
+/// on every run; `None` when there is no such node, or the bytes are not a model.
+fn with_int8_arithmetic(model: &[u8]) -> Option<Vec<u8>> {
+    /// A protobuf field: its number, all its bytes, and a length-delimited one's payload.
+    type Field<'a> = (u64, &'a [u8], Option<&'a [u8]>);
+    fn fields(buf: &[u8]) -> Option<Vec<Field<'_>>> {
+        fn varint(buf: &[u8], at: &mut usize) -> Option<u64> {
+            let mut value = 0u64;
+            for shift in (0..64).step_by(7) {
+                let byte = *buf.get(*at)?;
+                *at += 1;
+                value |= u64::from(byte & 0x7f) << shift;
+                if byte & 0x80 == 0 {
+                    return Some(value);
+                }
+            }
+            None
+        }
+        let mut out = Vec::new();
+        let mut at = 0;
+        while at < buf.len() {
+            let start = at;
+            let tag = varint(buf, &mut at)?;
+            let payload = match tag & 7 {
+                0 => varint(buf, &mut at).map(|_| None)?,
+                1 | 5 => {
+                    at += if tag & 7 == 1 { 8 } else { 4 };
+                    None
+                }
+                2 => {
+                    let len = usize::try_from(varint(buf, &mut at)?).ok()?;
+                    let payload = buf.get(at..at.checked_add(len)?)?;
+                    at += len;
+                    Some(payload)
+                }
+                _ => return None,
+            };
+            out.push((tag >> 3, buf.get(start..at)?, payload));
+        }
+        Some(out)
+    }
+    fn put(out: &mut Vec<u8>, number: u64, payload: &[u8]) {
+        for mut value in [(number << 3) | 2, payload.len() as u64] {
+            while value >= 0x80 {
+                out.push((value as u8) | 0x80);
+                value >>= 7;
+            }
+            out.push(value as u8);
+        }
+        out.extend_from_slice(payload);
+    }
+    // AttributeProto { name: "accuracy_level" (1), i: 4 (3), type: INT (20) }.
+    const ATTRIBUTE: &[u8] = b"\x0a\x0eaccuracy_level\x18\x04\xa0\x01\x02";
+    let wants_attribute = |node: &[u8]| -> Option<bool> {
+        let parsed = fields(node)?;
+        let is_matmul = parsed
+            .iter()
+            .any(|&(number, _, payload)| number == 4 && payload == Some(b"MatMulNBits"));
+        let has_level = parsed.iter().any(|&(number, _, payload)| {
+            number == 5
+                && payload.and_then(fields).is_some_and(|a| {
+                    a.iter()
+                        .any(|&(n, _, p)| n == 1 && p == Some(b"accuracy_level"))
+                })
+        });
+        Some(is_matmul && !has_level)
+    };
+    let mut changed = 0;
+    let mut out = Vec::with_capacity(model.len() + 4096);
+    for (number, whole, payload) in fields(model)? {
+        let Some(graph) = payload.filter(|_| number == 7) else {
+            out.extend_from_slice(whole);
+            continue;
+        };
+        let mut rewritten = Vec::with_capacity(graph.len() + 4096);
+        for (number, whole, payload) in fields(graph)? {
+            match payload.filter(|_| number == 1) {
+                Some(node) if wants_attribute(node)? => {
+                    let mut node = node.to_vec();
+                    put(&mut node, 5, ATTRIBUTE);
+                    put(&mut rewritten, 1, &node);
+                    changed += 1;
+                }
+                _ => rewritten.extend_from_slice(whole),
+            }
+        }
+        put(&mut out, 7, &rewritten);
+    }
+    (changed > 0).then_some(out)
 }
 
 /// What a run needs besides the session: which output to fetch. A `RunOptions` with a
@@ -1234,6 +1349,8 @@ pub struct OnnxBackend {
     x86_int8: X86Int8,
     graph: PathBuf,
     runtime: RuntimeLocation,
+    /// What a run costs beyond its padded tokens, in tokens, for `padded_groups`.
+    run_cost_in_tokens: usize,
 }
 
 impl OnnxBackend {
@@ -1319,6 +1436,26 @@ impl OnnxBackend {
         runtime_library: Option<&Path>,
         disable_kleidiai: bool,
     ) -> Result<Self, EmbeddingError> {
+        let deployment = crate::semantic::embedding::EmbeddingDeployment {
+            onnx_runtime: runtime_library.map(Path::to_path_buf),
+            disable_kleidiai,
+            int8_arithmetic: false,
+        };
+        Self::open_for_deployment(graph, tokenizer, max_tokens, pooling, tuning, &deployment)
+    }
+
+    /// Open as `deployment` says: which runtime library, which kernels, and whether
+    /// [`EmbeddingDeployment::int8_arithmetic`](crate::semantic::embedding::EmbeddingDeployment::int8_arithmetic).
+    pub fn open_for_deployment(
+        graph: &Path,
+        tokenizer: &Path,
+        max_tokens: usize,
+        pooling: Pooling,
+        tuning: &OnnxBackendConfig,
+        deployment: &crate::semantic::embedding::EmbeddingDeployment,
+    ) -> Result<Self, EmbeddingError> {
+        let runtime_library = deployment.onnx_runtime.as_deref();
+        let disable_kleidiai = deployment.disable_kleidiai;
         let started = std::time::Instant::now();
 
         if pooling != Pooling::InGraph {
@@ -1388,9 +1525,17 @@ impl OnnxBackend {
             path: graph.display().to_string(),
             reason,
         };
+        let rewritten = if deployment.int8_arithmetic {
+            let model = std::fs::read(graph)
+                .map_err(|e| invalid(format!("could not read the graph: {e}")))?;
+            with_int8_arithmetic(&model)
+        } else {
+            None
+        };
         let first = build_session_with_kernel_policy(
             &environment,
             graph,
+            rewritten.as_deref(),
             tuning.intra_threads,
             disable_kleidiai,
         )
@@ -1413,6 +1558,7 @@ impl OnnxBackend {
             let session = build_session_with_kernel_policy(
                 &environment,
                 graph,
+                rewritten.as_deref(),
                 tuning.intra_threads,
                 disable_kleidiai,
             )
@@ -1451,7 +1597,18 @@ impl OnnxBackend {
             x86_int8: x86_int8(),
             graph: graph.to_path_buf(),
             runtime: runtime_location,
+            run_cost_in_tokens: if rewritten.is_some() {
+                INT8_RUN_COST_IN_TOKENS
+            } else {
+                RUN_COST_IN_TOKENS
+            },
         };
+        if rewritten.is_some() {
+            log::info!(
+                "Embedding backend '{}': int8 arithmetic in MatMulNBits",
+                Self::ID
+            );
+        }
 
         // ── the probe: only running the graph proves it serves this cap ──
         backend.dim = backend.probe_every_session()?;
@@ -1878,7 +2035,7 @@ impl EmbeddingBackend for OnnxBackend {
         let lengths: Vec<usize> = order.iter().map(|&i| sequences[i].len()).collect();
         let mut out = vec![Vec::new(); sequences.len()];
         let mut lease = self.pool.check_out();
-        for group in padded_groups(&lengths) {
+        for group in padded_groups(&lengths, self.run_cost_in_tokens) {
             let rows: Vec<&[u32]> = order[group.clone()]
                 .iter()
                 .map(|&i| sequences[i].as_slice())
@@ -1898,16 +2055,18 @@ impl EmbeddingBackend for OnnxBackend {
 /// graph dequantizes on every run took as long as ~70 tokens of the run itself, on an M4
 /// without KleidiAI (40 ms) and two x86 threads (80 ms) alike.
 const RUN_COST_IN_TOKENS: usize = 70;
+/// The same with int8 arithmetic, where nothing is dequantized: the runs' own overhead.
+const INT8_RUN_COST_IN_TOKENS: usize = 8;
 
 /// `lengths`, ascending, cut into the runs that cost least: each run pads to its longest.
-fn padded_groups(lengths: &[usize]) -> Vec<std::ops::Range<usize>> {
+fn padded_groups(lengths: &[usize], run_cost: usize) -> Vec<std::ops::Range<usize>> {
     // best[j]: the least cost of the first j, from `start[j]` in its last run.
     let mut best = vec![0usize; lengths.len() + 1];
     let mut start = vec![0usize; lengths.len() + 1];
     for end in 1..=lengths.len() {
         (best[end], start[end]) = (0..end)
             .map(|from| {
-                let cost = best[from] + RUN_COST_IN_TOKENS + (end - from) * lengths[end - 1];
+                let cost = best[from] + run_cost + (end - from) * lengths[end - 1];
                 (cost, from)
             })
             .min()
@@ -3276,10 +3435,37 @@ mod tests {
     }
 
     #[test]
+    fn int8_arithmetic_marks_only_matmulnbits_nodes_and_only_once() {
+        fn field(number: u8, payload: &[u8]) -> Vec<u8> {
+            let mut out = vec![(number << 3) | 2, payload.len() as u8];
+            out.extend_from_slice(payload);
+            out
+        }
+        let matmul = [field(1, b"x"), field(4, b"MatMulNBits")].concat();
+        let add = [field(1, b"y"), field(4, b"Add")].concat();
+        let graph = [field(1, &matmul), field(1, &add), field(2, b"g")].concat();
+        let model = [vec![0x08, 0x09], field(7, &graph)].concat();
+        let attribute = b"\x0a\x0eaccuracy_level\x18\x04\xa0\x01\x02";
+        let marked = [matmul.clone(), field(5, attribute)].concat();
+        let expected = [field(1, &marked), field(1, &add), field(2, b"g")].concat();
+        let rewritten = with_int8_arithmetic(&model).expect("one node to mark");
+        assert_eq!(rewritten, [vec![0x08, 0x09], field(7, &expected)].concat());
+        assert_eq!(with_int8_arithmetic(&rewritten), None, "already marked");
+        assert_eq!(
+            with_int8_arithmetic(&[0x08, 0x09, 0x3a, 0x02, 0x0a]),
+            None,
+            "cut short"
+        );
+        let fixture = std::fs::read(fixture("dynamic.onnx")).unwrap();
+        assert_eq!(with_int8_arithmetic(&fixture), None, "no MatMulNBits");
+    }
+
+    #[test]
     fn short_texts_share_a_run_and_a_long_one_runs_alone() {
-        assert!(padded_groups(&[]).is_empty());
-        assert_eq!(padded_groups(&[8, 9, 12, 14]), vec![0..4]);
-        assert_eq!(padded_groups(&[10, 10, 10, 200]), [0..3, 3..4]);
+        assert!(padded_groups(&[], 70).is_empty());
+        assert_eq!(padded_groups(&[8, 9, 12, 14], 70), vec![0..4]);
+        assert_eq!(padded_groups(&[10, 10, 10, 200], 70), [0..3, 3..4]);
+        assert_eq!(padded_groups(&[8, 9, 30, 31], 8), [0..2, 2..4]);
     }
 
     #[test]

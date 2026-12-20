@@ -101,6 +101,7 @@ fn qa491_lazy_fp32_passages_use_the_production_official_index() {
         model: LocalModel::of_family(temp.join("query.int8.onnx"), &model, "int8"),
         deployment: EmbeddingDeployment {
             disable_kleidiai: false,
+            int8_arithmetic: false,
             onnx_runtime: Some(PathBuf::from(
                 std::env::var("OTZARIA_ONNX_RUNTIME").unwrap(),
             )),
@@ -226,6 +227,7 @@ fn qa491_lazy_fp32_passages_use_the_production_official_index() {
         model: LocalModel::of_family(temp.join("document.fp32.onnx"), &model, "fp32"),
         deployment: EmbeddingDeployment {
             disable_kleidiai: false,
+            int8_arithmetic: false,
             onnx_runtime: Some(PathBuf::from(
                 std::env::var("OTZARIA_ONNX_RUNTIME").unwrap(),
             )),

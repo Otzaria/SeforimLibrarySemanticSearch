@@ -271,6 +271,17 @@ impl SemanticSide {
         }
     }
 
+    fn embed_for_highlights(
+        &self,
+        texts: &[&str],
+        cancel: &CancellationToken,
+    ) -> Result<Vec<Vec<f32>>, SemanticSearchError> {
+        match self {
+            Self::SelfBuilt(engine) => engine.embed_passages(texts, cancel),
+            Self::Official(index) => index.embed_for_highlights(texts, cancel),
+        }
+    }
+
     /// Query the foundational books with `share` of `top_k` and append the lines `main`
     /// lacks; the hits that query scanned, 0 when it did not run or failed.
     ///
@@ -852,6 +863,20 @@ impl HybridCoordinator {
             .as_ref()
             .ok_or_else(no_semantic_index)?
             .embed_passages(texts, cancel)
+    }
+
+    /// Each text as [`Self::embed_passages`] embeds it, for comparing with a query within one
+    /// call and never for storing: see [`OfficialSemanticIndex::embed_for_highlights`].
+    pub fn embed_for_highlights(
+        &self,
+        texts: &[&str],
+        cancel: &CancellationToken,
+    ) -> Result<Vec<Vec<f32>>, SemanticSearchError> {
+        let semantic_guard = self.semantic.read().unwrap_or_else(|e| e.into_inner());
+        semantic_guard
+            .as_ref()
+            .ok_or_else(no_semantic_index)?
+            .embed_for_highlights(texts, cancel)
     }
 
     /// Each query's vector as [`Self::embed_query_cached`] gives it, in order: what a host

@@ -480,14 +480,13 @@ fn onnx_backend(config: &EmbeddingConfig, deployment: &EmbeddingDeployment) -> C
     // The table passes no tuning, so the runtime's own knobs come from the environment;
     // typed callers use `OnnxBackend::open`.
     Some(OnnxBackendConfig::from_env_for(config).and_then(|tuning| {
-        OnnxBackend::open_with_kernel_policy(
+        OnnxBackend::open_for_deployment(
             &config.model_path,
             &onnx_tokenizer_path(&config.model_path),
             config.max_tokens,
             config.pooling,
             &tuning,
-            deployment.onnx_runtime.as_deref(),
-            deployment.disable_kleidiai,
+            deployment,
         )
         .map(|backend| Box::new(backend) as Box<dyn EmbeddingBackend>)
     }))

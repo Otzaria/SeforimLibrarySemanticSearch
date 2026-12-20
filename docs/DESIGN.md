@@ -323,16 +323,20 @@ cosine, widened up to three words to take in query words. Changed: `None` when t
 off), both calibrated on 175 labelled Hebrew items (docs/HIGHLIGHT_RESEARCH.md §4); up to three
 clauses per line preselected by the first clause and query-word overlap; a clause sharing two or more
 query words, more than any other, marked without the model (`score: None`); the rest of the call's
-clauses in padded runs, shortest together (`EmbeddingRuntime::embed_padded`, never for stored vectors);
-an LRU of 1,024 results keyed by model, query (and vector) and text. A screen of 10 long lines takes
-~0.3 s on the M4 and ~0.7 s on two x86 CPUs (was 1.5 s and 4.6 s), so `Engine::highlights_now` gives
-in under a millisecond, without the model, every line it settles and the indices still pending; the
-host shows those as lines scroll in and asks `highlights` for the pending ones. Search returns only
-metadata (book, line, window, score), so a host renders a window of results: it reads the text and asks
-for highlights only for the lines on screen (a page of 30 long lines costs ~1.1 s of model time on the
-M4, a screen of 10 ~0.36 s). For a long line, `window_span(text, window)` gives the UTF-16 span of the
-hit's window in the line as shown, cut as the recipe cuts it (`seforim_text::window_chars`, points and
-accents not counted), so the host shows and highlights that part alone.
+clauses in padded runs, shortest together (`EmbeddingRuntime::embed_padded`, never for stored vectors),
+on a second session of the query graph whose int8 layers multiply in int8 (`accuracy_level` 4, set in a
+temporary copy of the graph file) instead of dequantizing every weight per run. The first highlight call
+that finds it absent starts its load in the background and the query session serves until it is in; it
+is dropped after two minutes without a call (+250–350 MB while loaded; glibc's freed pages handed back
+with `malloc_trim`). An LRU of 1,024 results keyed by model, query (and vector) and text. A screen of 10
+long lines takes ~0.15 s on the M4 and ~0.3 s on two x86 CPUs on that session (~0.3 s and ~0.7 s on the
+query session; was 1.5 s and 4.6 s), so `Engine::highlights_now` gives in under a millisecond, without
+the model, every line it settles and the indices still pending; the host shows those as lines scroll in
+and asks `highlights` for the pending ones. Search returns only metadata (book, line, window, score), so
+a host renders a window of results: it reads the text and asks for highlights only for the lines on
+screen. For a long line, `window_span(text, window)` gives the UTF-16 span of the hit's window in the
+line as shown, cut as the recipe cuts it (`seforim_text::window_chars`, points and accents not counted),
+so the host shows and highlights that part alone.
 
 ## S5. Kept as it is
 

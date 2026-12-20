@@ -216,6 +216,41 @@ fn verify_passage_membership(
     Ok(())
 }
 
+/// A second session of the query graph for highlights, loaded on the first: int8
+/// arithmetic, so that a run does not dequantize every weight
+/// ([`EmbeddingDeployment::int8_arithmetic`]); never for a stored vector.
+struct LazyHighlightRuntime {
+    config: EmbeddingConfig,
+    deployment: EmbeddingDeployment,
+    /// The query runtime's package, which this one must load too.
+    checksum: String,
+    runtime: Mutex<Option<EmbeddingRuntime>>,
+}
+
+impl LazyHighlightRuntime {
+    fn embed(
+        &self,
+        texts: &[&str],
+        cancel: &CancellationToken,
+    ) -> Result<Vec<Vec<f32>>, SemanticSearchError> {
+        let mut loaded = self.runtime.lock().unwrap_or_else(PoisonError::into_inner);
+        cancel.checkpoint()?;
+        if loaded.is_none() {
+            let mut runtime =
+                EmbeddingRuntime::with_deployment(self.config.clone(), self.deployment.clone());
+            runtime.load()?;
+            if runtime.model_checksum() != Some(self.checksum.as_str()) {
+                return Err(SemanticSearchError::Config(
+                    "the query package changed after it was opened".to_string(),
+                ));
+            }
+            *loaded = Some(runtime);
+        }
+        cancel.checkpoint()?;
+        Ok(loaded.as_ref().expect("loaded above").embed_padded(texts)?)
+    }
+}
+
 struct LazyPassageRuntime {
     config: EmbeddingConfig,
     deployment: EmbeddingDeployment,
@@ -385,6 +420,8 @@ pub struct OfficialSemanticIndex {
     catalogs: Option<Arc<dyn KeyCatalogSource>>,
     runtime: EmbeddingRuntime,
     passage: Option<LazyPassageRuntime>,
+    /// Where the query graph embeds passages too; see [`Self::embed_for_highlights`].
+    highlight: Option<LazyHighlightRuntime>,
     /// The text normalization the vectors were built under, applied to every query.
     normalization: TextNormalizationRecipe,
     /// The text recipe likewise: under version 2 it marks every query as one, as the
@@ -490,17 +527,19 @@ impl OfficialSemanticIndex {
             verify_passage_membership(set.identity(), package)?;
         }
 
-        let mut runtime = EmbeddingRuntime::with_deployment(
-            EmbeddingConfig {
-                model_path: model.model_path.clone(),
-                embedding_dim: model.embedding_dim,
-                pooling: model.pooling_strategy()?,
-                max_tokens: model.max_tokens,
-                // One query at a time is all this path ever embeds.
-                batch_size: 1,
-            },
-            deployment,
-        );
+        let runtime_config = EmbeddingConfig {
+            model_path: model.model_path.clone(),
+            embedding_dim: model.embedding_dim,
+            pooling: model.pooling_strategy()?,
+            max_tokens: model.max_tokens,
+            // One query at a time is all this path ever embeds.
+            batch_size: 1,
+        };
+        let highlight_deployment = EmbeddingDeployment {
+            int8_arithmetic: true,
+            ..deployment.clone()
+        };
+        let mut runtime = EmbeddingRuntime::with_deployment(runtime_config.clone(), deployment);
         runtime.load()?;
 
         let expected = IndexVersion {
@@ -515,12 +554,22 @@ impl OfficialSemanticIndex {
                 passage.tokenizer_checksum = expected.model.tokenizer_checksum.clone();
                 passage
             });
+        let highlight = match (&passage, runtime.model_checksum()) {
+            (None, Some(checksum)) => Some(LazyHighlightRuntime {
+                config: runtime_config,
+                deployment: highlight_deployment,
+                checksum: checksum.to_string(),
+                runtime: Mutex::new(None),
+            }),
+            _ => None,
+        };
         let book_count = set.book_count();
         let index = Self {
             set,
             catalogs,
             runtime,
             passage,
+            highlight,
             normalization,
             text_recipe,
             expected,
@@ -859,6 +908,32 @@ impl OfficialSemanticIndex {
             Some(passage) => passage.with_runtime(cancel, embed),
             None => embed(&self.runtime),
         }
+    }
+
+    /// Each text as [`Self::embed_passages`] embeds it, for comparing with a query within one
+    /// call (highlights), never for storing: where the query graph embeds passages, by a
+    /// second session of it loaded on the first call, with int8 arithmetic.
+    pub fn embed_for_highlights(
+        &self,
+        texts: &[&str],
+        cancel: &CancellationToken,
+    ) -> Result<Vec<Vec<f32>>, SemanticSearchError> {
+        let Some(highlight) = &self.highlight else {
+            return self.embed_passages(texts, cancel);
+        };
+        if texts.is_empty() {
+            return Ok(Vec::new());
+        }
+        let inputs: Vec<String> = texts
+            .iter()
+            .map(|text| {
+                self.text_recipe
+                    .passage_text(&self.normalization.apply(text))
+                    .into_owned()
+            })
+            .collect();
+        let inputs: Vec<&str> = inputs.iter().map(String::as_str).collect();
+        highlight.embed(&inputs, cancel)
     }
 
     /// Open the generation `CURRENT` names now, if it is not the open one, keeping the
@@ -1419,6 +1494,7 @@ mod tests {
         let index = OfficialSemanticIndex::open(OfficialIndexConfig {
             deployment: EmbeddingDeployment {
                 disable_kleidiai: false,
+                int8_arithmetic: false,
                 onnx_runtime: Some(dir.join("bundled").join("onnxruntime.dll")),
             },
             ..config(&vectors, &model_path, &model, "int8")

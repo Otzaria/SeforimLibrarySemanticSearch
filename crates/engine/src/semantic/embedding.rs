@@ -151,6 +151,11 @@ pub struct EmbeddingDeployment {
     /// KleidiAI per-token kernel changes the embedding function and cannot share
     /// an index with x86. False by default, preserving legacy Meivin semantics.
     pub disable_kleidiai: bool,
+    /// Weights-only int8 layers (`MatMulNBits`) multiply in int8 (`accuracy_level` 4),
+    /// instead of dequantizing every weight on every run: ~3x faster on short texts, at a
+    /// cosine of ~0.998 to the default. Only for vectors compared within one call and
+    /// never stored (highlights); a graph without such layers runs as it is.
+    pub int8_arithmetic: bool,
 }
 
 impl EmbeddingDeployment {

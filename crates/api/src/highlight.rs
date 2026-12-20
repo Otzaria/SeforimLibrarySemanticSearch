@@ -926,7 +926,7 @@ mod tests {
                 .embed(&[&item.query], false, &never)
                 .unwrap()
                 .remove(0);
-            let vectors = engine.embed(&texts, true, &never).unwrap();
+            let vectors = engine.highlight_vectors(&texts).unwrap();
             let wanted: HashSet<String> = tokens(&item.query).into_iter().collect();
             let shared: Vec<usize> = texts
                 .iter()

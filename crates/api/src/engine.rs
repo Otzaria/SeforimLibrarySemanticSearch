@@ -738,8 +738,15 @@ impl Engine {
                     .coordinator
                     .embed_query_cached(&request.query, cancel)?)
             },
-            |texts| Ok(self.coordinator.embed_passages(texts, cancel)?),
+            |texts| Ok(self.coordinator.embed_for_highlights(texts, cancel)?),
         )
+    }
+
+    /// The clause vectors [`Self::highlights`] compares, for its calibration test.
+    #[cfg(test)]
+    pub(crate) fn highlight_vectors(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>> {
+        let cancel = CancellationToken::new();
+        Ok(self.coordinator.embed_for_highlights(texts, &cancel)?)
     }
 
     /// At once, without the model: what [`Self::highlights`] gives for each line that the
