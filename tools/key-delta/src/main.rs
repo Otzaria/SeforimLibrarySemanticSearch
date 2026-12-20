@@ -522,9 +522,26 @@ fn resolve(args: &[String]) -> Result<()> {
             .resolve(&hits, filters.as_ref(), &cancel)
             .map_err(|e| e.to_string())?;
         times.push(t.elapsed().as_secs_f64() * 1e3);
-        let resolved: HashSet<u32> = lines.iter().map(|l| l.hit).collect();
+        // A hit counts as resolved when a returned line holds its text: a line two hits
+        // share is returned once.
+        let mut held: HashSet<u64> = HashSet::new();
+        for l in &lines {
+            let id = line_keys::book_id(&l.file_path).expect("a library book");
+            let b = file.block(file.find(id).expect("in the file"));
+            held.extend(&b.keys[b.windows(l.segment as usize)]);
+            if l.window == ALIAS_WINDOW {
+                held.insert(hits[l.hit as usize].key.column_value());
+            }
+        }
+        let resolved = hits
+            .iter()
+            .enumerate()
+            .filter(|(i, h)| {
+                lines.iter().any(|l| l.hit == *i as u32) || held.contains(&h.key.column_value())
+            })
+            .count();
         hits_total += hits.len();
-        unresolved += hits.len() - resolved.len();
+        unresolved += hits.len() - resolved;
         lines_total += lines.len();
         all.push((hits, lines));
     }

@@ -751,24 +751,58 @@ impl KeyDirectory {
             }
         }
         let codes = self.codes();
-        let mut pairs = Vec::new();
-        for &book in &books {
-            let block = self.keys.block(book as usize);
-            let base = self.bases[book as usize] as usize;
-            for (at, &window) in block.ordinals.iter().enumerate() {
-                let code = codes[base + at];
-                if code == NONE {
-                    continue;
+        let windows: usize = books
+            .iter()
+            .map(|&book| self.keys.books()[book as usize].windows as usize)
+            .sum();
+        let each = |f: &mut dyn FnMut(u32, u8)| {
+            for &book in &books {
+                let block = self.keys.block(book as usize);
+                let base = self.bases[book as usize] as usize;
+                for (at, &window) in block.ordinals.iter().enumerate() {
+                    let code = codes[base + at];
+                    if code != NONE {
+                        let role = if code & ALIAS != 0 {
+                            ALIAS_WINDOW
+                        } else {
+                            window
+                        };
+                        f(code & !ALIAS, role);
+                    }
                 }
-                let role = if code & ALIAS != 0 {
-                    ALIAS_WINDOW
-                } else {
-                    window
-                };
-                pairs.push((code & !ALIAS, role));
             }
-        }
-        let admitted = Arc::new(Admitted::new(pairs));
+        };
+        // Many books: a role per position, gathered in position order; few: their codes,
+        // sorted.
+        let admitted = if windows > self.positions / 32 {
+            let mut held = vec![0u64; self.positions.div_ceil(64)];
+            let mut roles = vec![0u8; self.positions];
+            each(&mut |position, role| {
+                let (word, bit) = (position as usize / 64, 1u64 << (position % 64));
+                let at = &mut roles[position as usize];
+                if held[word] & bit == 0 || role < *at {
+                    *at = role;
+                }
+                held[word] |= bit;
+            });
+            let mut positions = Vec::new();
+            let mut kept = Vec::new();
+            for (word, &bits) in held.iter().enumerate() {
+                let mut bits = bits;
+                while bits != 0 {
+                    let position = word * 64 + bits.trailing_zeros() as usize;
+                    positions.push(position as u32);
+                    kept.push(roles[position]);
+                    bits &= bits - 1;
+                }
+            }
+            Admitted::from_sorted(positions, kept)
+        } else {
+            let mut pairs = Vec::with_capacity(windows);
+            each(&mut |position, role| pairs.push((position, role)));
+            Admitted::new(pairs)
+        };
+        let admitted = Arc::new(admitted);
         let mut cache = self.admitted.lock().unwrap_or_else(PoisonError::into_inner);
         if cache.len() == ADMITTED_CACHE {
             cache.remove(0);

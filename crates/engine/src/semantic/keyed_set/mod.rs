@@ -94,6 +94,21 @@ impl Admitted {
         }
     }
 
+    /// From positions ascending, each once, and their roles.
+    ///
+    /// # Panics
+    ///
+    /// When the two differ in length.
+    pub fn from_sorted(positions: Vec<u32>, roles: Vec<u8>) -> Self {
+        assert_eq!(positions.len(), roles.len(), "a role per position");
+        debug_assert!(positions.windows(2).all(|pair| pair[0] < pair[1]));
+        Self {
+            positions,
+            roles,
+            runs: OnceLock::new(),
+        }
+    }
+
     pub fn positions(&self) -> &[u32] {
         &self.positions
     }
@@ -529,6 +544,24 @@ fn better(a: &Found, b: &Found) -> std::cmp::Ordering {
         .then(a.position.cmp(&b.position))
 }
 
+/// A score with a total order, for a heap.
+#[derive(Clone, Copy, PartialEq)]
+struct OrderedScore(f32);
+
+impl Eq for OrderedScore {}
+
+impl PartialOrd for OrderedScore {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for OrderedScore {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.0.total_cmp(&other.0)
+    }
+}
+
 fn best(mut found: Vec<Found>, k: usize) -> Vec<Found> {
     if found.len() > k {
         found.select_nth_unstable_by(k, better);
@@ -900,29 +933,49 @@ impl KeyedSet {
         cancel: &CancellationToken,
     ) -> Result<Vec<Found>, VectorStoreError> {
         let candidates = (4 * k).max(k + 64);
-        let mut seen = HashSet::new();
-        let mut found = Vec::new();
-        // Newest first: a key a later delta shipped again is served by its newest code.
+        // Every segment's candidates, a key a later delta shipped again served by its
+        // newest code.
+        let mut pool: Vec<(f32, u64, u16)> = Vec::new();
+        let mut newest: std::collections::HashMap<u64, u16> = std::collections::HashMap::new();
         for (seg, segment) in self.segments.iter().enumerate().rev() {
             cancel.check_scan_cancelled()?;
             let index_query = segment.vectors.index_query(query);
             for (key, raw) in segment.search(&index_query, candidates)? {
-                if !seen.insert(key) {
-                    continue;
-                }
-                let Some(window) = catalog.role(key) else {
-                    continue;
-                };
-                found.push(Found {
-                    score: raw - penalties.of(window),
-                    penalty: penalties.of(window),
-                    key,
-                    window,
-                    seg: seg as u16,
-                    // FAISS names no code's place.
-                    position: u32::MAX,
-                });
+                newest.entry(key).or_insert(seg as u16);
+                pool.push((raw, key, seg as u16));
             }
+        }
+        pool.sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+        // Best raw score first: a penalty only lowers a score, so once `k` hits score at
+        // least the next raw score, no later candidate enters, and its role is not asked.
+        let mut kept: std::collections::BinaryHeap<std::cmp::Reverse<OrderedScore>> =
+            std::collections::BinaryHeap::new();
+        let mut found = Vec::new();
+        for (raw, key, seg) in pool {
+            if kept.len() == k && kept.peek().is_some_and(|worst| worst.0 .0 > raw) {
+                break;
+            }
+            if newest.get(&key) != Some(&seg) {
+                continue;
+            }
+            newest.remove(&key);
+            let Some(window) = catalog.role(key) else {
+                continue;
+            };
+            let score = raw - penalties.of(window);
+            kept.push(std::cmp::Reverse(OrderedScore(score)));
+            if kept.len() > k {
+                kept.pop();
+            }
+            found.push(Found {
+                score,
+                penalty: penalties.of(window),
+                key,
+                window,
+                seg,
+                // FAISS names no code's place.
+                position: u32::MAX,
+            });
         }
         Ok(found)
     }
