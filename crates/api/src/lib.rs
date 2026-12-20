@@ -7,8 +7,8 @@
 
 mod engine;
 mod error;
-pub mod release_index;
 mod highlight;
+pub mod release_index;
 pub mod resolver;
 pub mod update;
 
