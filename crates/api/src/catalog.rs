@@ -1,7 +1,8 @@
 //! Otzaria's model catalogue, ported from the app (`semantic_model_catalog.dart`,
 //! `semantic_catalog_store.dart`, the catalogue part of `semantic_search_repository.dart`):
 //! which model family is current, and where each family's model files are. The catalogue's
-//! location is the host's input, as the release index's is.
+//! location is the host's input, as the release index's is; finding the family's vectors from
+//! its `vectorReleasePrefix` is not ported (the host passes the index).
 //!
 //! The current model is the `recommended` profile; with none, the installed vectors' family
 //! stays. A catalogue older than the last one read from the same URL, or the same revision
@@ -47,9 +48,6 @@ pub struct CatalogProfile {
     pub identity_json: String,
     pub base_url: String,
     pub vector_release_prefix: String,
-    /// The family's release index, absolute or relative to the catalogue; `None` leaves the
-    /// host's.
-    pub vectors_index: Option<String>,
     pub graph: CatalogFile,
     pub tokenizer: CatalogFile,
     pub identity_file: CatalogFile,
@@ -195,11 +193,6 @@ impl CatalogProfile {
                 "the profile {id}'s model is not at a trusted origin"
             )));
         }
-        let vectors_index = match json.get("vectorsIndex") {
-            None | Some(Value::Null) => None,
-            Some(Value::String(url)) => Some(url.clone()),
-            Some(_) => return Err(bad(&format!("the profile {id}'s vectorsIndex"))),
-        };
         let graph = file(json.get("graph"))?;
         let tokenizer = file(json.get("tokenizer"))?;
         let identity_file = file(json.get("identity"))?;
@@ -239,7 +232,6 @@ impl CatalogProfile {
             identity_json: raw.to_string(),
             base_url: base_url.trim_end_matches('/').to_string(),
             vector_release_prefix: prefix.to_string(),
-            vectors_index,
             graph,
             tokenizer,
             identity_file,

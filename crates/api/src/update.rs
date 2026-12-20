@@ -143,8 +143,7 @@ pub struct UpdateRequest {
     pub precision: Option<String>,
     #[serde(default)]
     pub line_text_version: Option<u32>,
-    /// `https://`, `http://` or `file://`: the release index, unless the catalogue's current
-    /// profile names its own.
+    /// The release index: `https://`, `http://` or `file://`.
     pub index_url: String,
     /// Otzaria's model catalogue ([`crate::catalog`]), which says which model is current;
     /// `None` keeps the installed vectors' model family.
@@ -849,17 +848,7 @@ pub fn check_for_updates(
         ),
         None => None,
     };
-    let index_url = match (&profile, &request.catalog_url) {
-        (
-            Some(CatalogProfile {
-                vectors_index: Some(index),
-                ..
-            }),
-            Some(catalog_url),
-        ) => resolve_url(catalog_url, index)?,
-        _ => request.index_url.clone(),
-    };
-    let index_url = index_url.as_str();
+    let index_url = request.index_url.as_str();
     let index = read_index(index_url)?;
     let installed = set_info
         .as_ref()

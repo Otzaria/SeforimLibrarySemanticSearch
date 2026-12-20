@@ -188,9 +188,11 @@ is; it uses the engine only for the resolver ports and the set it plans against.
   profile; with none, the installed family's. A catalogue older than the last one read from the
   same location, or the same revision with other content, is refused; one that cannot be
   fetched leaves the last one read (`<set>/catalog.json`). The model files come from the
-  profile, as in the app. One addition: a profile may name its family's release index
-  (`vectorsIndex`), which replaces the app's release-name lookup (`vectorReleasePrefix` and the
-  GitHub API); without it the host's `index_url` is used. Where the app's contract check names
+  profile, as in the app. The family's vectors come from the host's `index_url`, which must list
+  vectors of the catalogue's current model; the app's own lookup (the release
+  `<vectorReleasePrefix><library tag>` in SeforimLibrary, through its cached release list, the
+  release page, then the API) is not ported yet, since the vector build does not yet publish the
+  release index where that lookup would find it. Where the app's contract check names
   its own literals (known chunking identities, 512/128 tokens), the engine asks its own recipes
   (text and normalization versions it implements, pooling it implements).
 - **A new model family** comes as a full base of a new identity: a delta applies only to a set

@@ -441,8 +441,8 @@ mod with_packages {
     }
 
     /// A profile of Otzaria's catalogue for the model whose graph is `graph`, its files
-    /// beside it (a `LICENSE` among them) and its vectors listed at `index`.
-    fn profile(id: &str, graph: &Path, index: &str) -> serde_json::Value {
+    /// beside it (a `LICENSE` among them).
+    fn profile(id: &str, graph: &Path) -> serde_json::Value {
         let dir = graph.parent().unwrap();
         let entry = |name: &str| {
             let path = dir.join(name);
@@ -459,7 +459,6 @@ mod with_packages {
             "label": id.to_uppercase(),
             "baseUrl": url(dir),
             "vectorReleasePrefix": "vectors-test-",
-            "vectorsIndex": index,
             "identityJson": std::fs::read_to_string(dir.join("model.json")).unwrap(),
             "graph": entry(graph.file_name().unwrap().to_str().unwrap()),
             "tokenizer": entry("tokenizer.json"),
@@ -478,10 +477,10 @@ mod with_packages {
         std::fs::write(path, serde_json::to_vec_pretty(&json).unwrap()).unwrap();
     }
 
-    fn from_catalogue(vectors: &Path, catalogue: &Path) -> UpdateRequest {
+    fn from_catalogue(vectors: &Path, catalogue: &Path, index: String) -> UpdateRequest {
         UpdateRequest {
             catalog_url: Some(url(catalogue)),
-            ..UpdateRequest::new(vectors, "file:///unused/index.json")
+            ..UpdateRequest::new(vectors, index)
         }
     }
 
@@ -497,13 +496,13 @@ mod with_packages {
         std::fs::write(fixture.model_path.with_file_name("LICENSE"), "A").unwrap();
         let index_a = publish(out_a);
         let catalogue_path = scratch.0.join("catalog.json");
-        let a = profile("a", &fixture.model_path, &url(&index_a));
+        let a = profile("a", &fixture.model_path);
         catalogue(&catalogue_path, 1, "a", std::slice::from_ref(&a));
         let vectors = scratch.0.join("vectors");
         let run = |request: UpdateRequest| {
             check_for_updates(&request, &Default::default(), &CancellationToken::new())
         };
-        let outcome = run(from_catalogue(&vectors, &catalogue_path)).unwrap();
+        let outcome = run(from_catalogue(&vectors, &catalogue_path, url(&index_a))).unwrap();
         let model = outcome.model.unwrap();
         assert_eq!(model.label.as_deref(), Some("A"));
         let first = checksum(&fixture.model_path);
@@ -529,16 +528,25 @@ mod with_packages {
         let index_b = publish(&out_b);
         let second = checksum(&graph_b);
 
-        // B's graph as served is not the catalogue's: refused, A stays.
         catalogue(
             &catalogue_path,
             2,
             "b",
-            &[a.clone(), profile("b", &graph_b, &url(&index_b))],
+            &[a.clone(), profile("b", &graph_b)],
         );
+        // The catalogue's current model is B, and the host's index still lists A's vectors.
+        let error = run(from_catalogue(&vectors, &catalogue_path, url(&index_a)))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("current model is api-test-family-b"),
+            "{error}"
+        );
+
+        // B's graph as served is not the catalogue's: refused, A stays.
         let good = std::fs::read(&graph_b).unwrap();
         std::fs::write(&graph_b, b"not the graph").unwrap();
-        let error = run(from_catalogue(&vectors, &catalogue_path))
+        let error = run(from_catalogue(&vectors, &catalogue_path, url(&index_b)))
             .unwrap_err()
             .to_string();
         assert!(error.contains("SHA-256"), "{error}");
@@ -555,9 +563,11 @@ mod with_packages {
 
         // Cancelled while B's base downloads, after B's model is in: A stays.
         let (base, requested, release) = serve(out_b.clone(), "release-v31/segment.oxv");
-        let b_over_http = profile("b", &graph_b, &format!("{base}index.json"));
-        catalogue(&catalogue_path, 3, "b", &[a.clone(), b_over_http]);
-        let update = Engine::check_for_updates(from_catalogue(&vectors, &catalogue_path));
+        let update = Engine::check_for_updates(from_catalogue(
+            &vectors,
+            &catalogue_path,
+            format!("{base}index.json"),
+        ));
         requested
             .recv_timeout(std::time::Duration::from_secs(60))
             .unwrap();
@@ -579,13 +589,8 @@ mod with_packages {
         drop(reopened);
 
         // Through: search answers from A throughout, then B opens.
-        catalogue(
-            &catalogue_path,
-            4,
-            "b",
-            &[a, profile("b", &graph_b, &url(&index_b))],
-        );
-        let update = Engine::check_for_updates(from_catalogue(&vectors, &catalogue_path));
+        let update =
+            Engine::check_for_updates(from_catalogue(&vectors, &catalogue_path, url(&index_b)));
         while update.progress().state == UpdateState::Running {
             assert_eq!(answers(&engine), (1, 2));
         }
@@ -607,13 +612,8 @@ mod with_packages {
         assert_eq!(answers(&engine), (1, 2));
 
         // A catalogue that goes back is refused.
-        catalogue(
-            &catalogue_path,
-            1,
-            "a",
-            &[profile("a", &fixture.model_path, &url(&index_a))],
-        );
-        let error = run(from_catalogue(&vectors, &catalogue_path))
+        catalogue(&catalogue_path, 1, "a", &[a]);
+        let error = run(from_catalogue(&vectors, &catalogue_path, url(&index_b)))
             .unwrap_err()
             .to_string();
         assert!(error.contains("revision went back"), "{error}");
