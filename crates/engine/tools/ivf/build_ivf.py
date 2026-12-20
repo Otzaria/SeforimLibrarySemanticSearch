@@ -3,9 +3,10 @@
 (+ `<id>.ivf.rot` with --rotate).
 
 The index is `IndexIVFScalarQuantizer(IndexFlatIP(d), d, nlist, QT_8bit, METRIC_INNER_PRODUCT)`
-with residual encoding (--no-residual codes the vectors themselves), one entry per slot, id = slot, added in ascending slot order so ids
-ascend inside every inverted list (clients rely on that). Clients map it with
-`IO_FLAG_MMAP_IFC`.
+with residual encoding (--no-residual codes the vectors themselves), one entry per slot, its id the
+slot's key (`ChunkKey::column_value`: the stored key's first 8 bytes, big-endian, as int64), added in
+ascending slot order, so each book's codes lie together inside every inverted list. Clients map it
+with `IO_FLAG_MMAP_IFC`.
 
 --codes picks a smaller code for a segment that keeps its VECTORS: sq4 (QT_4bit, half the
 codes) or pq64 (`IndexIVFPQ`, 64 bytes a vector). Such an index only picks candidates; the
@@ -42,7 +43,7 @@ import numpy as np
 
 FAISS_VERSION = "1.16.1"
 TOOL = "otzaria-ivf-build"
-TOOL_VERSION = 3
+TOOL_VERSION = 4
 
 # OXV layout, from src/semantic/oxv/format.rs.
 MAGIC = b"OXVSEG\r\n"
@@ -573,21 +574,39 @@ def list_ids(faiss, index) -> list[np.ndarray]:
     return out
 
 
-def check_written(faiss, path: Path, n: int, d: int, nlist: int) -> np.ndarray:
-    """Read the file back as a client would and check every slot is there once, ids ascending."""
+def key_ids(keys: np.ndarray) -> np.ndarray:
+    """Each slot's id: its stored key's first 8 bytes, big-endian, as int64 (`column_value`)."""
+    ids = np.ascontiguousarray(keys[:, :8]).view(">u8").ravel().astype(np.uint64).view(np.int64)
+    if np.any(ids == -1):
+        raise BuildError("a key is 0xffffffffffffffff, which FAISS reads as no result")
+    if len(np.unique(ids)) != len(ids):
+        raise BuildError("two slots share a key's first 8 bytes")
+    return ids
+
+
+def check_written(faiss, path: Path, n: int, d: int, nlist: int, ids_of_slots: np.ndarray) -> np.ndarray:
+    """Read the file back as a client would and check every slot's key is there once, each list
+    in slot order."""
     index = faiss.read_index(str(path), faiss.IO_FLAG_MMAP_IFC)
     if index.ntotal != n or index.d != d or index.nlist != nlist or index.nprobe != min(NPROBE, nlist):
         raise BuildError(f"the written index holds {index.ntotal} x {index.d} in {index.nlist} lists, "
                          f"expected {n} x {d} in {nlist}, or its nprobe is not {NPROBE}")
     ids = list_ids(faiss, index)
     sizes = np.array([len(i) for i in ids], np.int64)
-    if any(len(i) > 1 and np.any(np.diff(i) <= 0) for i in ids):
-        raise BuildError("ids do not ascend inside every list")
+    order = np.argsort(ids_of_slots, kind="stable")
+    sorted_ids = ids_of_slots[order]
     every = np.concatenate(ids) if ids else np.empty(0, np.int64)
-    if len(every) != n or (n and (every.min() < 0 or every.max() >= n)):
-        raise BuildError("the index's ids are not the slots")
-    if n and np.any(np.bincount(every, minlength=n) != 1):
+    at = np.searchsorted(sorted_ids, every)
+    if len(every) != n or (n and (np.any(at >= n) or np.any(sorted_ids[np.minimum(at, n - 1)] != every))):
+        raise BuildError("the index's ids are not the slots' keys")
+    slots = order[at]
+    if n and np.any(np.bincount(slots, minlength=n) != 1):
         raise BuildError("a slot is missing from the index or present twice")
+    start = 0
+    for size in sizes:
+        if size > 1 and np.any(np.diff(slots[start:start + size]) <= 0):
+            raise BuildError("a list's codes are not in slot order")
+        start += size
     return sizes
 
 
@@ -625,6 +644,7 @@ def build(args) -> dict:
     t = time.time()
     blocks = segment.verify_crcs(args.threads)
     keys = segment.slot_keys()
+    ids_of_slots = key_ids(keys)
     if args.decode:
         source = DecodedSource(segment)
     else:
@@ -689,7 +709,7 @@ def build(args) -> dict:
             fetch += spent
             if start + args.chunk < n:
                 pending = pool.submit(rows, start + args.chunk)
-            index.add_with_ids(x, np.arange(start, start + len(x), dtype=np.int64))
+            index.add_with_ids(x, ids_of_slots[start:start + len(x)])
             if (start // args.chunk) % 8 == 7:
                 log(f"  added {start + len(x)}/{n} ({time.time() - t:.0f}s)")
     timings["add_s"] = time.time() - t
@@ -708,7 +728,7 @@ def build(args) -> dict:
     by_residual = bool(index.by_residual)
     del index
     t = time.time()
-    sizes = check_written(faiss, partial, n, d, nlist)
+    sizes = check_written(faiss, partial, n, d, nlist, ids_of_slots)
     hashes["index"] = sha256_file(partial)
     timings["check_s"] = time.time() - t
     # The rotation lands first; its CRC refuses it beside any other index.
@@ -741,7 +761,7 @@ def build(args) -> dict:
         else {"stat": value_range[0], "arg": value_range[1]},
         "rotation": None if matrix is None else {"file": out_rot.name, "seed": args.rotate,
                                                  "centroid_crc32": crc},
-        "ids": "slot, ascending within every list",
+        "ids": "slot key (ChunkKey::column_value), in slot order within every list",
         "d": d,
         "nlist": nlist,
         "nprobe": min(NPROBE, nlist),

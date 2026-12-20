@@ -9,14 +9,12 @@
 //!    set stands and shares its codec epoch;
 //! 3. **verify** the segment: its SHA-256 and size, its structure, its header against the
 //!    manifest, every block CRC — a download the host left in `incoming/` flushed and read
-//!    where it lies, any other segment copied to `staging/` first — and, given them, the IVF
-//!    files its manifest names ([`install_package_with_ivf`]) the same way, with the runs
-//!    table built from them and verified; a vectorless segment is refused without them;
+//!    where it lies, any other segment copied to `staging/` first;
 //! 4. **resolve keys**, for a delta: one sequential pass over the older segments' keys marks
 //!    the slots its tombstones and its own slots supersede, and finds where its foreign
 //!    records resolve;
-//! 5. **place** it in `segments/`, and its IVF files beside it — a download is taken only
-//!    now, and given back should anything after it fail;
+//! 5. **place** it in `segments/` — a download is taken only now, and given back should
+//!    anything after it fail;
 //! 6. **write a new generation**, numbered past every one on disk — its `.del` and `.links`
 //!    files and `set.json`;
 //! 7. **flip** — `PREVIOUS` ← the generation the install was built on, the one the set
@@ -31,10 +29,6 @@ use super::files::{
     sync_file, sync_set_dir, write_atomically, write_pointer, Deleted, DerivedFile, Placed,
     Pointer, SetDocument, SetLock, SetSegment, SetStats, CURRENT, INCOMING_DIR, PREVIOUS,
     SEGMENTS_DIR, SET_FILE, SET_FORMAT, SET_FORMAT_VERSION, STAGING_DIR,
-};
-use super::sidecar::{
-    build_checked_runs, check_rotation_given, copy_checked, place_sidecars, IvfInstallReport,
-    StagedIvf,
 };
 use super::{collect_garbage, recover, retry, space, CompactionPolicy, SegmentSet};
 use crate::cancellation::CancellationToken;
@@ -56,7 +50,7 @@ use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 /// `format` of a release manifest.
 pub const RELEASE_FORMAT: &str = "otzaria-vectors-release";
@@ -227,16 +221,6 @@ pub struct InstallSource<'a> {
     pub manifest_json: &'a str,
 }
 
-/// The IVF files a release names beside its segment ([`ReleaseManifest::ivf`]), downloaded
-/// and uncompressed. Inside [`incoming_dir`](super::incoming_dir) they are taken as the
-/// segment is.
-#[derive(Debug, Clone, Copy)]
-pub struct IvfFiles<'a> {
-    pub index: &'a Path,
-    /// For an index built with a rotation, and only for one.
-    pub rotation: Option<&'a Path>,
-}
-
 /// What this installation requires of a release.
 #[derive(Debug, Clone)]
 pub struct InstallExpectation {
@@ -268,8 +252,6 @@ pub struct ApplyReport {
     pub needs_compaction: bool,
     /// The set already stood at or past the release's version; nothing changed.
     pub already_applied: bool,
-    /// The IVF index installed with the segment.
-    pub ivf: Option<IvfInstallReport>,
 }
 
 /// The points an install — or a retirement of `PREVIOUS` — can be cut off at, for the tests
@@ -277,18 +259,10 @@ pub struct ApplyReport {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Step {
     Staged,
-    /// The IVF files are beside the placed segment; no provenance or generation yet.
-    IvfPlaced,
-    /// A compaction's carried index and runs are beside its segment as `.next`, and the
-    /// marker naming them is written — or a retrain's journal; none is renamed into place yet.
-    IvfMarked,
     Moved,
     GenerationWritten,
     PreviousWritten,
     CurrentFlipped,
-    /// A retrain's new indexes are renamed into place beside the segments it kept; its
-    /// journal is not removed yet.
-    RetrainPlaced,
     /// [`retire_previous`](super::retire_previous): `PREVIOUS` removed, nothing collected.
     PreviousRetired,
 }
@@ -305,7 +279,7 @@ thread_local! {
 }
 
 /// Stop here, as a crash would, when a test asked for it; nothing outside a test build.
-pub(super) fn reached(step: Step) -> Result<(), ArtifactError> {
+pub(crate) fn reached(step: Step) -> Result<(), ArtifactError> {
     #[cfg(test)]
     AT_STEP.with(|hook| {
         if let Some(hook) = hook.borrow_mut().as_mut() {
@@ -333,44 +307,10 @@ pub(super) fn reached(step: Step) -> Result<(), ArtifactError> {
 /// stands or is of another codec epoch; [`ArtifactError::PayloadChecksumFailed`] and
 /// [`ArtifactError::ManifestDisagreesWithPayload`] for a segment that is not the one the
 /// manifest describes; [`VectorStoreError::Corrupted`] for one whose bytes are damaged;
-/// [`ArtifactError::InsufficientSpace`]; [`SemanticSearchError::Cancelled`];
-/// [`ArtifactError::PayloadMissing`] for a vectorless segment, which installs only with its
-/// index, through [`install_package_with_ivf`].
+/// [`ArtifactError::InsufficientSpace`]; [`SemanticSearchError::Cancelled`].
 pub fn install_package(
     dir: &Path,
     source: &InstallSource<'_>,
-    expect: &InstallExpectation,
-    cancel: &CancellationToken,
-) -> Result<ApplyReport, SemanticSearchError> {
-    install(dir, source, None, expect, cancel)
-}
-
-/// [`install_package`], and the IVF index its manifest names beside the segment, in one
-/// install: each file is checked against the manifest — and, for a vectorless segment,
-/// against the index its `IVF_BINDING` names — the runs table is built from the index and
-/// the segment and verified, and the new generation is published only once all of it is in
-/// place. A crash or a failure anywhere before the flip leaves the generation that was live.
-///
-/// # Errors
-///
-/// Those of [`install_package`], and [`ArtifactError::MetadataUnusable`] for a release that
-/// names no index; [`ArtifactError::PayloadChecksumFailed`] and
-/// [`ArtifactError::ManifestDisagreesWithPayload`] for files that are not the ones it names,
-/// or an index that does not describe the segment.
-pub fn install_package_with_ivf(
-    dir: &Path,
-    source: &InstallSource<'_>,
-    ivf: &IvfFiles<'_>,
-    expect: &InstallExpectation,
-    cancel: &CancellationToken,
-) -> Result<ApplyReport, SemanticSearchError> {
-    install(dir, source, Some(ivf), expect, cancel)
-}
-
-fn install(
-    dir: &Path,
-    source: &InstallSource<'_>,
-    ivf: Option<&IvfFiles<'_>>,
     expect: &InstallExpectation,
     cancel: &CancellationToken,
 ) -> Result<ApplyReport, SemanticSearchError> {
@@ -397,19 +337,6 @@ fn install(
             }
         })?;
     check_manifest(&manifest, expect)?;
-    if let Some(files) = ivf {
-        let Some(published) = &manifest.ivf else {
-            return Err(ArtifactError::MetadataUnusable {
-                path: source.segment.display().to_string(),
-                reason: format!(
-                    "segment {}'s release publishes no IVF index",
-                    manifest.segment_id
-                ),
-            }
-            .into());
-        };
-        check_rotation_given(&manifest.segment_id, published, files.rotation.is_some())?;
-    }
 
     // The set as `open` sees it — `CURRENT`'s generation, or `PREVIOUS`'s when that one does
     // not open — whenever either pointer is there to read, or to fail to.
@@ -441,7 +368,7 @@ fn install(
     let base = current.as_ref().map(|set| set.pointer().clone());
     let current = current.filter(|_| manifest.kind == PackageKind::Delta);
 
-    // 3. Verify the segment, and the IVF files given. A download the host left in `incoming/`
+    // 3. Verify the segment. A download the host left in `incoming/`
     // is flushed and verified where it lies, and taken only when its segment is placed: an
     // install that does not happen leaves it where it was.
     let staging = dir.join(STAGING_DIR);
@@ -485,12 +412,11 @@ fn install(
         }
         .into());
     }
-    let staged_ivf = {
+    {
         let segment = Segment::open(&staged)?;
         check_header(&manifest, &segment)?;
         segment.verify_blocks(cancel, |_| {})?;
-        stage_ivf(dir, &manifest, &segment, ivf, cancel)?
-    };
+    }
     reached(Step::Staged)?;
 
     // 4. Resolve keys, for a delta, against the set it applies to — the segment read where it
@@ -547,12 +473,7 @@ fn install(
 
     // 6–8: the new generation, the flip, the garbage. Should any of it fail, a download whose
     // segment was placed goes back where the host left it.
-    let mut moved = Vec::new();
     let published = (|| {
-        if let Some(staged) = &staged_ivf {
-            place_sidecars(dir, &manifest.segment_id, staged, &mut moved, cancel)?;
-            reached(Step::IvfPlaced)?;
-        }
         let provenance_path = dir
             .join(SEGMENTS_DIR)
             .join(format!("{}.package.json", manifest.segment_id));
@@ -564,27 +485,15 @@ fn install(
     let document = match published {
         Ok(document) => document,
         Err(error) => {
-            // Only beside a segment placed here: beside one kept, the files are a live
-            // segment's. A copy is garbage; a download goes back where the host left it.
-            if placed != Placed::Kept {
-                let mut downloads: Vec<_> = moved
-                    .into_iter()
-                    .filter(|(from, _)| !from.starts_with(&staging))
-                    .collect();
-                if taking {
-                    downloads.push((
-                        source.segment.to_path_buf(),
-                        dir.join(segment_file(&manifest.segment_id)),
-                    ));
-                }
-                for (back, placed_at) in downloads {
-                    if let Err(error) = retry::rename(&placed_at, &back) {
-                        log::warn!(
-                            "{} could not go back to {}: {error}",
-                            placed_at.display(),
-                            back.display()
-                        );
-                    }
+            // A download whose segment was placed here goes back where the host left it.
+            if placed != Placed::Kept && taking {
+                let placed_at = dir.join(segment_file(&manifest.segment_id));
+                if let Err(error) = retry::rename(&placed_at, source.segment) {
+                    log::warn!(
+                        "{} could not go back to {}: {error}",
+                        placed_at.display(),
+                        source.segment.display()
+                    );
                 }
             }
             return Err(error);
@@ -594,9 +503,6 @@ fn install(
         // The same segment, installed before and still on disk — mapped, perhaps: the staged
         // copy, or the host's download, is not needed.
         let _ = retry::remove_file(&staged);
-    }
-    if let Some(staged) = &staged_ivf {
-        staged.remove_leftovers();
     }
 
     let bytes_on_disk = document.stats.bytes;
@@ -639,17 +545,12 @@ fn install(
         bytes_on_disk,
         needs_compaction: CompactionPolicy::default().wants(&info).is_some(),
         already_applied: false,
-        ivf: staged_ivf.map(|staged| IvfInstallReport {
-            segment_id: manifest.segment_id.clone(),
-            index_bytes: manifest.ivf.as_ref().map_or(0, |ivf| ivf.index.size),
-            runs: staged.runs_count,
-        }),
     })
 }
 
 /// The manifest is well formed, describes itself consistently, and names an identity
 /// this installation accepts.
-fn check_manifest(
+pub(crate) fn check_manifest(
     manifest: &ReleaseManifest,
     expect: &InstallExpectation,
 ) -> Result<(), ArtifactError> {
@@ -736,7 +637,6 @@ fn check_delta_applies(
             bytes_on_disk: info.bytes_on_disk,
             needs_compaction: info.needs_compaction,
             already_applied: true,
-            ivf: None,
         }));
     }
     if manifest.from_library_version != stands {
@@ -1049,71 +949,97 @@ impl NewGeneration {
             created_at: utc_timestamp(std::time::SystemTime::now()),
         };
         let bytes = serde_json::to_vec_pretty(&document).expect("a set serializes");
-        let set_path = path.join(SET_FILE);
-        write_atomically(&set_path, &bytes).map_err(space_or_io(&set_path, bytes.len()))?;
-        // The generation's own entry, and `segments/`'s if this created it: durable before a
-        // pointer names them.
-        sync_set_dir(dir).map_err(io_error(format!("flushing {}", dir.display())))?;
-        reached(Step::GenerationWritten)?;
-
-        let pointer = Pointer {
+        publish_generation(
+            dir,
             generation,
-            set: format!("{}/{SET_FILE}", generation_dir(generation)),
-            set_sha256: sha256_hex(&bytes),
-        };
-        // PREVIOUS: the generation this one was built on, or — when none opened — what
-        // CURRENT names, if it and its generation read. Never CURRENT's bytes as they are: an
-        // unreadable CURRENT would overwrite the one pointer that still opens, and on a
-        // fallback CURRENT names the generation that did not. A pointer whose generation does
-        // not read is no fallback, and in PREVIOUS it would stop every collection. Nor is one
-        // a host of this generation refuses: it would only keep its segments on disk.
-        let usable_fallback = |pointer: &Pointer| {
-            read_generation(dir, pointer)
-                .is_ok_and(|older| falls_back_to(&document.identity, &older.identity))
-        };
-        let previous = match base {
-            Some(base) => Some(base.clone()),
-            None => read_pointer(dir, CURRENT)
-                .ok()
-                .flatten()
-                .filter(|pointer| read_generation(dir, pointer).is_ok()),
-        }
-        .filter(usable_fallback);
-        if let Some(previous) = previous {
-            if read_pointer(dir, PREVIOUS).ok().flatten().as_ref() != Some(&previous) {
-                let bytes = serde_json::to_vec(&previous).expect("a pointer serializes");
-                let path = dir.join(PREVIOUS);
-                write_pointer(dir, PREVIOUS, &bytes).map_err(space_or_io(&path, bytes.len()))?;
-            }
-        }
-        reached(Step::PreviousWritten)?;
-        let bytes = serde_json::to_vec(&pointer).expect("a pointer serializes");
-        let current = dir.join(CURRENT);
-        write_pointer(dir, CURRENT, &bytes).map_err(space_or_io(&current, bytes.len()))?;
-        reached(Step::CurrentFlipped)?;
-        // Only after the durable flip: until then PREVIOUS may be the only fallback.
-        // An unreadable pointer or generation is no fallback either, and would stop every
-        // collection. Treat an empty directory like write_pointer does; never remove its
-        // contents recursively. Cleanup is best effort because CURRENT has already flipped.
-        let discard_previous = match read_pointer(dir, PREVIOUS) {
-            Ok(Some(pointer)) => !usable_fallback(&pointer),
-            Ok(None) => false,
-            Err(_) => true,
-        };
-        if discard_previous {
-            if let Err(error) = super::files::remove_previous(dir) {
-                log::warn!(
-                    "Cleanup of {} is incomplete until the next install: {error}",
-                    dir.join(PREVIOUS).display()
-                );
-                // Do not collect generations before the pointer's removal is durable.
-                return Ok(document);
-            }
-        }
-
-        collect_garbage(dir);
+            &bytes,
+            &document.identity,
+            base,
+            &|dir, pointer| read_generation(dir, pointer).map(|older| older.identity),
+            &collect_garbage,
+        )?;
         Ok(document)
     }
+}
+
+/// Write `bytes` as generation `generation`'s `set.json`, flip the pointers to it, and
+/// collect garbage with `collect`. `base` is the generation it was built on: the one the set
+/// opened at, `CURRENT`'s or, on a fallback, `PREVIOUS`'s; `None` when none opened.
+/// `identity_of` reads the identity a pointer's generation declares, or why it does not
+/// read. The generation's directory exists.
+pub(crate) fn publish_generation(
+    dir: &Path,
+    generation: u64,
+    bytes: &[u8],
+    identity: &IndexVersion,
+    base: Option<&Pointer>,
+    identity_of: &dyn Fn(&Path, &Pointer) -> Result<IndexVersion, String>,
+    collect: &dyn Fn(&Path),
+) -> Result<(), SemanticSearchError> {
+    let path = generation_path(dir, generation);
+    let set_path = path.join(SET_FILE);
+    write_atomically(&set_path, bytes).map_err(space_or_io(&set_path, bytes.len()))?;
+    // The generation's own entry, and `segments/`'s if this created it: durable before a
+    // pointer names them.
+    sync_set_dir(dir).map_err(io_error(format!("flushing {}", dir.display())))?;
+    reached(Step::GenerationWritten)?;
+
+    let pointer = Pointer {
+        generation,
+        set: format!("{}/{SET_FILE}", generation_dir(generation)),
+        set_sha256: sha256_hex(bytes),
+    };
+    // PREVIOUS: the generation this one was built on, or — when none opened — what
+    // CURRENT names, if it and its generation read. Never CURRENT's bytes as they are: an
+    // unreadable CURRENT would overwrite the one pointer that still opens, and on a
+    // fallback CURRENT names the generation that did not. A pointer whose generation does
+    // not read is no fallback, and in PREVIOUS it would stop every collection. Nor is one
+    // a host of this generation refuses: it would only keep its segments on disk.
+    let usable_fallback = |pointer: &Pointer| {
+        identity_of(dir, pointer).is_ok_and(|older| falls_back_to(identity, &older))
+    };
+    let previous = match base {
+        Some(base) => Some(base.clone()),
+        None => read_pointer(dir, CURRENT)
+            .ok()
+            .flatten()
+            .filter(|pointer| identity_of(dir, pointer).is_ok()),
+    }
+    .filter(usable_fallback);
+    if let Some(previous) = previous {
+        if read_pointer(dir, PREVIOUS).ok().flatten().as_ref() != Some(&previous) {
+            let bytes = serde_json::to_vec(&previous).expect("a pointer serializes");
+            let path = dir.join(PREVIOUS);
+            write_pointer(dir, PREVIOUS, &bytes).map_err(space_or_io(&path, bytes.len()))?;
+        }
+    }
+    reached(Step::PreviousWritten)?;
+    let pointer_bytes = serde_json::to_vec(&pointer).expect("a pointer serializes");
+    let current = dir.join(CURRENT);
+    write_pointer(dir, CURRENT, &pointer_bytes)
+        .map_err(space_or_io(&current, pointer_bytes.len()))?;
+    reached(Step::CurrentFlipped)?;
+    // Only after the durable flip: until then PREVIOUS may be the only fallback.
+    // An unreadable pointer or generation is no fallback either, and would stop every
+    // collection. Treat an empty directory like write_pointer does; never remove its
+    // contents recursively. Cleanup is best effort because CURRENT has already flipped.
+    let discard_previous = match read_pointer(dir, PREVIOUS) {
+        Ok(Some(pointer)) => !usable_fallback(&pointer),
+        Ok(None) => false,
+        Err(_) => true,
+    };
+    if discard_previous {
+        if let Err(error) = super::files::remove_previous(dir) {
+            log::warn!(
+                "Cleanup of {} is incomplete until the next install: {error}",
+                dir.join(PREVIOUS).display()
+            );
+            // Do not collect generations before the pointer's removal is durable.
+            return Ok(());
+        }
+    }
+    collect(dir);
+    Ok(())
 }
 
 /// Whether a host that opens a set of `newer` can fall back to one of `older`: the same text
@@ -1147,7 +1073,7 @@ pub(crate) fn falls_back_to(newer: &IndexVersion, older: &IndexVersion) -> bool 
 /// Whether the set takes `path` where it lies: a download the host left in `incoming`,
 /// flushed there. Windows flushes a file only through a handle that can write, so one it
 /// cannot open so is copied, as a file from anywhere is.
-fn takes(incoming: &Path, path: &Path) -> bool {
+pub(crate) fn takes(incoming: &Path, path: &Path) -> bool {
     let in_incoming = path
         .parent()
         .and_then(|parent| parent.canonicalize().ok())
@@ -1166,114 +1092,6 @@ fn takes(incoming: &Path, path: &Path) -> bool {
         }
 }
 
-/// Check the IVF files given for `segment` against its manifest and against it, and build
-/// their runs table in `staging/`: what is to be placed beside it. A vectorless segment is
-/// refused without them, and by a build that searches no index.
-fn stage_ivf(
-    dir: &Path,
-    manifest: &ReleaseManifest,
-    segment: &Segment,
-    files: Option<&IvfFiles<'_>>,
-    cancel: &CancellationToken,
-) -> Result<Option<StagedIvf>, SemanticSearchError> {
-    let id = &manifest.segment_id;
-    let (files, published) = match (files, &manifest.ivf) {
-        (Some(files), Some(published)) => (files, published),
-        _ if segment.ivf_binding().is_some() => {
-            return Err(ArtifactError::PayloadMissing {
-                payload: format!("{id}.ivf.faiss, the IVF index vectorless segment {id} names"),
-            }
-            .into())
-        }
-        _ => return Ok(None),
-    };
-    #[cfg(not(feature = "faiss-ivf"))]
-    if segment.ivf_binding().is_some() {
-        return Err(ArtifactError::InvalidInstallTarget {
-            reason: format!(
-                "segment {id} keeps its vectors in its IVF index, and this build searches none \
-                 (feature faiss-ivf)"
-            ),
-        }
-        .into());
-    }
-    let staging = dir.join(STAGING_DIR);
-    fs::create_dir_all(&staging).map_err(io_error(format!("creating {}", staging.display())))?;
-    let incoming = dir.join(INCOMING_DIR);
-    let staged = |extension: &str| staging.join(format!("{id}.{extension}"));
-    let mut copies = Vec::new();
-    let result = (|| {
-        let mut stage = |from: &Path, to: PathBuf, expected: &ReleaseSegment| {
-            if !takes(&incoming, from) {
-                if let Some(available) = space::available(dir) {
-                    if available < expected.size {
-                        return Err(SemanticSearchError::from(
-                            ArtifactError::InsufficientSpace {
-                                needed: expected.size,
-                                available,
-                            },
-                        ));
-                    }
-                }
-                copies.push(to.clone());
-                copy_checked(from, &to, expected, cancel)?;
-                return Ok(to);
-            }
-            let size = fs::metadata(from)
-                .map_err(io_error(format!("inspecting {}", from.display())))?
-                .len();
-            let name = from.display().to_string();
-            if size != expected.size {
-                return Err(ArtifactError::ManifestDisagreesWithPayload {
-                    reason: format!(
-                        "{name} is {size} bytes, and its manifest declares {}",
-                        expected.size
-                    ),
-                }
-                .into());
-            }
-            let sha256 = hash_file(from, cancel)?;
-            if sha256 != expected.sha256 {
-                return Err(ArtifactError::PayloadChecksumFailed {
-                    payload: name,
-                    expected: expected.sha256.clone(),
-                    actual: sha256,
-                }
-                .into());
-            }
-            Ok(from.to_path_buf())
-        };
-        let index = stage(files.index, staged("ivf.faiss"), &published.index)?;
-        let rotation = match (files.rotation, &published.rotation) {
-            (Some(from), Some(expected)) => Some(stage(from, staged("ivf.rot"), expected)?),
-            _ => None,
-        };
-        let runs = staged("ivf.runs");
-        copies.push(runs.clone());
-        let runs_count = build_checked_runs(
-            segment,
-            id,
-            published,
-            &index,
-            rotation.as_deref(),
-            &runs,
-            cancel,
-        )?;
-        Ok(StagedIvf {
-            index,
-            rotation,
-            runs,
-            runs_count,
-        })
-    })();
-    if result.is_err() {
-        for copy in &copies {
-            let _ = retry::remove_file(copy);
-        }
-    }
-    result.map(Some)
-}
-
 /// Flush a file the host wrote, where it lies, before the set takes it. Unix flushes through
 /// any handle; Windows only through one that can write, which a read-only file refuses.
 fn flush_in_place(path: &Path) -> io::Result<()> {
@@ -1286,7 +1104,7 @@ fn flush_in_place(path: &Path) -> io::Result<()> {
 
 /// Copy `from` to `to` in blocks, hashing as it goes; a full filesystem is
 /// [`ArtifactError::InsufficientSpace`], and the partial copy is removed either way.
-pub(super) fn copy_hashing(
+pub(crate) fn copy_hashing(
     from: &Path,
     to: &Path,
     size: u64,

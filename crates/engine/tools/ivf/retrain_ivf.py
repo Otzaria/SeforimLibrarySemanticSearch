@@ -9,11 +9,13 @@ release moves every code to the list of new centroids without changing a single 
   check     decide, from the indexes' list sizes (and optionally sample queries), whether
             the set needs it
   release   train new centroids with FAISS's IVF k-means on the set's live vectors, keep the
-            SQ ranges, assign every slot of every segment, and write the release
+            SQ ranges, give every window of the key file the list its code goes to, and write
+            the release
 
-The release is small (centroids, and a u16 list per slot); a device moves its codes with it
-(`install_ivf_retrain`). Its `<id>.quantizer.ivf.faiss` stays on the server as the
-`--base-index` of every delta built after it. See tools/ivf/README.md.
+The release is small (centroids, and a u16 list per window of the key file); a device moves
+each code to the list of the first window that uses it (`keyed_set::install_retrain`). Its
+`<id>.quantizer.ivf.faiss` stays on the server as the `--base-index` of every delta built after
+it. See tools/ivf/README.md.
 """
 from __future__ import annotations
 
@@ -43,7 +45,7 @@ BuildError = ivf.BuildError
 log = ivf.log
 
 FORMAT = "otzaria-ivf-retrain"
-FORMAT_VERSION = 1
+FORMAT_VERSION = 2
 TOMBSTONES = 0x0023
 ASSIGN_CHUNK = 1 << 16  # IndexIVF::add_with_ids assigns in blocks of this many vectors
 
@@ -184,15 +186,34 @@ def check_chain(segments) -> None:
             raise BuildError(f"{segment.path} is of another identity, width or codec epoch")
 
 
-def published_header(path: Path) -> tuple[str, int]:
-    """The id and slot count of a segment as published, vectorless or not."""
-    with path.open("rb") as source:
-        header = source.read(ivf.HEADER_LEN)
-    if len(header) < ivf.HEADER_LEN or header[:8] != ivf.MAGIC:
-        raise BuildError(f"{path}: not an OXV segment")
-    if struct.unpack_from("<I", header, ivf.HEADER_CRC_OFFSET)[0] != zlib.crc32(header[:ivf.HEADER_CRC_OFFSET]):
-        raise BuildError(f"{path}: its header CRC does not match")
-    return header[32:48].hex(), struct.unpack_from("<Q", header, 112)[0]
+def read_key_file(path: Path) -> tuple[str, np.ndarray]:
+    """The key file's SHA-256 and every window's key, by ordinal: books in table order."""
+    data = path.read_bytes()
+    if data[:8] != b"OTZKEYS\0" or len(data) < 16 + 64:
+        raise BuildError(f"{path} is not a key file")
+    body, trailer = data[:-32], data[-32:]
+    sha = hashlib.sha256(body).digest()
+    if sha != trailer:
+        raise BuildError(f"{path}: its SHA-256 is not its trailer")
+    table, _lines, windows, books, _version = struct.unpack_from("<QQQII", data, len(data) - 64)
+    keys = np.empty(windows, np.uint64)
+    at = 0
+    for i in range(books):
+        _id, offset, _l, w, _release, _pad = struct.unpack_from("<qQIIII", data, table + 32 * i)
+        keys[at:at + w] = np.frombuffer(data, "<u8", w, offset)
+        at += w
+    if at != windows:
+        raise BuildError(f"{path}: its books do not hold its windows")
+    return sha.hex(), keys
+
+
+def read_extras(path: Path) -> np.ndarray:
+    """The key extras' alias pairs `(short, owner)`, sorted."""
+    data = path.read_bytes()
+    if data[:8] != b"OTZKEXT\0":
+        raise BuildError(f"{path} is not a key extras file")
+    aliases, = struct.unpack_from("<Q", data, 16)
+    return np.frombuffer(data, "<u8", 2 * aliases, 32).reshape(-1, 2)
 
 
 def compressed_size(path: Path) -> tuple[str, int]:
@@ -263,42 +284,49 @@ def release(args) -> dict:
     train_s = time.time() - t
     log(f"trained {nlist} centroids on {sample_size} of {n_live} live vectors in {train_s:.1f}s")
 
-    # Every slot, live or dead: a device's index holds them all. In the blocks
-    # `add_with_ids` assigns, so the lists are the ones a build on these centroids makes.
+    # Every slot's list, in the blocks `add_with_ids` assigns, so a code lands where a build
+    # on these centroids puts it; then each window of the key file takes its code's list: its
+    # key's newest live slot, or a short line's alias owner's.
     t = time.time()
-    assignment = []
+    slot_lists = []
     for i, segment in enumerate(segments):
         lists = np.empty(segment.slot_count, np.int64)
         for start in range(0, segment.slot_count, ASSIGN_CHUNK):
             end = min(start + ASSIGN_CHUNK, segment.slot_count)
             lists[start:end] = quantizer.assign(rows(i, slice(start, end)), 1).ravel()
-        assignment.append(lists)
+        slot_lists.append(lists)
+    keys_sha, window_keys = read_key_file(args.keys)
+    by_key = {}
+    for i, segment in enumerate(segments):
+        ids = ivf.key_ids(np.asarray(segment.slot_keys())).view(np.uint64)
+        for slot in live[i]:
+            by_key[int(ids[slot])] = int(slot_lists[i][slot])
+    owners = {}
+    if args.extras:
+        for short, owner in read_extras(args.extras):
+            owners.setdefault(int(short), int(owner))
+    every = np.zeros(len(window_keys), np.int64)
+    for ordinal, key in enumerate(window_keys.tolist()):
+        own = by_key.get(key)
+        if own is None and key in owners:
+            own = by_key.get(owners[key])
+        if own is not None:
+            every[ordinal] = own
     assign_s = time.time() - t
-    every = np.concatenate(assignment)
-    if every.min() < 0 or every.max() >= nlist:
-        raise BuildError("a slot was assigned to no list")
+    if len(every) and (every.min() < 0 or every.max() >= nlist):
+        raise BuildError("a window was assigned to no list")
 
     # The lists before, when every segment's index lies beside it.
     beside = [path.with_name(path.name.removesuffix(".oxv") + ".ivf.faiss") for path in args.segments]
     old_sizes = None
     if all(path.exists() for path in beside):
         old_sizes = sum(sizes_of(read_index(faiss, path)) for path in beside)
-    new_sizes = np.bincount(every, minlength=nlist)
+    new_sizes = np.bincount(np.concatenate([l[s] for l, s in zip(slot_lists, live)]), minlength=nlist)
 
     centroid_bytes = centroids.astype("<f4").tobytes()
     assign_bytes = every.astype("<u2").tobytes()
-    published = args.published or args.segments
-    if len(published) != len(segments):
-        raise BuildError(f"{len(published)} --published segment(s) for {len(segments)} --segments")
-    entries = []
-    for segment, path in zip(segments, published):
-        segment_id, slots = published_header(path)
-        if slots != segment.slot_count:
-            raise BuildError(f"{path} holds {slots} slots, and {segment.path} {segment.slot_count}")
-        entries.append({"id": segment_id, "sha256": ivf.sha256_file(path), "size": path.stat().st_size,
-                        "slots": segment.slot_count})
     digest = hashlib.sha256()
-    for part in (centroid_bytes, assign_bytes, json.dumps(entries, sort_keys=True).encode()):
+    for part in (centroid_bytes, assign_bytes, keys_sha.encode()):
         digest.update(hashlib.sha256(part).digest())
     rid = digest.hexdigest()[:32]
 
@@ -338,6 +366,8 @@ def release(args) -> dict:
         "retrainId": rid,
         "identityDigest": base.identity_digest,
         "libraryVersion": segments[-1].to_library_version,
+        "keysSha256": keys_sha,
+        "windows": int(len(window_keys)),
         "d": d,
         "nlist": nlist,
         "codes": "sq8",
@@ -349,7 +379,6 @@ def release(args) -> dict:
                       "size": len(centroid_bytes)},
         "assignment": {"file": names["assign.u16"], "sha256": hashlib.sha256(assign_bytes).hexdigest(),
                        "size": len(assign_bytes)},
-        "segments": entries,
         "training": {"faiss_version": faiss.__version__, "seed": args.seed, "train_points": int(sample_size),
                      "live_slots": int(n_live), "vector_source": sources[0].name},
         "lists": {"before": None if old_sizes is None else list_stats(old_sizes), "after": list_stats(new_sizes)},
@@ -359,7 +388,7 @@ def release(args) -> dict:
         "createdAt": args.created_at or time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
     }
     ivf.write_json_atomic(out / names["retrain.json"], manifest)
-    log(f"wrote retrain {rid}: {len(every)} slots, lists max/mean {manifest['lists']['after']['max_over_mean']}, "
+    log(f"wrote retrain {rid}: {len(every)} windows, lists max/mean {manifest['lists']['after']['max_over_mean']}, "
         f"shipped {sum(v['size'] for v in shipped.values())} bytes")
     return manifest
 
@@ -377,9 +406,9 @@ def parse(argv=None):
     rel = commands.add_parser("release", help="train new centroids and write a retrain release")
     rel.add_argument("--segments", type=Path, nargs="+", required=True,
                      help="every segment published since the base, base first")
-    rel.add_argument("--published", type=Path, nargs="+",
-                     help="what devices installed in each segment's place, in the same order: the "
-                          "vectorless segment published for a stripped one (default: --segments)")
+    rel.add_argument("--keys", type=Path, required=True,
+                     help="the key file of the last segment's library version")
+    rel.add_argument("--extras", type=Path, help="its key extras, for short lines' alias owners")
     rel.add_argument("--index", type=Path, required=True,
                      help="the index whose SQ ranges devices hold: the base's, or the last retrain's quantizer")
     source = rel.add_mutually_exclusive_group(required=True)

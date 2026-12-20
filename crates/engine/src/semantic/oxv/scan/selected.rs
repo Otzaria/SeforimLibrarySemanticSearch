@@ -4,24 +4,18 @@ use super::{
 };
 use crate::cancellation::{CancellationToken, SCAN_CHECK_INTERVAL};
 use crate::errors::VectorStoreError;
-use crate::semantic::ivf::vectors::IvfVectors;
 use crate::semantic::oxv::kernel::PreparedQuery;
 use crate::semantic::resolve::{SelectedSlot, VectorHit};
 use std::collections::HashMap;
 
-/// The best of `selected`, each scored as [`SlotRanker`] decides from `indexes` (with the
-/// raw `query`) and `rerank`, and from VECTORS with `prepared` elsewhere.
-#[allow(clippy::too_many_arguments)]
+/// The best of `selected`, each scored from VECTORS with `prepared`.
 pub(crate) fn scan_selected(
     set: &ScanSet<'_>,
-    indexes: &[Option<&IvfVectors>],
-    query: &[f32],
     prepared: &PreparedQuery,
     request: &ScanRequest<'_>,
     selected: &[SelectedSlot],
     penalties: ScanPenalties,
     cancel: &CancellationToken,
-    rerank: bool,
 ) -> Result<Vec<VectorHit>, VectorStoreError> {
     cancel.scan_checkpoint(0)?;
     check_penalties(request, penalties)?;
@@ -29,11 +23,10 @@ pub(crate) fn scan_selected(
         return Ok(Vec::new());
     }
     check_dim(set, prepared)?;
-    let indexes = indexes.iter().copied();
     macro_rules! ranked {
         ($scorer:expr) => {
             select(
-                &SlotRanker::new(set, $scorer, indexes, query, rerank)?,
+                &SlotRanker::exact(set, $scorer),
                 request,
                 selected,
                 penalties,

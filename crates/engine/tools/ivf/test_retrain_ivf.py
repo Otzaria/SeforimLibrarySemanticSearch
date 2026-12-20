@@ -7,6 +7,7 @@ Run with `python -m pytest tools/ivf`; needs numpy and faiss-cpu==1.16.1.
 import hashlib
 import importlib.util
 import json
+import struct
 import sys
 import zlib
 from pathlib import Path
@@ -73,28 +74,48 @@ def check(*argv):
     return retrain.check(retrain.parse(["check", *map(str, argv)]))
 
 
-def release(tmp_path, wh, *segments, out="release"):
-    return retrain.release(retrain.parse([
-        "release", "--segments", *map(str, segments), "--index", str(tmp_path / "base.ivf.faiss"),
-        "--warehouse", str(wh), "--out-dir", str(tmp_path / out), "--created-at", "2026-12-20T00:00:00Z"]))
+def write_key_file(path, version, books):
+    """A key file of `books` — `(book id, [key per line])`, one window a line — as
+    `line_keys::KeyFileWriter` writes one."""
+    body = bytearray(b"OTZKEYS\0" + struct.pack("<II", 1, version))
+    entries, lines_total, windows_total = [], 0, 0
+    for book, keys in books:
+        offset, n = len(body), len(keys)
+        body += np.asarray(keys, "<u8").tobytes()
+        body += np.arange(0, n, 64, dtype="<u4").tobytes()
+        body += bytes([1]) * n + bytes(n)
+        body += bytes(-len(body) % 8)
+        entries.append(struct.pack("<qQIIII", book, offset, n, n, version, 0))
+        lines_total += n
+        windows_total += n
+    table = len(body)
+    body += b"".join(entries)
+    body += struct.pack("<QQQII", table, lines_total, windows_total, len(books), version)
+    path.write_bytes(bytes(body) + hashlib.sha256(bytes(body)).digest())
+    return path
 
 
-def relisted(index_path, quantizer_path, lists, out):
-    """What a device does: every code of `index_path` moved, unchanged, to the list `lists`
-    names for its slot, in an index with the release's centroids."""
-    old = faiss.read_index(str(index_path))
-    new = faiss.read_index(str(quantizer_path))
-    codes = np.empty((old.ntotal, old.code_size), np.uint8)
-    for list_no, ids in enumerate(ivf.list_ids(faiss, old)):
-        if len(ids):
-            codes[ids] = helpers.list_codes(old, list_no).reshape(len(ids), old.code_size)
-    for list_no in range(new.nlist):
-        slots = np.nonzero(lists == list_no)[0].astype(np.int64)
-        moved = np.ascontiguousarray(codes[slots])  # alive through the call
-        if len(slots):
-            new.invlists.add_entries(list_no, len(slots), faiss.swig_ptr(slots), faiss.swig_ptr(moved))
-    new.ntotal = old.ntotal
-    faiss.write_index(new, str(out))
+def window_keys(segments):
+    """Every slot's key of `segments`, as the windows of one book each."""
+    return [(i + 1, ivf.key_ids(ivf.Segment(seg).slot_keys()).view(np.uint64).tolist())
+            for i, seg in enumerate(segments)]
+
+
+def release(tmp_path, wh, *segments, out="release", books=None, extras=None):
+    keys = write_key_file(tmp_path / f"{out}.olk", 2, books or window_keys(segments))
+    argv = ["release", "--segments", *map(str, segments), "--index", str(tmp_path / "base.ivf.faiss"),
+            "--keys", str(keys), "--warehouse", str(wh), "--out-dir", str(tmp_path / out),
+            "--created-at", "2026-12-20T00:00:00Z"]
+    if extras is not None:
+        argv += ["--extras", str(extras)]
+    return retrain.release(retrain.parse(argv))
+
+
+def server_lists(index_path):
+    """Each key's list in an index a server built."""
+    index = faiss.read_index(str(index_path))
+    return {int(key): list_no for list_no, ids in enumerate(ivf.list_ids(faiss, index))
+            for key in ids.view(np.uint64)}
 
 
 # ── the rule ──
@@ -140,7 +161,7 @@ def test_the_rule_refuses_indexes_on_other_centroids(tmp_path):
 # ── the release ──
 
 
-def test_moving_the_codes_reproduces_a_server_build_bit_for_bit(tmp_path):
+def test_each_window_takes_the_list_a_server_build_puts_its_code_in(tmp_path):
     wh, base, delta, _ = indexed(tmp_path)
     manifest = release(tmp_path, wh, base, delta)
     out = tmp_path / "release"
@@ -149,29 +170,41 @@ def test_moving_the_codes_reproduces_a_server_build_bit_for_bit(tmp_path):
     assert len(lists) == 4500 and lists.max() < NLIST
     centroids = np.fromfile(out / manifest["centroids"]["file"], "<f4").reshape(NLIST, D)
     np.testing.assert_array_equal(retrain.centroids_of(faiss, faiss.read_index(str(quantizer))), centroids)
-    offset = 0
-    for name, seg, n in (("base", base, 3000), ("delta", delta, 1500)):
-        server = tmp_path / "server"
-        build("--segment", seg, "--warehouse", wh, "--base-index", quantizer, "--out-dir", server)
-        relisted(tmp_path / f"{name}.ivf.faiss", quantizer, lists[offset:offset + n], tmp_path / f"{name}.moved")
-        assert (tmp_path / f"{name}.moved").read_bytes() == (server / f"{name}.ivf.faiss").read_bytes()
-        offset += n
+    at = 0
+    for seg in (base, delta):
+        build("--segment", seg, "--warehouse", wh, "--base-index", quantizer, "--out-dir", tmp_path / "server")
+        placed = server_lists(tmp_path / "server" / (seg.name.removesuffix(".oxv") + ".ivf.faiss"))
+        keys = ivf.key_ids(ivf.Segment(seg).slot_keys()).view(np.uint64)
+        assert [placed[int(k)] for k in keys] == lists[at:at + len(keys)].tolist()
+        at += len(keys)
+
+
+def test_a_short_line_takes_its_owner_s_list(tmp_path):
+    wh, base, delta, _ = indexed(tmp_path)
+    keys = window_keys([base, delta])
+    short, owner = 0xABCDEF, keys[0][1][7]
+    books = keys + [(9, [short])]
+    extras = tmp_path / "extras.oka"
+    pairs = np.array([[short, owner]], "<u8")
+    extras.write_bytes(b"OTZKEXT\0" + struct.pack("<IIQQ", 1, 2, 1, 0) + pairs.tobytes() + bytes(32))
+    manifest = release(tmp_path, wh, base, delta, books=books, extras=extras)
+    lists = np.fromfile(tmp_path / "release" / manifest["assignment"]["file"], "<u2")
+    assert manifest["windows"] == 4501 and lists[-1] == lists[7]
 
 
 def test_a_release_names_what_it_applies_to(tmp_path):
     wh, base, delta, _ = indexed(tmp_path)
     before = check(tmp_path / "base.ivf.faiss", tmp_path / "delta.ivf.faiss")["lists"]
     manifest = release(tmp_path, wh, base, delta)
-    assert manifest["format"] == "otzaria-ivf-retrain" and manifest["formatVersion"] == 1
+    assert manifest["format"] == "otzaria-ivf-retrain" and manifest["formatVersion"] == 2
     assert manifest["byResidual"] is False and manifest["nlist"] == NLIST and manifest["d"] == D
     assert manifest["lists"]["before"]["max"] == before["max"]
     # What k-means makes of a toy set says little; on the real library a retrain takes
     # max/mean from 11.4 back to 3.7. The stats are the assignment's.
     lists = np.fromfile(tmp_path / "release" / manifest["assignment"]["file"], "<u2")
     assert manifest["lists"]["after"] == retrain.list_stats(np.bincount(lists, minlength=NLIST))
-    assert [s["id"] for s in manifest["segments"]] == ["01" * 16, "02" * 16]
-    assert [s["slots"] for s in manifest["segments"]] == [3000, 1500]
-    assert manifest["segments"][0]["sha256"] == ivf.sha256_file(base)
+    assert manifest["windows"] == 4500
+    assert manifest["keysSha256"] == hashlib.sha256((tmp_path / "release.olk").read_bytes()[:-32]).hexdigest()
     assert manifest["assignment"]["size"] == 2 * 4500 and manifest["centroids"]["size"] == 4 * NLIST * D
     base_index = faiss.read_index(str(tmp_path / "base.ivf.faiss"))
     assert manifest["sqSha256"] == hashlib.sha256(retrain.sq_bytes(faiss, base_index)).hexdigest()
@@ -207,8 +240,9 @@ def test_a_rotated_set_keeps_its_rotation_under_the_new_centroids(tmp_path):
     np.testing.assert_array_equal(matrix, ivf.read_rot(tmp_path / "base.ivf.rot", D)[0])
     lists = np.fromfile(out / manifest["assignment"]["file"], "<u2").astype(np.int64)
     build("--segment", base, "--warehouse", wh, "--base-index", quantizer, "--out-dir", tmp_path / "server")
-    relisted(tmp_path / "base.ivf.faiss", quantizer, lists[:3000], tmp_path / "base.moved")
-    assert (tmp_path / "base.moved").read_bytes() == (tmp_path / "server/base.ivf.faiss").read_bytes()
+    placed = server_lists(tmp_path / "server/base.ivf.faiss")
+    keys = ivf.key_ids(ivf.Segment(base).slot_keys()).view(np.uint64)
+    assert [placed[int(k)] for k in keys] == lists[:3000].tolist()
 
 
 def test_a_residual_index_or_a_broken_chain_is_refused(tmp_path):
@@ -218,18 +252,3 @@ def test_a_residual_index_or_a_broken_chain_is_refused(tmp_path):
         release(tmp_path, wh, base, delta)
     with pytest.raises(ivf.BuildError, match="cannot start a set"):
         release(tmp_path, wh, delta, base)
-
-
-def test_a_vectorless_segment_published_in_a_full_one_s_place_is_named(tmp_path):
-    wh, base, delta, _ = indexed(tmp_path)
-    stripped = segment(tmp_path / "stripped.oxv", [helpers.sha(i, "r") for i in range(4500)], np.arange(3000),
-                       ivf.FLAG_BASE | ivf.FLAG_VECTORLESS, b"\x03" * 16)
-    manifest = retrain.release(retrain.parse([
-        "release", "--segments", str(base), str(delta), "--published", str(stripped), str(delta),
-        "--index", str(tmp_path / "base.ivf.faiss"), "--warehouse", str(wh), "--out-dir", str(tmp_path / "r")]))
-    assert manifest["segments"][0]["id"] == "03" * 16
-    assert manifest["segments"][0]["sha256"] == ivf.sha256_file(stripped)
-    with pytest.raises(ivf.BuildError, match="slots"):
-        retrain.release(retrain.parse([
-            "release", "--segments", str(base), str(delta), "--published", str(delta), str(delta),
-            "--index", str(tmp_path / "base.ivf.faiss"), "--warehouse", str(wh), "--out-dir", str(tmp_path / "x")]))

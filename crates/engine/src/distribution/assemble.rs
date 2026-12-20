@@ -760,10 +760,11 @@ pub fn read_rotation(path: &Path) -> Result<Codec, PackError> {
         .map_err(|reason| malformed(format!("{}: {reason}", path.display())))
 }
 
-/// The release manifest at `release` with `files` — what a client downloads, in order:
-/// the compressed segment, or the parts it is split into — listed in the shape of the
-/// updater's patch entries, each with the uncompressed segment's digest. Written to `out`;
-/// returns it and the SHA-256 of what was written, the value published outside it.
+/// The release manifest at `release` with `files` — what a device downloads of the IVF index
+/// its `ivf` names, in order: the compressed index, or the parts it is split into — listed
+/// in the shape of the updater's patch entries, each with the uncompressed index's digest.
+/// Written to `out`; returns it and the SHA-256 of what was written, the value published
+/// outside it.
 pub fn release_with_files(
     release: &Path,
     files: &[PathBuf],
@@ -771,6 +772,11 @@ pub fn release_with_files(
     out: &Path,
 ) -> Result<(ReleaseManifest, String), PackError> {
     let mut manifest: ReleaseManifest = crate::distribution::files::read_json(release)?;
+    let index = manifest
+        .ivf
+        .as_ref()
+        .map(|ivf| ivf.index.clone())
+        .ok_or_else(|| malformed(format!("{} names no IVF index", release.display())))?;
     manifest.files = files
         .iter()
         .map(|path| {
@@ -784,8 +790,8 @@ pub fn release_with_files(
                 compression: compression.to_string(),
                 sha256: digest.sha256,
                 size: digest.size,
-                uncompressed_sha256: manifest.segment.sha256.clone(),
-                uncompressed_size: manifest.segment.size,
+                uncompressed_sha256: index.sha256.clone(),
+                uncompressed_size: index.size,
             })
         })
         .collect::<Result<_, PackError>>()?;
@@ -796,10 +802,10 @@ pub fn release_with_files(
 
 /// `release` with the IVF index built for its segment — and the index's rotation, if it
 /// was built with one — named in its `ivf`, written to `out`; and the SHA-256 of what was
-/// written. The index must hold the segment's slots as its ids, each once, at the
-/// segment's width: the runs table a client builds from the two is built here first. A
-/// delta's base, when `<index>.json` beside it (what `tools/ivf/build_ivf.py` writes)
-/// names one, is recorded.
+/// written. The index must hold one 8-bit code per slot of the segment, its id the slot's
+/// key ([`ChunkKey::column_value`](crate::semantic::chunk_key::ChunkKey::column_value)), each
+/// key once, at the segment's width. A delta's base, when `<index>.json` beside it (what
+/// `tools/ivf/build_ivf.py` writes) names one, is recorded.
 ///
 /// # Errors
 ///
@@ -836,7 +842,20 @@ pub fn release_with_ivf(
             segment.codec().dim()
         )));
     }
-    crate::semantic::ivf::runs::build_runs(&layout, &segment)?;
+    if !layout.kind().scores_alone() {
+        return Err(malformed(format!(
+            "{} holds {} codes, and a device ranks by its index's codes alone",
+            index.display(),
+            layout.kind()
+        )));
+    }
+    let mut keys: Vec<u64> = segment.keys().map(|key| key.column_value()).collect();
+    keys.sort_unstable();
+    crate::semantic::ivf::layout::check_ids_are(&layout, &keys)
+        .map_err(|reason| malformed(format!("{}: {reason}", index.display())))?;
+    if let Some(rotation) = rotation {
+        crate::semantic::ivf::vectors::read_rotation(rotation, &layout)?;
+    }
     let digest = |path: &Path| {
         FileDigest::of(path).map(|digest| ReleaseSegment {
             sha256: digest.sha256,
@@ -851,30 +870,8 @@ pub fn release_with_ivf(
             .as_str()
             .map(str::to_string)
     });
-    let index_digest = digest(index)?;
-    // A vectorless segment's vectors are one index's codes: it names that index, and that
-    // rotation, and its release may publish no other.
-    if let Some(binding) = segment.ivf_binding() {
-        let rotation_crc32 = rotation
-            .map(|path| {
-                std::fs::read(path)
-                    .map(|bytes| crc32fast::hash(&bytes))
-                    .map_err(|error| malformed(format!("{}: {error}", path.display())))
-            })
-            .transpose()?;
-        if hex(&binding.index_sha256) != index_digest.sha256
-            || rotation_crc32 != binding.rotated().then_some(binding.rotation_crc32)
-        {
-            return Err(malformed(format!(
-                "{} is vectorless, and {}{} not the index and rotation it names",
-                segment_path.display(),
-                index.display(),
-                rotation.map_or(String::new(), |path| format!(" with {}", path.display())),
-            )));
-        }
-    }
     manifest.ivf = Some(ReleaseIvf {
-        index: index_digest,
+        index: digest(index)?,
         nlist: layout.nlist() as u32,
         rotation: rotation.map(digest).transpose()?,
         base_segment_id,

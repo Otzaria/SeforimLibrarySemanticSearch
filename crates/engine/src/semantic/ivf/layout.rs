@@ -30,7 +30,6 @@
 //! copied but the list table and the scalar quantizer's ranges.
 
 use crate::errors::VectorStoreError;
-use crate::semantic::ivf::runs::Run;
 use crate::semantic::oxv::kernel::dot_f32;
 use memmap2::Mmap;
 use std::fs::File;
@@ -1183,4 +1182,88 @@ fn sum_products(products: &[f32], code: &[u8]) -> f32 {
         total += products[(done + j) * PQ_KSUB + usize::from(c)];
     }
     total
+}
+
+/// `count` codes from `offset` of list `list`: a stretch of one list a filtered search
+/// scores.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Run {
+    pub list: u32,
+    pub offset: u32,
+    pub count: u32,
+}
+
+impl Run {
+    /// Whether the run holds a vector and lies inside its list of `layout`.
+    pub fn inside(&self, layout: &IvfLayout) -> bool {
+        (self.list as usize) < layout.nlist()
+            && self.count > 0
+            && u64::from(self.offset) + u64::from(self.count)
+                <= (layout.list_len(self.list as usize) as u64).min(u64::from(u32::MAX))
+    }
+}
+
+/// Check that `layout`'s ids are exactly `keys` (sorted, distinct), each once: what a
+/// release's index must hold for its segment's slots. FAISS's empty id `-1`, the key
+/// `u64::MAX`, is never a key.
+pub fn check_ids_are(layout: &IvfLayout, keys: &[u64]) -> Result<(), String> {
+    if keys.windows(2).any(|pair| pair[0] >= pair[1]) {
+        return Err("the keys are not sorted and distinct".to_string());
+    }
+    if keys.last() == Some(&u64::MAX) {
+        return Err("a key is u64::MAX, FAISS's empty id".to_string());
+    }
+    if layout.ntotal() != keys.len() as u64 {
+        return Err(format!("{} ids for {} keys", layout.ntotal(), keys.len()));
+    }
+    let mut seen = vec![0u64; keys.len().div_ceil(64)];
+    for list in 0..layout.nlist() {
+        for id in layout.ids(list).iter() {
+            let at = keys
+                .binary_search(&(id as u64))
+                .map_err(|_| format!("list {list} holds id {id:#x}, no slot's key"))?;
+            let (word, bit) = (at / 64, 1u64 << (at % 64));
+            if seen[word] & bit != 0 {
+                return Err(format!("key {id:#x} is in the index twice"));
+            }
+            seen[word] |= bit;
+        }
+    }
+    Ok(())
+}
+
+/// Write `layout`'s index to `out` with every id `slot` replaced by `keys[slot]`: an index
+/// whose ids are a segment's slots made the index of the same codes keyed by text.
+pub fn rekey(layout: &IvfLayout, keys: &[u64], out: &Path) -> Result<(), String> {
+    use std::io::{Seek, SeekFrom, Write};
+    if layout.ntotal() != keys.len() as u64 {
+        return Err(format!("{} ids for {} keys", layout.ntotal(), keys.len()));
+    }
+    let partial = out.with_extension("faiss.partial");
+    std::fs::copy(layout.path(), &partial).map_err(|e| format!("{}: {e}", partial.display()))?;
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .open(&partial)
+        .map_err(|e| format!("{}: {e}", partial.display()))?;
+    let mut bytes = Vec::new();
+    for list in 0..layout.nlist() {
+        bytes.clear();
+        for id in layout.ids(list).iter() {
+            let key = usize::try_from(id)
+                .ok()
+                .and_then(|slot| keys.get(slot))
+                .ok_or_else(|| format!("list {list} holds id {id}, not a slot"))?;
+            if *key == u64::MAX {
+                return Err("a key is u64::MAX, FAISS's empty id".to_string());
+            }
+            bytes.extend_from_slice(&key.to_le_bytes());
+        }
+        file.seek(SeekFrom::Start(layout.ids_range(list).start as u64))
+            .and_then(|_| file.write_all(&bytes))
+            .map_err(|e| format!("{}: {e}", partial.display()))?;
+    }
+    file.sync_all()
+        .map_err(|e| format!("{}: {e}", partial.display()))?;
+    drop(file);
+    std::fs::rename(&partial, out).map_err(|e| format!("{}: {e}", out.display()))
 }

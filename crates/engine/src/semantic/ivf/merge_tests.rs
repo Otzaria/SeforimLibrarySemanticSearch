@@ -5,60 +5,108 @@ use crate::semantic::oxv::testing::{Random, TempDir};
 const DIM: usize = 6;
 const NLIST: usize = 4;
 
-/// `slots` vectors on `quantizer`, ids their slots, dealt across the lists.
-fn index(dir: &TempDir, name: &str, quantizer: &Spec, slots: u32, seed: u64) -> IvfLayout {
+/// The key of the `n`th vector of index `seed`: an arbitrary 64-bit value.
+fn key(seed: u64, n: u32) -> i64 {
+    (seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ u64::from(n).wrapping_mul(0xD6E8_FEB8_6659_FD93))
+        as i64
+        & i64::MAX
+}
+
+/// `count` vectors on `quantizer`, ids their keys, dealt across the lists.
+fn index(dir: &TempDir, name: &str, quantizer: &Spec, count: u32, seed: u64) -> IvfLayout {
     let mut random = Random(seed);
     let mut index = quantizer.clone();
     index.lists = vec![Vec::new(); NLIST];
-    for slot in 0..slots {
+    for n in 0..count {
         let list = (random.next() % NLIST as u64) as usize;
         let code = (0..DIM).map(|_| (random.next() >> 56) as u8).collect();
-        index.lists[list].push((code, i64::from(slot)));
+        index.lists[list].push((code, key(seed, n)));
     }
     index.sparse = false;
     IvfLayout::open(&index.write(dir, name)).unwrap()
 }
 
-/// Where slot `slot` is in `layout`, and its code.
-fn code_of(layout: &IvfLayout, slot: u32) -> (usize, Vec<u8>) {
-    (0..layout.nlist())
-        .find_map(|list| {
-            let at = layout
-                .ids(list)
-                .iter()
-                .position(|id| id == i64::from(slot))?;
-            Some((list, layout.codes(list)[at * DIM..(at + 1) * DIM].to_vec()))
-        })
-        .unwrap()
+/// Every code of `layout` in position order: `(position, list, id, code)`.
+fn codes(layout: &IvfLayout) -> Vec<(u32, usize, i64, Vec<u8>)> {
+    let mut out = Vec::new();
+    for list in 0..layout.nlist() {
+        for (at, id) in layout.ids(list).iter().enumerate() {
+            let code = layout.codes(list)[at * DIM..(at + 1) * DIM].to_vec();
+            out.push((out.len() as u32, list, id, code));
+        }
+    }
+    out
 }
 
+/// What the merge must write: each list's kept codes ordered by their order.
+fn reference(
+    sources: &[&IvfLayout],
+    head: Vec<u8>,
+    place: impl Fn(usize, u32, usize, i64) -> Placement,
+) -> Vec<u8> {
+    let first = sources[0];
+    let (nlist, size) = (first.nlist(), first.code_size());
+    let mut lists: Vec<Vec<(u32, i64, Vec<u8>)>> = vec![Vec::new(); nlist];
+    for (seg, source) in sources.iter().enumerate() {
+        for (position, list, id, code) in codes(source) {
+            if let Some((order, to)) = place(seg, position, list, id) {
+                lists[to].push((order, id, code));
+            }
+        }
+    }
+    let mut out = head;
+    out.extend_from_slice(b"ilar");
+    out.extend_from_slice(&(nlist as u64).to_le_bytes());
+    out.extend_from_slice(&(size as u64).to_le_bytes());
+    out.extend_from_slice(b"full");
+    out.extend_from_slice(&(nlist as u64).to_le_bytes());
+    for list in &lists {
+        out.extend_from_slice(&(list.len() as u64).to_le_bytes());
+    }
+    for entries in &mut lists {
+        entries.sort_by_key(|entry| entry.0);
+        for (_, _, code) in entries.iter() {
+            out.extend_from_slice(code);
+        }
+        for (_, id, _) in entries.iter() {
+            out.extend_from_slice(&id.to_le_bytes());
+        }
+    }
+    out
+}
+
+/// Budgets of a record or a few — many ranges, a buffer flushed many times in each — up to
+/// the default.
+const BUDGETS: [usize; 5] = [1, (DIM + 16) * 3, (DIM + 16) * 40, 4096, DEFAULT_BUDGET];
+
 #[test]
-fn each_new_slot_takes_its_source_s_code_and_list_ids_ascending() {
-    let dir = TempDir::new("ivf_merge");
+fn a_merge_in_any_budget_keeps_what_it_is_told_in_the_order_it_is_told() {
+    let dir = TempDir::new("ivf_merge_budget");
     let quantizer = Spec::random(&mut Random(1), DIM, &[0; NLIST]);
-    let base = index(&dir, "base.ivf.faiss", &quantizer, 50, 2);
-    let delta = index(&dir, "delta.ivf.faiss", &quantizer, 12, 3);
-    // Some of the base's slots, some of the delta's, interleaved as a compaction orders them.
-    let from: Vec<(u16, u32)> = (0..50u32)
-        .filter(|slot| slot % 3 != 0)
-        .map(|slot| (0, slot))
-        .chain((0..12).map(|slot| (1, slot)))
-        .rev()
-        .collect();
-    let out = dir.join("merged.ivf.faiss");
-    let count = write_merged(&[&base, &delta], &[50, 12], &from, &out).unwrap();
-    assert_eq!(count, from.len() as u64);
-    let merged = IvfLayout::open(&out).unwrap();
-    assert_eq!(merged.ntotal(), from.len() as u64);
+    let base = index(&dir, "base.ivf.faiss", &quantizer, 300, 2);
+    let delta = index(&dir, "delta.ivf.faiss", &quantizer, 70, 3);
+    // Some of each, ordered backwards across both sources.
+    let place = |seg: usize, position: u32, list: usize, _: i64| -> Placement {
+        let global = if seg == 0 { position } else { 300 + position };
+        (global % 5 != 2).then_some((10_000 - global, list))
+    };
+    let kept = (0..370u32).filter(|g| g % 5 != 2).count() as u64;
+    let expected = reference(&[&base, &delta], base.head_bytes(kept).unwrap(), place);
+    for budget in BUDGETS {
+        let out = dir.join(&format!("merged-{budget}.ivf.faiss"));
+        let count = write_merged_within(
+            &[&base, &delta],
+            |s, p, l, i| Ok(place(s, p, l, i)),
+            &out,
+            budget,
+        )
+        .unwrap();
+        assert_eq!(count, kept);
+        assert_eq!(std::fs::read(&out).unwrap(), expected, "budget {budget}");
+    }
+    let merged = IvfLayout::open(&dir.join("merged-1.ivf.faiss")).unwrap();
+    assert_eq!(merged.ntotal(), kept);
     assert_ne!(merged.fingerprint(), base.fingerprint());
-    for (new, &(seg, slot)) in from.iter().enumerate() {
-        let source = if seg == 0 { &base } else { &delta };
-        assert_eq!(code_of(&merged, new as u32), code_of(source, slot));
-    }
-    for list in 0..NLIST {
-        let ids: Vec<i64> = merged.ids(list).iter().collect();
-        assert!(ids.windows(2).all(|pair| pair[0] < pair[1]));
-    }
 }
 
 #[test]
@@ -80,8 +128,7 @@ fn indexes_on_two_quantizers_are_not_merged() {
     );
     let error = write_merged(
         &[&base, &other],
-        &[20, 5],
-        &[(0, 1), (1, 2)],
+        |_, p, l, _| Ok(Some((p, l))),
         &dir.join("x"),
     )
     .unwrap_err()
@@ -105,109 +152,40 @@ fn non_residual(quantizer: &Spec) -> Spec {
     spec
 }
 
-/// What the in-memory writer this replaced wrote: every list's entries gathered, then
-/// copied out from the sources' mapped lists.
-fn reference(
-    sources: &[&IvfLayout],
-    from: &[(u16, u32)],
-    head: Vec<u8>,
-    list_of: impl Fn(usize, usize) -> usize,
-) -> Vec<u8> {
-    let first = sources[0];
-    let (nlist, size) = (first.nlist(), first.code_size());
-    let place = |seg: usize, slot: u32| -> (usize, usize) {
-        (0..nlist)
-            .find_map(|list| {
-                let at = sources[seg]
-                    .ids(list)
-                    .iter()
-                    .position(|id| id == i64::from(slot))?;
-                Some((list, at))
-            })
-            .unwrap()
-    };
-    let mut lists: Vec<Vec<(u32, u16, usize, usize)>> = vec![Vec::new(); nlist];
-    for (new, &(seg, slot)) in from.iter().enumerate() {
-        let (list, at) = place(seg as usize, slot);
-        lists[list_of(new, list)].push((new as u32, seg, list, at));
-    }
-    let mut out = head;
-    out.extend_from_slice(b"ilar");
-    out.extend_from_slice(&(nlist as u64).to_le_bytes());
-    out.extend_from_slice(&(size as u64).to_le_bytes());
-    out.extend_from_slice(b"full");
-    out.extend_from_slice(&(nlist as u64).to_le_bytes());
-    for list in &lists {
-        out.extend_from_slice(&(list.len() as u64).to_le_bytes());
-    }
-    for entries in &lists {
-        for &(_, seg, list, at) in entries {
-            out.extend_from_slice(&sources[seg as usize].codes(list)[at * size..(at + 1) * size]);
-        }
-        for &(new, ..) in entries {
-            out.extend_from_slice(&i64::from(new).to_le_bytes());
-        }
-    }
-    out
-}
-
-/// Budgets of a record or a few — many ranges, a buffer flushed many times in each — up to
-/// the default.
-const BUDGETS: [usize; 5] = [1, (DIM + 8) * 3, (DIM + 8) * 40, 4096, DEFAULT_BUDGET];
-
 #[test]
-fn a_merge_in_any_budget_writes_what_the_in_memory_writer_wrote() {
-    let dir = TempDir::new("ivf_merge_budget");
-    let quantizer = Spec::random(&mut Random(1), DIM, &[0; NLIST]);
-    let base = index(&dir, "base.ivf.faiss", &quantizer, 300, 2);
-    let delta = index(&dir, "delta.ivf.faiss", &quantizer, 70, 3);
-    let from: Vec<(u16, u32)> = (0..300u32)
-        .filter(|slot| slot % 5 != 2)
-        .map(|slot| (0, slot))
-        .chain((0..70).filter(|slot| slot % 2 == 0).map(|slot| (1, slot)))
-        .rev()
-        .collect();
-    let expected = reference(
-        &[&base, &delta],
-        &from,
-        base.head_bytes(from.len() as u64).unwrap(),
-        |_, list| list,
-    );
-    for budget in BUDGETS {
-        let out = dir.join(&format!("merged-{budget}.ivf.faiss"));
-        write_merged_within(&[&base, &delta], &[300, 70], &from, &out, budget).unwrap();
-        assert_eq!(std::fs::read(&out).unwrap(), expected, "budget {budget}");
-    }
-}
-
-#[test]
-fn a_relist_in_any_budget_writes_what_the_in_memory_writer_wrote() {
+fn a_relist_in_any_budget_moves_every_kept_code_unchanged_into_its_new_list() {
     let dir = TempDir::new("ivf_relist_budget");
     let quantizer = non_residual(&Spec::random(&mut Random(1), DIM, &[0; NLIST]));
     let base = index(&dir, "base.ivf.faiss", &quantizer, 500, 2);
     let new = retrained(&quantizer);
     let centroids: Vec<u8> = new.centroids.iter().flat_map(|v| v.to_le_bytes()).collect();
-    // Lists 1 and 3 left empty; most slots in list 0.
-    let target = |slot: usize| if slot.is_multiple_of(4) { 2 } else { 0 };
-    let from: Vec<(u16, u32)> = (0..500).map(|slot| (0, slot)).collect();
-    let mut head = base.head_bytes(500).unwrap();
+    // Lists 1 and 3 left empty; most codes in list 0; every seventh dropped.
+    let place = |position: u32, _: usize, _: i64| -> Placement {
+        (position % 7 != 3).then_some((
+            position.wrapping_mul(2_654_435_761) >> 8,
+            if position.is_multiple_of(4) { 2 } else { 0 },
+        ))
+    };
+    let kept = (0..500u32).filter(|p| p % 7 != 3).count() as u64;
+    let mut head = base.head_bytes(kept).unwrap();
     head[base.centroids_range()].copy_from_slice(&centroids);
-    let expected = reference(&[&base], &from, head, |new, _| target(new));
+    let expected = reference(&[&base], head, |_, p, l, i| place(p, l, i));
     for budget in BUDGETS {
         let out = dir.join(&format!("relisted-{budget}.ivf.faiss"));
         let count = write_relisted(
             &base,
-            500,
             &centroids,
-            |slot, _| Ok(target(slot as usize) as u32),
+            |p, l, i| Ok(place(p, l, i)),
             &out,
             budget,
         )
         .unwrap();
-        assert_eq!(count, 500);
+        assert_eq!(count, kept);
         assert_eq!(std::fs::read(&out).unwrap(), expected, "budget {budget}");
         let relisted = IvfLayout::open(&out).unwrap();
         assert_eq!((relisted.list_len(1), relisted.list_len(3)), (0, 0));
+        assert_eq!(relisted.all_centroid_bytes(), &centroids[..]);
+        assert!(relisted.same_codes(&base) && !relisted.same_quantizer(&base));
     }
 }
 
@@ -222,7 +200,7 @@ fn an_index_of_empty_lists_is_relisted_to_one() {
         .flat_map(|v| v.to_le_bytes())
         .collect();
     let out = dir.join("out.ivf.faiss");
-    let count = write_relisted(&empty, 0, &centroids, |_, own| Ok(own as u32), &out, 1).unwrap();
+    let count = write_relisted(&empty, &centroids, |p, l, _| Ok(Some((p, l))), &out, 1).unwrap();
     assert_eq!(count, 0);
     let relisted = IvfLayout::open(&out).unwrap();
     assert_eq!(
@@ -232,67 +210,36 @@ fn an_index_of_empty_lists_is_relisted_to_one() {
 }
 
 #[test]
-fn a_retrain_moves_every_code_unchanged_into_its_new_list() {
-    let dir = TempDir::new("ivf_relist");
-    let quantizer = non_residual(&Spec::random(&mut Random(1), DIM, &[0; NLIST]));
-    let base = index(&dir, "base.ivf.faiss", &quantizer, 50, 2);
-    let new = retrained(&quantizer);
-    let centroids: Vec<u8> = new.centroids.iter().flat_map(|v| v.to_le_bytes()).collect();
-    let out = dir.join("relisted.ivf.faiss");
-    let list_of = |slot: u32, _: usize| -> Result<u32, String> { Ok(slot * 7 % NLIST as u32) };
-    write_relisted(&base, 50, &centroids, list_of, &out, 64).unwrap();
-    let relisted = IvfLayout::open(&out).unwrap();
-    assert_eq!(relisted.all_centroid_bytes(), &centroids[..]);
-    assert!(relisted.same_codes(&base) && !relisted.same_quantizer(&base));
-    assert_eq!(relisted.sq_bytes(), base.sq_bytes());
-    for slot in 0..50u32 {
-        let (list, code) = code_of(&relisted, slot);
-        assert_eq!(code, code_of(&base, slot).1);
-        assert_eq!(list, slot as usize * 7 % NLIST);
-    }
-}
-
-#[test]
-fn a_retrain_refuses_residual_codes_other_centroids_and_lists_past_the_last() {
+fn a_relist_refuses_residual_codes_other_centroids_and_lists_past_the_last() {
     let dir = TempDir::new("ivf_relist_refused");
     let residual = Spec::random(&mut Random(1), DIM, &[0; NLIST]);
     let quantizer = non_residual(&residual);
     let base = index(&dir, "base.ivf.faiss", &quantizer, 10, 2);
     let centroids = vec![0u8; DIM * NLIST * 4];
     let out = dir.join("out.ivf.faiss");
-    let zero = |_: u32, _: usize| Ok(0);
+    let zero = |p: u32, _: usize, _: i64| Ok(Some((p, 0)));
 
     let old = index(&dir, "residual.ivf.faiss", &residual, 10, 2);
-    let error = write_relisted(&old, 10, &centroids, zero, &out, 64).unwrap_err();
+    let error = write_relisted(&old, &centroids, zero, &out, 64).unwrap_err();
     assert!(error.to_string().contains("non-residually"), "{error}");
 
-    let error = write_relisted(&base, 10, &centroids[4..], zero, &out, 64).unwrap_err();
+    let error = write_relisted(&base, &centroids[4..], zero, &out, 64).unwrap_err();
     assert!(error.to_string().contains("bytes of centroids"), "{error}");
 
-    let past = |_: u32, _: usize| Ok(NLIST as u32);
-    let error = write_relisted(&base, 10, &centroids, past, &out, 64).unwrap_err();
+    let past = |p: u32, _: usize, _: i64| Ok(Some((p, NLIST)));
+    let error = write_relisted(&base, &centroids, past, &out, 64).unwrap_err();
     assert!(error.to_string().contains("past the last"), "{error}");
-
-    let error = write_relisted(&base, 11, &centroids, zero, &out, 64).unwrap_err();
-    assert!(error.to_string().contains("11 slots"), "{error}");
 }
 
 #[test]
-fn ids_that_are_not_the_slots_are_refused() {
+fn faiss_s_empty_id_is_refused() {
     let dir = TempDir::new("ivf_merge_ids");
-    let quantizer = Spec::random(&mut Random(1), DIM, &[0; NLIST]);
-    let mut twice = quantizer.clone();
-    twice.lists = vec![Vec::new(); NLIST];
-    twice.lists[0] = vec![(vec![1; DIM], 0), (vec![2; DIM], 1)];
-    twice.lists[1] = vec![(vec![3; DIM], 1)];
-    twice.sparse = false;
-    let layout = IvfLayout::open(&twice.write(&dir, "twice.ivf.faiss")).unwrap();
-    let error = write_merged(&[&layout], &[3], &[(0, 0)], &dir.join("x")).unwrap_err();
-    assert!(error.to_string().contains("twice"), "{error}");
-    let error = write_merged(&[&layout], &[2], &[(0, 0)], &dir.join("x")).unwrap_err();
-    assert!(error.to_string().contains("3 vectors"), "{error}");
-    twice.lists[1][0].1 = 5;
-    let layout = IvfLayout::open(&twice.write(&dir, "past.ivf.faiss")).unwrap();
-    let error = write_merged(&[&layout], &[3], &[(0, 0)], &dir.join("x")).unwrap_err();
-    assert!(error.to_string().contains("not a slot"), "{error}");
+    let mut spec = Spec::random(&mut Random(1), DIM, &[0; NLIST]);
+    spec.lists = vec![Vec::new(); NLIST];
+    spec.lists[0] = vec![(vec![1; DIM], 7), (vec![2; DIM], -1)];
+    spec.sparse = false;
+    let layout = IvfLayout::open(&spec.write(&dir, "empty-id.ivf.faiss")).unwrap();
+    let error =
+        write_merged(&[&layout], |_, p, l, _| Ok(Some((p, l))), &dir.join("x")).unwrap_err();
+    assert!(error.to_string().contains("empty id"), "{error}");
 }

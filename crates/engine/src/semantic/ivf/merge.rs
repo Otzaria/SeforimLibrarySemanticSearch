@@ -1,13 +1,12 @@
-//! An index for a segment made of other segments' slots — a compaction's — from their
-//! indexes, without FAISS and without training: when every source index is on one
-//! quantizer (the same code, centroids and scalar ranges or sub-quantizers, as a delta built
-//! with `--base-index` is on its base's — [`IvfLayout::same_quantizer`]), a slot's code is
-//! the same in any of them, so each new slot's code is copied from the list it was in, under
-//! its new id.
+//! An index made of other indexes' codes — a compaction's — without FAISS and without
+//! training: when every source index is on one quantizer (the same code, centroids and
+//! scalar ranges, as a delta built with `--base-index` is on its base's —
+//! [`IvfLayout::same_quantizer`]), a code is the same in any of them, so each kept code is
+//! copied from the list it was in, with its id (its text's key).
 //!
 //! The file is what FAISS writes for the index: the sources' bytes up to their inverted
-//! lists with the vector count changed, then the lists (sizes `full`), ids ascending in
-//! each, as the build tool's are.
+//! lists with the vector count changed, then the lists (sizes `full`), each list's codes in
+//! the order the caller gives them.
 //!
 //! A retrain ([`write_relisted`]) is the same copy into other lists: non-residual codes
 //! are of each vector itself, so a code moved to a new centroid's list is still the code a
@@ -16,11 +15,11 @@
 //! The copy is an external distribution sort in the output file itself, in a fixed amount
 //! of memory (`budget`): every list's size is counted first, so each list's bytes have a
 //! known place. Consecutive lists are grouped into ranges that fit the budget. Pass 1 reads
-//! the sources in file order and appends each `(new slot, list, code)` record to its range's
+//! the sources in file order and appends each `(order, list, id, code)` record to its range's
 //! buffer, flushed when full into the next free bytes of the range's own region — exactly the
-//! size of its records. Pass 2 reads each region back, orders its records by list and new
-//! slot, and writes it in FAISS's layout in place. Nothing is mapped: all I/O is positioned
-//! reads and writes in large blocks, the written pages flushed and dropped as it goes.
+//! size of its records. Pass 2 reads each region back, orders its records by list and order,
+//! and writes it in FAISS's layout in place. Nothing is mapped: all I/O is positioned reads
+//! and writes in large blocks, the written pages flushed and dropped as it goes.
 
 use super::fileio::{self, Pacer, ReadBehind, Scratch};
 use super::layout::IvfLayout;
@@ -36,29 +35,22 @@ pub const DEFAULT_BUDGET: usize = 64 << 20;
 /// Entries of a source list read at once.
 const CHUNK: usize = 4096;
 
-/// Write to `out` the index of a segment whose slot `n` is source `from[n].0`'s slot
-/// `from[n].1`, from the sources' indexes, whose ids must be their segments' slots
-/// (`slot_counts`). Returns how many vectors it holds.
+/// Where a kept code goes: its list, and its order among the list's codes.
+pub type Placement = Option<(u32, usize)>;
+
+/// Write to `out` the index of the codes `place(source, position, list, id)` keeps, from
+/// the sources' indexes, holding about `budget` bytes of records at once. A position is a
+/// code's place in its source, counted over the lists in order. Returns how many vectors
+/// it holds.
 ///
 /// # Errors
 ///
 /// [`VectorStoreError::OpenFailed`] when the sources are not on one quantizer, store a
-/// direct map, or their ids are not their slots; [`VectorStoreError::CommitFailed`] when
-/// `out` cannot be written.
-pub fn write_merged(
-    sources: &[&IvfLayout],
-    slot_counts: &[u32],
-    from: &[(u16, u32)],
-    out: &Path,
-) -> Result<u64, VectorStoreError> {
-    write_merged_within(sources, slot_counts, from, out, DEFAULT_BUDGET)
-}
-
-/// [`write_merged`] holding about `budget` bytes of records at once.
+/// direct map, or hold FAISS's empty id; [`VectorStoreError::CommitFailed`] when `out`
+/// cannot be written.
 pub fn write_merged_within(
     sources: &[&IvfLayout],
-    slot_counts: &[u32],
-    from: &[(u16, u32)],
+    place: impl Fn(usize, u32, usize, i64) -> Result<Placement, String> + Sync,
     out: &Path,
     budget: usize,
 ) -> Result<u64, VectorStoreError> {
@@ -78,54 +70,36 @@ pub fn write_merged_within(
             )));
         }
     }
-    let head = first
-        .head_bytes(from.len() as u64)
-        .ok_or_else(|| refuse(format!("{} stores a direct map", first.path().display())))?;
-    // Each source slot's new slot.
-    let mut new_slot: Vec<Vec<u32>> = slot_counts
-        .iter()
-        .map(|&slots| vec![u32::MAX; slots as usize])
-        .collect();
-    for (new, &(seg, slot)) in from.iter().enumerate() {
-        let at = new_slot
-            .get_mut(seg as usize)
-            .and_then(|slots| slots.get_mut(slot as usize))
-            .ok_or_else(|| refuse(format!("segment {seg} has no slot {slot}")))?;
-        if *at != u32::MAX {
-            return Err(refuse(format!(
-                "segment {seg}'s slot {slot} is taken twice"
-            )));
-        }
-        *at = new as u32;
-    }
-    write_lists(
-        sources,
-        slot_counts,
-        from.len() as u64,
-        head,
-        |seg, slot, list| {
-            let new = new_slot[seg][slot as usize];
-            Ok((new != u32::MAX).then_some((new, list)))
-        },
-        out,
-        budget,
-    )
+    let head = |total| {
+        first
+            .head_bytes(total)
+            .ok_or_else(|| refuse(format!("{} stores a direct map", first.path().display())))
+    };
+    write_lists(sources, head, place, out, budget)
 }
 
-/// The index of `source`'s segment, every code copied unchanged into the list `list_of(slot,
-/// its list in source)` names, under `centroids` (`nlist × dim` little-endian `f32`s) in
-/// place of the source's, holding about `budget` bytes of records at once. The source must
-/// code non-residually. Returns how many vectors it holds.
+/// [`write_merged_within`] in the default budget.
+pub fn write_merged(
+    sources: &[&IvfLayout],
+    place: impl Fn(usize, u32, usize, i64) -> Result<Placement, String> + Sync,
+    out: &Path,
+) -> Result<u64, VectorStoreError> {
+    write_merged_within(sources, place, out, DEFAULT_BUDGET)
+}
+
+/// The index of the codes of `source` `place(position, list, id)` keeps, each copied
+/// unchanged into the list it names, under `centroids` (`nlist × dim` little-endian `f32`s)
+/// in place of the source's, holding about `budget` bytes of records at once. The source
+/// must code non-residually. Returns how many vectors it holds.
 ///
 /// # Errors
 ///
-/// As [`write_merged`]'s, and [`VectorStoreError::OpenFailed`] for residual codes,
+/// As [`write_merged_within`]'s, and [`VectorStoreError::OpenFailed`] for residual codes,
 /// centroids of another size or a list past the last.
 pub fn write_relisted(
     source: &IvfLayout,
-    slot_count: u32,
     centroids: &[u8],
-    list_of: impl Fn(u32, usize) -> Result<u32, String> + Sync,
+    place: impl Fn(u32, usize, i64) -> Result<Placement, String> + Sync,
     out: &Path,
     budget: usize,
 ) -> Result<u64, VectorStoreError> {
@@ -147,21 +121,21 @@ pub fn write_relisted(
             range.len()
         )));
     }
-    let mut head = source
-        .head_bytes(u64::from(slot_count))
-        .ok_or_else(|| refuse(format!("{} stores a direct map", source.path().display())))?;
-    head[range].copy_from_slice(centroids);
+    let head = |total| {
+        let mut head = source
+            .head_bytes(total)
+            .ok_or_else(|| refuse(format!("{} stores a direct map", source.path().display())))?;
+        head[range.clone()].copy_from_slice(centroids);
+        Ok(head)
+    };
     write_lists(
         &[source],
-        &[slot_count],
-        u64::from(slot_count),
         head,
-        |_, slot, own| match list_of(slot, own) {
-            Ok(list) if (list as usize) < nlist => Ok(Some((slot, list as usize))),
-            Ok(list) => Err(format!(
-                "slot {slot}'s list {list} is past the last, {nlist}"
+        |_, position, own, id| match place(position, own, id)? {
+            Some((_, list)) if list >= nlist => Err(format!(
+                "position {position}'s list {list} is past the last, {nlist}"
             )),
-            Err(reason) => Err(reason),
+            placed => Ok(placed),
         },
         out,
         budget,
@@ -179,15 +153,12 @@ struct Range {
     end: u64,
 }
 
-/// The file: `head`, then every source slot `place(source, slot, its list)` keeps — as
-/// `(new slot, list)` — in its list, ids ascending in each. `total` new slots, each placed
-/// once.
+/// The file: `head(total)`, then every source code `place(source, position, list, id)`
+/// keeps — as `(order, list)` — in its list, each list by order.
 fn write_lists(
     sources: &[&IvfLayout],
-    slot_counts: &[u32],
-    total: u64,
-    head: Vec<u8>,
-    place: impl Fn(usize, u32, usize) -> Result<Option<(u32, usize)>, String> + Sync,
+    head: impl FnOnce(u64) -> Result<Vec<u8>, VectorStoreError>,
+    place: impl Fn(usize, u32, usize, i64) -> Result<Placement, String> + Sync,
     out: &Path,
     budget: usize,
 ) -> Result<u64, VectorStoreError> {
@@ -200,10 +171,7 @@ fn write_lists(
     let first = sources[0];
     let nlist = first.nlist();
     let size = first.code_size();
-    let record = size + 8;
-    if total > u64::from(u32::MAX) + 1 {
-        return Err(refuse(format!("{total} vectors do not fit 32-bit ids")));
-    }
+    let record = size + 16;
     let files: Vec<File> = sources
         .iter()
         .map(|source| {
@@ -214,20 +182,15 @@ fn write_lists(
 
     // Pass 0: the ids, checked, and every list's size.
     let mut counts = vec![0u64; nlist];
-    let mut placed = vec![0u64; (total as usize).div_ceil(64)];
     let mut ids = vec![0u8; CHUNK * 8];
-    let mut kept = 0u64;
-    for (seg, (source, &slots)) in sources.iter().zip(slot_counts).enumerate() {
+    let mut total = 0u64;
+    for (seg, source) in sources.iter().enumerate() {
         let what = |reason: String| refuse(format!("{}: {reason}", source.path().display()));
-        if source.ntotal() != u64::from(slots) {
-            return Err(what(format!(
-                "the index holds {} vectors and the segment {slots} slots",
-                source.ntotal()
-            )));
+        if source.ntotal() > u64::from(u32::MAX) {
+            return Err(what(format!("{} vectors", source.ntotal())));
         }
-        let mut seen = vec![0u64; (slots as usize).div_ceil(64)];
+        let mut position = 0u32;
         for list in 0..nlist {
-            let mut previous = -1i64;
             let at = source.ids_range(list).start as u64;
             let len = source.list_len(list);
             for chunk in (0..len).step_by(CHUNK) {
@@ -241,42 +204,25 @@ fn write_lists(
                     .iter()
                     .map(|b| i64::from_le_bytes(*b))
                 {
-                    if !(0..i64::from(slots)).contains(&id) {
-                        return Err(what(format!(
-                            "list {list} holds id {id}, not a slot of the segment"
-                        )));
+                    if id == -1 {
+                        return Err(what(format!("list {list} holds FAISS's empty id")));
                     }
-                    if id <= previous {
-                        return Err(what(format!(
-                            "list {list}'s ids do not ascend: {id} follows {previous}; the \
-                             index was not built by adding the slots in order"
-                        )));
-                    }
-                    previous = id;
-                    if take(&mut seen, id as u64) {
-                        return Err(what(format!("slot {id} is in the index twice")));
-                    }
-                    if let Some((new, to)) = place(seg, id as u32, list).map_err(refuse)? {
-                        if to >= nlist || u64::from(new) >= total || take(&mut placed, new.into()) {
-                            return Err(refuse(format!(
-                                "slot {new} is placed twice, past the last or in list {to}"
-                            )));
+                    if let Some((_, to)) = place(seg, position, list, id).map_err(refuse)? {
+                        if to >= nlist {
+                            return Err(refuse(format!("a code is placed in list {to}")));
                         }
                         counts[to] += 1;
-                        kept += 1;
+                        total += 1;
                     }
+                    position += 1;
                 }
             }
         }
         fileio::drop_cached(&files[seg], 0, 0);
     }
-    if kept != total {
-        return Err(refuse(format!("{kept} slot(s) placed of {total}")));
-    }
-    drop(placed);
 
     // The layout, and the ranges sorted together.
-    let mut prefix = head;
+    let mut prefix = head(total)?;
     prefix.extend_from_slice(b"ilar");
     prefix.extend_from_slice(&(nlist as u64).to_le_bytes());
     prefix.extend_from_slice(&(size as u64).to_le_bytes());
@@ -337,6 +283,7 @@ fn write_lists(
     for (seg, source) in sources.iter().enumerate() {
         let input = &files[seg];
         let mut behind = ReadBehind::new(input, 0);
+        let mut position = 0u32;
         for list in 0..nlist {
             let len = source.list_len(list);
             let (codes_at, ids_at) = (
@@ -355,15 +302,18 @@ fn write_lists(
                     .chunks_exact(size)
                     .zip(ids[..n * 8].as_chunks::<8>().0)
                 {
-                    let slot = i64::from_le_bytes(*id) as u32;
-                    let Some((new, to)) = place(seg, slot, list).map_err(refuse)? else {
+                    let placed =
+                        place(seg, position, list, i64::from_le_bytes(*id)).map_err(refuse)?;
+                    position += 1;
+                    let Some((order, to)) = placed else {
                         continue;
                     };
                     let r = range_of[to] as usize;
                     let at = r * buffer + filled[r];
-                    arena[at..at + 4].copy_from_slice(&new.to_le_bytes());
+                    arena[at..at + 4].copy_from_slice(&order.to_le_bytes());
                     arena[at + 4..at + 8].copy_from_slice(&(to as u32).to_le_bytes());
-                    arena[at + 8..at + record].copy_from_slice(code);
+                    arena[at + 8..at + 16].copy_from_slice(id);
+                    arena[at + 16..at + record].copy_from_slice(code);
                     filled[r] += record;
                     if filled[r] + record > buffer {
                         flush(&arena, r, &mut filled).map_err(failed)?;
@@ -382,13 +332,28 @@ fn write_lists(
         return Err(refuse(format!("range {r}'s records do not fill its bytes")));
     }
 
-    // Pass 2: each range ordered in place, on `workers` threads.
+    // Pass 2: each range ordered and written at its place in FAISS's layout, which is
+    // smaller than its region: a record carries its order, list and id besides its code. A
+    // range's place ends before the next range's region starts, but overlaps earlier ranges'
+    // regions, so it is written only once every earlier range is read.
+    let entry = size + 8;
+    let mut places = Vec::with_capacity(ranges.len());
+    let mut at = prefix.len() as u64;
+    for range in &ranges {
+        places.push(at);
+        at += (range.end - range.start) / record as u64 * entry as u64;
+    }
+    let final_len = at;
     let largest = ranges
         .iter()
         .map(|range| (range.end - range.start) as usize)
         .max()
         .unwrap_or(0);
     let taken = AtomicUsize::new(0);
+    let read: Vec<std::sync::atomic::AtomicBool> = ranges
+        .iter()
+        .map(|_| std::sync::atomic::AtomicBool::new(false))
+        .collect();
     let fault: Mutex<Option<std::io::Error>> = Mutex::new(None);
     std::thread::scope(|scope| {
         for _ in 0..workers {
@@ -404,13 +369,36 @@ fn write_lists(
                 loop {
                     let r = taken.fetch_add(1, Ordering::Relaxed);
                     if r >= ranges.len() || fault.lock().expect("unpoisoned").is_some() {
+                        // A range nobody takes is never read; mark it so no writer waits.
+                        if r < ranges.len() {
+                            read[r].store(true, Ordering::Release);
+                        }
                         return;
                     }
                     let range = &ranges[r];
                     let (held, sorted) = scratch.split_at_mut(largest);
-                    let done = sort_range(&file, range, record, held, sorted, &mut keys)
-                        .and_then(|bytes| pacer.wrote(bytes));
+                    let done = sort_range(
+                        &file,
+                        range,
+                        record,
+                        held,
+                        sorted,
+                        &mut keys,
+                        || {
+                            read[r].store(true, Ordering::Release);
+                            while !read[..r].iter().all(|done| done.load(Ordering::Acquire)) {
+                                if fault.lock().expect("unpoisoned").is_some() {
+                                    return false;
+                                }
+                                std::thread::yield_now();
+                            }
+                            true
+                        },
+                        places[r],
+                    )
+                    .and_then(|bytes| pacer.wrote(bytes));
                     if let Err(error) = done {
+                        read[r].store(true, Ordering::Release);
                         fault.lock().expect("unpoisoned").get_or_insert(error);
                         return;
                     }
@@ -421,20 +409,14 @@ fn write_lists(
     if let Some(error) = fault.into_inner().expect("unpoisoned") {
         return Err(failed(error));
     }
+    file.set_len(final_len).map_err(failed)?;
     pacer.finish().map_err(failed)?;
     Ok(total)
 }
 
-/// Set bit `at`; whether it was set.
-fn take(bits: &mut [u64], at: u64) -> bool {
-    let (word, bit) = ((at / 64) as usize, 1u64 << (at % 64));
-    let was = bits[word] & bit != 0;
-    bits[word] |= bit;
-    was
-}
-
-/// Read `range`'s records, write them back as its lists: each list's codes, then its ids,
-/// ascending. The bytes written.
+/// Read `range`'s records, then — once `may_write` says so — write them at `place` as its
+/// lists: each list's codes, then its ids, by order. The bytes written.
+#[allow(clippy::too_many_arguments)]
 fn sort_range(
     file: &File,
     range: &Range,
@@ -442,38 +424,46 @@ fn sort_range(
     held: &mut [u8],
     sorted: &mut [u8],
     keys: &mut Vec<(u64, u32)>,
+    may_write: impl FnOnce() -> bool,
+    place: u64,
 ) -> std::io::Result<u64> {
     let len = (range.end - range.start) as usize;
+    let size = record - 16;
+    let out_len = len / record * (size + 8);
     if len == 0 {
+        may_write();
         return Ok(0);
     }
-    let (held, sorted) = (&mut held[..len], &mut sorted[..len]);
+    let (held, sorted) = (&mut held[..len], &mut sorted[..out_len]);
     fileio::read_exact_at(file, held, range.start)?;
     keys.clear();
     keys.extend(held.chunks_exact(record).enumerate().map(|(index, bytes)| {
-        let new = u32::from_le_bytes(bytes[..4].try_into().expect("four bytes"));
+        let order = u32::from_le_bytes(bytes[..4].try_into().expect("four bytes"));
         let list = u32::from_le_bytes(bytes[4..8].try_into().expect("four bytes"));
-        ((u64::from(list) << 32) | u64::from(new), index as u32)
+        ((u64::from(list) << 32) | u64::from(order), index as u32)
     }));
     keys.sort_unstable();
-    let size = record - 8;
     let (mut start, mut at) = (0, 0);
     while start < keys.len() {
         let list = keys[start].0 >> 32;
         let end = start + keys[start..].partition_point(|key| key.0 >> 32 == list);
         for &(_, index) in &keys[start..end] {
-            let from = index as usize * record + 8;
+            let from = index as usize * record + 16;
             sorted[at..at + size].copy_from_slice(&held[from..from + size]);
             at += size;
         }
-        for &(key, _) in &keys[start..end] {
-            sorted[at..at + 8].copy_from_slice(&i64::from(key as u32).to_le_bytes());
+        for &(_, index) in &keys[start..end] {
+            let from = index as usize * record + 8;
+            sorted[at..at + 8].copy_from_slice(&held[from..from + 8]);
             at += 8;
         }
         start = end;
     }
-    fileio::write_all_at(file, sorted, range.start)?;
-    Ok(len as u64)
+    if !may_write() {
+        return Err(std::io::Error::other("an earlier range failed"));
+    }
+    fileio::write_all_at(file, sorted, place)?;
+    Ok(out_len as u64)
 }
 
 #[cfg(test)]

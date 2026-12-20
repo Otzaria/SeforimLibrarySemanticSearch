@@ -82,7 +82,7 @@ impl Built {
         k: usize,
         nprobe: usize,
         selector: Option<&Selector>,
-    ) -> Vec<(u32, f32)> {
+    ) -> Vec<(i64, f32)> {
         unsafe { search_ivf(self.0, query, k, nprobe, selector) }.unwrap()
     }
 }
@@ -138,7 +138,7 @@ fn compact_codes_mapped_answer_as_in_memory_and_as_their_bytes_score() {
         let mut place = std::collections::HashMap::new();
         for list in 0..layout.nlist() {
             for (offset, id) in layout.ids(list).iter().enumerate() {
-                place.insert(id as u32, (list, offset));
+                place.insert(id, (list, offset));
             }
         }
         assert_eq!(place.len(), N);
@@ -185,7 +185,7 @@ fn a_non_residual_index_answers_as_in_memory_and_as_its_bytes_score() {
     let mut decoded = vec![0f32; DIM];
     for list in 0..layout.nlist() {
         for (offset, id) in layout.ids(list).iter().enumerate() {
-            place.insert(id as u32, (list, offset));
+            place.insert(id, (list, offset));
             layout.decode(list, offset, &mut decoded);
             let original = &data[id as usize * DIM..][..DIM];
             let off = decoded
@@ -243,9 +243,9 @@ fn every_list_probed_finds_the_best_codes() {
     let all = ivf.search(query, N, NLIST, None).unwrap();
     assert_eq!(all.len(), N, "every slot once");
     assert!(all.windows(2).all(|w| w[0].1 >= w[1].1));
-    let mut slots: Vec<u32> = all.iter().map(|&(slot, _)| slot).collect();
+    let mut slots: Vec<i64> = all.iter().map(|&(slot, _)| slot).collect();
     slots.sort_unstable();
-    assert!(slots.iter().copied().eq(0..N as u32));
+    assert!(slots.iter().copied().eq(0..N as i64));
     assert_eq!(ivf.search(query, 10, NLIST, None).unwrap(), all[..10]);
 }
 
@@ -258,11 +258,11 @@ fn a_selector_admits_only_its_slots_and_keeps_their_order() {
     let range = Selector::range(500, 540).unwrap();
     for query in vectors(10, 11).chunks(DIM) {
         let ranked = ivf.search(query, N, NLIST, None).unwrap();
-        let expect = |admit: &dyn Fn(u32) -> bool| -> Vec<(u32, f32)> {
+        let expect = |admit: &dyn Fn(u32) -> bool| -> Vec<(i64, f32)> {
             ranked
                 .iter()
                 .copied()
-                .filter(|&(slot, _)| admit(slot))
+                .filter(|&(slot, _)| admit(slot as u32))
                 .take(10)
                 .collect()
         };
@@ -358,17 +358,15 @@ fn what_is_not_an_inner_product_ivf_index_is_refused() {
 }
 
 #[test]
-fn labels_beyond_a_slot_are_errors_not_truncations() {
+fn ids_past_32_bits_come_back_whole() {
     let built = Built::new(
         &format!("IVF{NLIST},SQ8"),
         sys::METRIC_INNER_PRODUCT,
         1 << 33,
     );
     let (_dir, ivf) = written("wide_ids", &built);
-    assert!(matches!(
-        ivf.search(&vectors(1, 2), 3, NLIST, None),
-        Err(VectorStoreError::SearchFailed { .. })
-    ));
+    let found = ivf.search(&vectors(1, 2), 3, NLIST, None).unwrap();
+    assert!(found.iter().all(|&(id, _)| id >= 1 << 33), "{found:?}");
 }
 
 #[test]
@@ -458,10 +456,10 @@ fn the_real_index_answers_as_python_faiss() {
             let mut tie_swap = false;
             for (rank, (&(slot, score), &(id, wanted))) in found.iter().zip(&want).enumerate() {
                 max_delta = max_delta.max((f64::from(score) - wanted).abs());
-                if i64::from(slot) == id {
+                if slot == id {
                     continue;
                 }
-                let near_tie = match want.iter().position(|&(i, _)| i == i64::from(slot)) {
+                let near_tie = match want.iter().position(|&(i, _)| i == slot) {
                     Some(at) => (want[at].1 - wanted).abs() <= TOLERANCE,
                     None => (f64::from(score) - want[want.len() - 1].1).abs() <= TOLERANCE,
                 };

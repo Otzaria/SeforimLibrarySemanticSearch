@@ -108,6 +108,16 @@ def segment_over(tmp_path, shas, slot_records, d, format_version=3, name="seg.ox
                      keys=keys, params=f32_params(d), vectors=noise, flags=flags)
 
 
+def slots_of(segment_path, labels):
+    """The slots whose keys are `labels`, as the index names them."""
+    ids = ivf.key_ids(ivf.Segment(segment_path).slot_keys())
+    order = np.argsort(ids)
+    labels = np.asarray(labels)
+    at = np.searchsorted(ids[order], labels)
+    assert np.all(ids[order][np.minimum(at, len(ids) - 1)] == labels)
+    return order[at]
+
+
 def run(*argv):
     return ivf.main([str(a) for a in argv])
 
@@ -320,7 +330,7 @@ def build_from_warehouse(tmp_path, n=3000, d=16, records=4000, **kwargs):
     return wh, seg, vectors[slot_records], shas, vectors
 
 
-def test_a_warehouse_build_holds_every_slot_once_in_ascending_order(tmp_path):
+def test_a_warehouse_build_holds_every_slot_s_key_once_in_slot_order(tmp_path):
     wh, seg, x, _, _ = build_from_warehouse(tmp_path)
     out = tmp_path / "out"
     assert run("--segment", seg, "--warehouse", wh, "--nlist", 16, "--chunk", 700, "--threads", 2,
@@ -328,11 +338,11 @@ def test_a_warehouse_build_holds_every_slot_once_in_ascending_order(tmp_path):
     index = load(out / "seg.ivf.faiss")
     assert (index.ntotal, index.d, index.nlist, index.nprobe) == (3000, 16, 16, 16)
     ids = ivf.list_ids(faiss, index)
-    assert all(np.all(np.diff(i) > 0) for i in ids)
-    np.testing.assert_array_equal(np.sort(np.concatenate(ids)), np.arange(3000))
+    assert all(np.all(np.diff(slots_of(seg, i)) > 0) for i in ids if len(i))
+    np.testing.assert_array_equal(np.sort(slots_of(seg, np.concatenate(ids))), np.arange(3000))
     # The stored vectors are the warehouse's: each finds itself first, scanning every list.
     _, found = index.search(x, 1)
-    assert np.mean(found[:, 0] == np.arange(3000)) > 0.99
+    assert np.mean(slots_of(seg, found[:, 0]) == np.arange(3000)) > 0.99
     meta = json.loads((out / "seg.ivf.json").read_text())
     assert meta["vector_source"] == "warehouse" and meta["ntotal"] == 3000 and meta["nlist"] == 16
     assert meta["source"]["records"] == 4000 and meta["sha256"]["segment"] == ivf.sha256_file(seg)
@@ -371,7 +381,7 @@ def test_a_delta_reuses_the_base_quantizer_and_ranges(tmp_path):
     # Same quantizer and ranges, so the delta's codes are the ones the base would hold.
     rebuilt = faiss.read_index(str(base_path))
     rebuilt.reset()
-    rebuilt.add_with_ids(vectors[3990:4000], np.arange(10, dtype=np.int64))
+    rebuilt.add_with_ids(vectors[3990:4000], ivf.key_ids(ivf.Segment(delta).slot_keys()))
     codes = lambda index, l: faiss.rev_swig_ptr(index.invlists.get_codes(l),
                                                 index.invlists.list_size(l) * index.code_size).copy()
     for list_no in range(16):
@@ -395,9 +405,9 @@ def test_a_non_residual_base_codes_the_vectors_and_its_delta_inherits_it(tmp_pat
         codes = list_codes(base, list_no).reshape(len(ids), base.code_size)
         if len(ids):
             decoded = sq.decode(codes)
-            assert np.abs(decoded - x[ids]).max() < 0.02
+            assert np.abs(decoded - x[slots_of(seg, ids)]).max() < 0.02
     _, found = base.search(x, 1)
-    assert np.mean(found[:, 0] == np.arange(3000)) > 0.99
+    assert np.mean(slots_of(seg, found[:, 0]) == np.arange(3000)) > 0.99
     delta = segment_over(tmp_path, shas, np.arange(3990, 4000), 16, name="delta.oxv", flags=ivf.FLAG_DELTA)
     assert run("--segment", delta, "--warehouse", wh, "--base-index", base_path,
                "--out-dir", tmp_path / "delta") == 0
@@ -406,7 +416,7 @@ def test_a_non_residual_base_codes_the_vectors_and_its_delta_inherits_it(tmp_pat
     np.testing.assert_array_equal(faiss.vector_to_array(small.sq.trained), faiss.vector_to_array(base.sq.trained))
     rebuilt = faiss.read_index(str(base_path))
     rebuilt.reset()
-    rebuilt.add_with_ids(vectors[3990:4000], np.arange(10, dtype=np.int64))
+    rebuilt.add_with_ids(vectors[3990:4000], ivf.key_ids(ivf.Segment(delta).slot_keys()))
     for list_no in range(16):
         np.testing.assert_array_equal(list_codes(small, list_no), list_codes(rebuilt, list_no))
     assert json.loads((tmp_path / "delta/delta.ivf.json").read_text())["by_residual"] is False
@@ -488,7 +498,7 @@ def test_a_rotated_build_keeps_inner_products_and_stores_its_rotation(tmp_path):
     assert zlib.crc32(raw[98:98 + 16 * 16 * 4]) == crc
     index.nprobe = 16
     _, found = index.search(np.ascontiguousarray(x @ matrix.T), 1)
-    assert np.mean(found[:, 0] == np.arange(3000)) > 0.99
+    assert np.mean(slots_of(seg, found[:, 0]) == np.arange(3000)) > 0.99
     meta = json.loads((out / "seg.ivf.json").read_text())
     assert meta["rotation"] == {"file": "seg.ivf.rot", "seed": 7, "centroid_crc32": crc}
     assert meta["range"] == {"stat": "quantiles", "arg": 0.001}
@@ -515,7 +525,7 @@ def test_a_delta_takes_its_base_rotation(tmp_path):
     small.nprobe = 16
     matrix = ivf.rotation(3, 16)
     _, found = small.search(np.ascontiguousarray(vectors[3990:4000] @ matrix.T), 1)
-    np.testing.assert_array_equal(found[:, 0], np.arange(10))
+    np.testing.assert_array_equal(slots_of(delta, found[:, 0]), np.arange(10))
     # A rotation whose CRC names other centroids is refused.
     other = tmp_path / "other"
     assert run("--segment", seg, "--warehouse", wh, "--nlist", 16, "--seed", 99, "--out-dir", other) == 0
@@ -540,10 +550,10 @@ def test_compact_codes_are_built_and_named(tmp_path, codes, kind, code_size):
     assert type(index) is kind and index.code_size == code_size and index.by_residual
     assert ivf.codes_of(faiss, index) == codes
     ids = ivf.list_ids(faiss, index)
-    np.testing.assert_array_equal(np.sort(np.concatenate(ids)), np.arange(3000))
+    np.testing.assert_array_equal(np.sort(slots_of(seg, np.concatenate(ids))), np.arange(3000))
     index.nprobe = 16
     _, found = index.search(x, 1)
-    assert np.mean(found[:, 0] == np.arange(3000)) > 0.9
+    assert np.mean(slots_of(seg, found[:, 0]) == np.arange(3000)) > 0.9
     meta = json.loads((out / "seg.ivf.json").read_text())
     assert meta["codes"] == codes and meta["scores_alone"] is False
     if codes == "pq64":
@@ -577,7 +587,7 @@ def test_a_delta_takes_its_base_codes_and_their_training(tmp_path, codes):
     np.testing.assert_array_equal(faiss.vector_to_array(trained(small)), faiss.vector_to_array(trained(base)))
     rebuilt = faiss.read_index(str(base_path))
     rebuilt.reset()
-    rebuilt.add_with_ids(vectors[3990:4000], np.arange(10, dtype=np.int64))
+    rebuilt.add_with_ids(vectors[3990:4000], ivf.key_ids(ivf.Segment(delta).slot_keys()))
     for list_no in range(16):
         np.testing.assert_array_equal(list_codes(small, list_no), list_codes(rebuilt, list_no))
     assert json.loads((tmp_path / "delta/delta.ivf.json").read_text())["codes"] == codes

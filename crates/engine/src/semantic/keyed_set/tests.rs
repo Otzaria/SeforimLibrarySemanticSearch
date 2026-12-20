@@ -1,0 +1,596 @@
+//! Keyed sets end to end: install, search, crash, compact, retrain, scrub.
+
+use super::*;
+use crate::semantic::ivf::fixture::{keyed_vectors, Quantizer};
+use crate::semantic::oxv::codec::Codec;
+use crate::semantic::oxv::reader::Segment as OxvSegment;
+use crate::semantic::oxv::testing::{key, spec, write_segment, Random, TempDir, TestBook};
+use crate::semantic::segment_set::install::{Step, CRASH_AT};
+use crate::semantic::segment_set::{
+    InstallExpectation, ReleaseIvf, ReleaseManifest, ReleaseSegment,
+};
+use crate::semantic::versioning::{test_identity, test_provenance, StoreIdentity};
+use std::collections::{BTreeMap, BTreeSet};
+
+const DIM: usize = 32;
+const NLIST: usize = 4;
+
+fn identity() -> IndexVersion {
+    let mut identity = test_identity();
+    identity.model.embedding_dim = DIM as u32;
+    identity.store = StoreIdentity {
+        backend_id: crate::semantic::segment_set::STORE_BACKEND_ID.to_string(),
+        store_format_version: 2,
+        vector_precision: "i8-sym-vec".to_string(),
+        vector_normalization: None,
+    };
+    identity
+}
+
+fn expectation() -> InstallExpectation {
+    InstallExpectation {
+        identity: identity(),
+        published_manifest_sha256: None,
+    }
+}
+
+fn vector_of(n: u64) -> Vec<f32> {
+    Random(n.wrapping_mul(0x9E37_79B9) ^ 0xABCD).unit(DIM)
+}
+
+fn value(n: u64) -> u64 {
+    key(n).column_value()
+}
+
+/// A release of the texts `keys` (one book, `id:1`), its index on `base`'s quantizer for a
+/// delta: the manifest, and the index file.
+struct Release {
+    manifest: String,
+    index: PathBuf,
+}
+
+fn release(
+    dir: &TempDir,
+    version: u32,
+    from: Option<u32>,
+    keys: &[u64],
+    base: Option<&IvfLayout>,
+) -> Release {
+    let kind = if from.is_some() {
+        PackageKind::Delta
+    } else {
+        PackageKind::Base
+    };
+    let mut book = TestBook::named("id:1");
+    for (hint, &n) in keys.iter().enumerate() {
+        book.primary.push((key(n), hint as u32, vector_of(n)));
+    }
+    let mut spec = spec(kind, from.unwrap_or(0), version);
+    spec.identity_digest = identity().identity_digest();
+    let path = dir.join(&format!("{kind}-{version}.oxv"));
+    let written = write_segment(&path, spec, Codec::i8_sym_vec(DIM).unwrap(), &[book], &[]);
+    let mut manifest = ReleaseManifest::for_segment(
+        &written,
+        &identity(),
+        Codec::i8_sym_vec(DIM).unwrap().params_sha256(),
+        test_provenance(),
+        "2026-10-02T00:00:00Z".to_string(),
+    );
+    let segment = OxvSegment::open(&path).unwrap();
+    let items = keyed_vectors(&segment);
+    let quantizer = match base {
+        Some(base) => Quantizer::of(base),
+        None => Quantizer::fit(
+            &items.iter().map(|(_, v)| v.clone()).collect::<Vec<_>>(),
+            NLIST,
+        ),
+    };
+    let index = dir.join(&format!("{}.ivf.faiss", manifest.segment_id));
+    quantizer.write(&items, &index).unwrap();
+    let bytes = std::fs::read(&index).unwrap();
+    manifest.ivf = Some(ReleaseIvf {
+        index: ReleaseSegment {
+            sha256: files::sha256_hex(&bytes),
+            size: bytes.len() as u64,
+        },
+        nlist: NLIST as u32,
+        rotation: None,
+        base_segment_id: None,
+    });
+    Release {
+        manifest: manifest.to_json(),
+        index,
+    }
+}
+
+fn install_release(
+    dir: &Path,
+    release: &Release,
+) -> Result<crate::semantic::segment_set::ApplyReport, SemanticSearchError> {
+    install(
+        dir,
+        &release.manifest,
+        &IvfFiles {
+            index: &release.index,
+            rotation: None,
+        },
+        &expectation(),
+        &CancellationToken::new(),
+    )
+}
+
+/// Which texts the lines hold: key → `(book, window)`s.
+#[derive(Clone, Default)]
+struct Lines(BTreeMap<u64, Vec<(String, u8)>>);
+
+impl Lines {
+    fn of(keys: &[(u64, &str, u8)]) -> Self {
+        let mut lines = Self::default();
+        for &(n, book, window) in keys {
+            lines
+                .0
+                .entry(value(n))
+                .or_default()
+                .push((book.to_string(), window));
+        }
+        lines
+    }
+}
+
+/// A catalog over the set's own ids: every code's newest copy of a key some line holds is
+/// live, ordered by key.
+struct TestCatalog {
+    lines: Lines,
+    newest: BTreeMap<u64, u32>,
+    order: BTreeMap<u64, u32>,
+    positions: u32,
+}
+
+impl TestCatalog {
+    fn new(set: &KeyedSet, lines: &Lines) -> Self {
+        let mut newest = BTreeMap::new();
+        for seg in 0..set.segments.len() {
+            for position in 0..set.segments[seg].starts[set.segments[seg].starts.len() - 1] {
+                let key = set.key_at(seg as u16, position).unwrap();
+                newest.insert(key, set.bases[seg] + position);
+            }
+        }
+        let order = lines
+            .0
+            .keys()
+            .enumerate()
+            .map(|(i, &k)| (k, i as u32))
+            .collect();
+        Self {
+            lines: lines.clone(),
+            newest,
+            order,
+            positions: set.positions(),
+        }
+    }
+
+    fn key_of(&self, position: u32) -> Option<u64> {
+        self.newest
+            .iter()
+            .find(|(_, &p)| p == position)
+            .map(|(&k, _)| k)
+    }
+}
+
+impl KeyCatalog for TestCatalog {
+    fn role(&self, key: u64) -> Option<u8> {
+        self.lines.0.get(&key)?.iter().map(|(_, w)| *w).min()
+    }
+
+    fn admit(&self, books: &BookSet) -> Arc<Admitted> {
+        let mut pairs = Vec::new();
+        for (key, lines) in &self.lines.0 {
+            let Some(&position) = self.newest.get(key) else {
+                continue;
+            };
+            if let Some(window) = lines
+                .iter()
+                .filter(|(b, _)| books.contains(b))
+                .map(|(_, w)| *w)
+                .min()
+            {
+                pairs.push((position, window));
+            }
+        }
+        Arc::new(Admitted::new(pairs))
+    }
+
+    fn is_live(&self, position: u32) -> bool {
+        position < self.positions
+            && self
+                .key_of(position)
+                .is_some_and(|k| self.lines.0.contains_key(&k))
+    }
+
+    fn ordinal(&self, position: u32) -> Option<u32> {
+        self.key_of(position)
+            .and_then(|k| self.order.get(&k).copied())
+    }
+
+    fn windows(&self) -> u64 {
+        self.lines.0.len() as u64
+    }
+
+    fn key_file_sha256(&self) -> [u8; 32] {
+        [7; 32]
+    }
+
+    fn books(&self) -> u32 {
+        1
+    }
+}
+
+struct TestSource(Lines);
+
+impl KeyCatalogSource for TestSource {
+    fn catalog(&self, set: &KeyedSet) -> Result<Arc<dyn KeyCatalog>, String> {
+        Ok(Arc::new(TestCatalog::new(set, &self.0)))
+    }
+}
+
+fn open(dir: &Path, lines: &Lines) -> KeyedSet {
+    let mut set = KeyedSet::open(dir).unwrap();
+    let catalog = TestSource(lines.clone()).catalog(&set).unwrap();
+    set.attach(catalog);
+    set
+}
+
+const PENALTIES: Penalties = Penalties {
+    window: 0.04,
+    alias: 0.05,
+};
+
+fn search(set: &KeyedSet, n: u64, books: Option<&BookSet>) -> Vec<VectorHit> {
+    set.search(
+        &vector_of(n),
+        10,
+        books,
+        PENALTIES,
+        &CancellationToken::new(),
+    )
+    .unwrap()
+}
+
+/// `key(n)` as a hit names it: its first 8 bytes.
+fn narrow_key(n: u64) -> ChunkKey {
+    narrow(value(n))
+}
+
+#[test]
+fn a_base_and_a_delta_install_and_answer_by_key_through_the_catalog() {
+    let dir = TempDir::new("keyed_base_delta");
+    let set_dir = dir.join("set");
+    let base = release(&dir, 30, None, &(1..=40).collect::<Vec<_>>(), None);
+    let report = install_release(&set_dir, &base).unwrap();
+    assert_eq!((report.library_version, report.segments), (30, 1));
+    assert!(is_keyed(&set_dir));
+
+    // Text 3 is gone from every line; text 5 is now a line's second window.
+    let mut held: Vec<(u64, &str, u8)> = (1..=40)
+        .filter(|&n| n != 3)
+        .map(|n| (n, "id:1", 0))
+        .collect();
+    held.retain(|&(n, _, _)| n != 5);
+    held.push((5, "id:1", 1));
+    let lines = Lines::of(&held);
+    let set = open(&set_dir, &lines);
+    assert_eq!(search(&set, 7, None)[0].key, narrow_key(7));
+    assert!(search(&set, 3, None)
+        .iter()
+        .all(|hit| hit.key != narrow_key(3)));
+    let hit = search(&set, 5, None)
+        .into_iter()
+        .find(|hit| hit.key == narrow_key(5))
+        .unwrap();
+    assert_eq!((hit.window, hit.applied_penalty), (1, 0.04));
+    assert!(set.decode(0, 0, ChunkKey([0; 16])).is_none());
+
+    // A delta of new texts on the base's quantizer; text 9 shipped again.
+    let delta = release(&dir, 31, Some(30), &[41, 42, 9], Some(set.layout(0)));
+    drop(set);
+    assert_eq!(install_release(&set_dir, &delta).unwrap().segments, 2);
+    assert!(install_release(&set_dir, &delta).unwrap().already_applied);
+    let mut held = held.clone();
+    held.extend([(41, "id:2", 0), (42, "id:1", 0)]);
+    let lines = Lines::of(&held);
+    let set = open(&set_dir, &lines);
+    assert_eq!(set.info().library_version, 31);
+    let hits = search(&set, 41, None);
+    assert_eq!(hits[0].key, narrow_key(41));
+    let nine = search(&set, 9, None);
+    assert_eq!(
+        nine.iter().filter(|hit| hit.key == narrow_key(9)).count(),
+        1
+    );
+    assert_eq!(nine[0].seg, 1, "the newest copy serves");
+
+    // A filter reaches only its books' codes, at the scores the codes have.
+    let books: BookSet = ["id:2"].into_iter().collect();
+    let filtered = search(&set, 41, Some(&books));
+    assert_eq!(
+        filtered.iter().map(|hit| hit.key).collect::<Vec<_>>(),
+        vec![narrow_key(41)]
+    );
+    assert!((filtered[0].score - hits[0].score).abs() < 1e-4);
+    let (seg, position) = (filtered[0].seg, filtered[0].slot);
+    let decoded = set.decode(seg, position, key(41)).unwrap();
+    let dot: f32 = decoded.iter().zip(vector_of(41)).map(|(a, b)| a * b).sum();
+    assert!(
+        (dot - filtered[0].score).abs() < 1e-3,
+        "{dot} {}",
+        filtered[0].score
+    );
+}
+
+#[test]
+fn a_delta_that_does_not_apply_is_refused_before_anything_changes() {
+    let dir = TempDir::new("keyed_refused");
+    let set_dir = dir.join("set");
+    let base = release(&dir, 30, None, &(1..=20).collect::<Vec<_>>(), None);
+    let orphan = release(&dir, 31, Some(30), &(21..=30).collect::<Vec<_>>(), None);
+    let error = install_release(&set_dir, &orphan).unwrap_err().to_string();
+    assert!(error.contains("no base"), "{error}");
+    install_release(&set_dir, &base).unwrap();
+    let before = files::read_pointer(&set_dir, CURRENT).unwrap();
+    // Trained on its own vectors: another quantizer.
+    let error = install_release(&set_dir, &orphan).unwrap_err().to_string();
+    assert!(error.contains("quantizer"), "{error}");
+    let layout = IvfLayout::open(&dir.join(&format!(
+        "{}.ivf.faiss",
+        serde_json::from_str::<ReleaseManifest>(&base.manifest).unwrap().segment_id
+    )))
+    .unwrap();
+    let gap = release(&dir, 33, Some(32), &[31], Some(&layout));
+    let error = install_release(&set_dir, &gap).unwrap_err().to_string();
+    assert!(error.contains("stands at 30"), "{error}");
+    assert_eq!(files::read_pointer(&set_dir, CURRENT).unwrap(), before);
+}
+
+#[test]
+fn a_crash_at_any_step_leaves_the_old_generation_or_the_new() {
+    for step in [
+        Step::Staged,
+        Step::Moved,
+        Step::GenerationWritten,
+        Step::PreviousWritten,
+        Step::CurrentFlipped,
+    ] {
+        let dir = TempDir::new("keyed_crash");
+        let set_dir = dir.join("set");
+        let base = release(&dir, 30, None, &(1..=20).collect::<Vec<_>>(), None);
+        install_release(&set_dir, &base).unwrap();
+        let layout = IvfLayout::open(
+            &set_dir.join(
+                &KeyedSet::open(&set_dir).unwrap().document.segments[0]
+                    .index
+                    .file,
+            ),
+        )
+        .unwrap();
+        let delta = release(&dir, 31, Some(30), &[21, 22], Some(&layout));
+        CRASH_AT.with(|crash| crash.set(Some(step)));
+        assert!(install_release(&set_dir, &delta).is_err(), "{step:?}");
+        CRASH_AT.with(|crash| crash.set(None));
+        let version = KeyedSet::open(&set_dir).unwrap().library_version();
+        assert_eq!(
+            version,
+            if step == Step::CurrentFlipped { 31 } else { 30 },
+            "{step:?}"
+        );
+        let again = install_release(&set_dir, &delta).unwrap();
+        assert_eq!(again.library_version, 31, "{step:?}");
+        let set = KeyedSet::open(&set_dir).unwrap();
+        assert_eq!(set.positions(), 22, "{step:?}");
+    }
+}
+
+#[test]
+fn compaction_keeps_the_live_codes_in_the_catalog_s_order_and_answers_alike() {
+    let dir = TempDir::new("keyed_compact");
+    let set_dir = dir.join("set");
+    let base = release(&dir, 30, None, &(1..=40).collect::<Vec<_>>(), None);
+    install_release(&set_dir, &base).unwrap();
+    let layout = IvfLayout::open(
+        &set_dir.join(
+            &KeyedSet::open(&set_dir).unwrap().document.segments[0]
+                .index
+                .file,
+        ),
+    )
+    .unwrap();
+    install_release(
+        &set_dir,
+        &release(&dir, 31, Some(30), &[41, 42, 9], Some(&layout)),
+    )
+    .unwrap();
+    drop(layout);
+    let held: Vec<(u64, &str, u8)> = (1..=42)
+        .filter(|n| n % 4 != 0)
+        .map(|n| (n, "id:1", 0))
+        .collect();
+    let lines = Lines::of(&held);
+    let before = open(&set_dir, &lines);
+    let queries = [1u64, 9, 13, 41];
+    let answers: Vec<Vec<(ChunkKey, f32)>> = queries
+        .iter()
+        .map(|&q| {
+            search(&before, q, None)
+                .iter()
+                .map(|h| (h.key, h.score))
+                .collect()
+        })
+        .collect();
+    drop(before);
+    let policy = CompactionPolicy {
+        force: true,
+        ..CompactionPolicy::default()
+    };
+    let report = compact(
+        &set_dir,
+        &policy,
+        &TestSource(lines.clone()),
+        &CancellationToken::new(),
+    )
+    .unwrap();
+    assert!(report.compacted);
+    assert_eq!(
+        (report.vectors_before, report.vectors_after),
+        (43, held.len() as u64)
+    );
+    let after = open(&set_dir, &lines);
+    assert_eq!(after.document.segments.len(), 1);
+    assert_eq!(after.document.segments[0].kind, PackageKind::Compacted);
+    for (q, answer) in queries.iter().zip(&answers) {
+        let now: Vec<(ChunkKey, f32)> = search(&after, *q, None)
+            .iter()
+            .map(|h| (h.key, h.score))
+            .collect();
+        assert_eq!(now.len(), answer.len());
+        for ((k1, s1), (k2, s2)) in now.iter().zip(answer) {
+            assert_eq!(k1, k2, "query {q}");
+            assert!((s1 - s2).abs() < 1e-5);
+        }
+    }
+    // Each list's codes follow the catalog's order: by key here.
+    let layout = after.layout(0);
+    for list in 0..layout.nlist() {
+        let ids: Vec<u64> = layout.ids(list).iter().map(|id| id as u64).collect();
+        assert!(ids.windows(2).all(|pair| pair[0] < pair[1]), "list {list}");
+    }
+}
+
+#[test]
+fn a_retrain_moves_every_live_code_to_the_list_its_first_window_is_given() {
+    let dir = TempDir::new("keyed_retrain");
+    let set_dir = dir.join("set");
+    let base = release(&dir, 30, None, &(1..=40).collect::<Vec<_>>(), None);
+    install_release(&set_dir, &base).unwrap();
+    let held: Vec<(u64, &str, u8)> = (1..=40)
+        .filter(|n| n % 5 != 0)
+        .map(|n| (n, "id:1", 0))
+        .collect();
+    let lines = Lines::of(&held);
+    let set = open(&set_dir, &lines);
+    let layout = set.layout(0);
+    let mut centroids: Vec<f32> = (0..NLIST).flat_map(|list| layout.centroid(list)).collect();
+    centroids.iter_mut().for_each(|x| *x = -*x);
+    let centroid_bytes: Vec<u8> = centroids.iter().flat_map(|x| x.to_le_bytes()).collect();
+    let windows = lines.0.len();
+    let assignment: Vec<u8> = (0..windows)
+        .flat_map(|w| ((w % NLIST) as u16).to_le_bytes())
+        .collect();
+    std::fs::write(dir.join("c.f32"), &centroid_bytes).unwrap();
+    std::fs::write(dir.join("a.u16"), &assignment).unwrap();
+    let manifest = RetrainManifest {
+        format: RETRAIN_FORMAT.to_string(),
+        format_version: RETRAIN_FORMAT_VERSION,
+        retrain_id: "r1".to_string(),
+        identity_digest: identity().identity_digest_hex(),
+        library_version: 30,
+        keys_sha256: crate::semantic::versioning::hex(&[7; 32]),
+        windows: windows as u64,
+        d: DIM,
+        nlist: NLIST,
+        codes: "sq8".to_string(),
+        by_residual: false,
+        rotated: false,
+        sq_sha256: files::sha256_hex(&layout.sq_bytes()),
+        centroids: RetrainFile {
+            file: "c.f32".to_string(),
+            sha256: files::sha256_hex(&centroid_bytes),
+            size: centroid_bytes.len() as u64,
+        },
+        assignment: RetrainFile {
+            file: "a.u16".to_string(),
+            sha256: files::sha256_hex(&assignment),
+            size: assignment.len() as u64,
+        },
+    };
+    let codes: BTreeMap<u64, Vec<u8>> = (0..NLIST)
+        .flat_map(|list| {
+            let ids: Vec<i64> = layout.ids(list).iter().collect();
+            ids.into_iter()
+                .enumerate()
+                .map(move |(at, id)| (id as u64, layout.code(list, at).to_vec()))
+        })
+        .collect();
+    drop(set);
+    let json = serde_json::to_string(&manifest).unwrap();
+    let files_given = RetrainFiles {
+        manifest_json: &json,
+        centroids: &dir.join("c.f32"),
+        assignment: &dir.join("a.u16"),
+    };
+    let report = install_retrain_within(
+        &set_dir,
+        &files_given,
+        None,
+        &TestSource(lines.clone()),
+        &CancellationToken::new(),
+        200,
+    )
+    .unwrap();
+    assert!(!report.already_applied);
+    assert_eq!((report.vectors, report.dropped), (held.len() as u64, 8));
+    let after = open(&set_dir, &lines);
+    let layout = after.layout(0);
+    assert_eq!(layout.all_centroid_bytes(), &centroid_bytes[..]);
+    let order: BTreeMap<u64, usize> = lines.0.keys().enumerate().map(|(i, &k)| (k, i)).collect();
+    let mut seen = BTreeSet::new();
+    for list in 0..NLIST {
+        for (at, id) in layout.ids(list).iter().enumerate() {
+            let key = id as u64;
+            assert_eq!(order[&key] % NLIST, list);
+            assert_eq!(layout.code(list, at), &codes[&key][..]);
+            seen.insert(key);
+        }
+    }
+    assert_eq!(seen.len(), held.len());
+    drop(after);
+    let again = install_retrain_within(
+        &set_dir,
+        &files_given,
+        None,
+        &TestSource(lines),
+        &CancellationToken::new(),
+        200,
+    )
+    .unwrap();
+    assert!(again.already_applied);
+}
+
+#[test]
+fn a_scrub_condemns_a_damaged_index_and_the_set_falls_back() {
+    let dir = TempDir::new("keyed_scrub");
+    let set_dir = dir.join("set");
+    let base = release(&dir, 30, None, &(1..=20).collect::<Vec<_>>(), None);
+    install_release(&set_dir, &base).unwrap();
+    let file = set_dir.join(
+        &KeyedSet::open(&set_dir).unwrap().document.segments[0]
+            .index
+            .file,
+    );
+    let layout = IvfLayout::open(&file).unwrap();
+    let delta = release(&dir, 31, Some(30), &[21], Some(&layout));
+    drop(layout);
+    install_release(&set_dir, &delta).unwrap();
+    assert!(scrub(&set_dir, &CancellationToken::new()).is_ok());
+    let delta_file = set_dir.join(
+        &KeyedSet::open(&set_dir).unwrap().document.segments[1]
+            .index
+            .file,
+    );
+    let mut bytes = std::fs::read(&delta_file).unwrap();
+    let last = bytes.len() - 9;
+    bytes[last] ^= 0xFF;
+    std::fs::write(&delta_file, &bytes).unwrap();
+    assert!(scrub(&set_dir, &CancellationToken::new()).is_err());
+    let set = KeyedSet::open(&set_dir).unwrap();
+    assert!(set.info().recovered_from_previous);
+    assert_eq!(set.library_version(), 30);
+}

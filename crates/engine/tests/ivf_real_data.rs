@@ -1,11 +1,11 @@
-//! `semantic::ivf` against a real index, segment and queries, checked against Python FAISS.
+//! `semantic::ivf` against a real index and queries, checked against Python FAISS.
 //!
 //! Ignored, and a no-op unless `OTZARIA_IVF_REAL=1`. Run it optimized:
 //!
 //! ```text
-//! OTZARIA_IVF_REAL=1 OTZARIA_IVF_INDEX=…/X.ivf.faiss OTZARIA_IVF_SEGMENT=…/X.oxv \
+//! OTZARIA_IVF_REAL=1 OTZARIA_IVF_INDEX=…/X.ivf.faiss \
 //! OTZARIA_IVF_QUERIES=…/queries.f32 OTZARIA_IVF_REFERENCE=…/ref \
-//! OTZARIA_IVF_OUT=…/scratch cargo test --release --test ivf_real_data -- --ignored --nocapture
+//! cargo test --release --test ivf_real_data -- --ignored --nocapture
 //! ```
 //!
 //! `OTZARIA_IVF_REFERENCE` holds what Python FAISS 1.16.1 reports for the index: `sizes.u64`
@@ -13,8 +13,6 @@
 //! and for the queries at `nprobe = 64`, `k = 80`: `labels.i64` and `distances.f32`.
 
 use otzaria_semantic_search::semantic::ivf::layout::IvfLayout;
-use otzaria_semantic_search::semantic::ivf::runs::{build_runs, Run, Runs};
-use otzaria_semantic_search::semantic::oxv::reader::Segment;
 use std::path::PathBuf;
 use std::time::Instant;
 
@@ -36,13 +34,12 @@ fn read_le<const N: usize, T>(path: &PathBuf, decode: fn([u8; N]) -> T) -> Vec<T
 }
 
 #[test]
-#[ignore = "needs a real index, segment and FAISS reference; set OTZARIA_IVF_REAL=1"]
+#[ignore = "needs a real index and FAISS reference; set OTZARIA_IVF_REAL=1"]
 fn a_real_index_reads_scores_and_maps_as_faiss_does() {
     if std::env::var("OTZARIA_IVF_REAL").as_deref() != Ok("1") {
         return;
     }
     let reference = env_path("OTZARIA_IVF_REFERENCE");
-    let out = env_path("OTZARIA_IVF_OUT");
 
     let started = Instant::now();
     let layout = IvfLayout::open(&env_path("OTZARIA_IVF_INDEX")).unwrap();
@@ -142,84 +139,6 @@ fn a_real_index_reads_scores_and_maps_as_faiss_does() {
     );
     assert!(worst < 1e-5, "worst difference {worst}");
     assert!(overlap as f64 >= 0.999 * total as f64);
-
-    // The runs table.
-    let segment = Segment::open(&env_path("OTZARIA_IVF_SEGMENT")).unwrap();
-    let started = Instant::now();
-    let runs = build_runs(&layout, &segment).unwrap();
-    let build = started.elapsed();
-    let path = out.join("real.ivf.runs");
-    runs.write(&path).unwrap();
-    let started = Instant::now();
-    let opened = Runs::open(&path, &layout, &segment).unwrap();
-    let open = started.elapsed();
-    let started = Instant::now();
-    opened.verify(&layout, &segment).unwrap();
-    let verify = started.elapsed();
-    assert_eq!(opened.all(), runs.all());
-    let covered: u64 = runs.all().iter().map(|r| u64::from(r.count)).sum();
-    let records = u64::from(segment.slot_count()) + u64::from(segment.extra_count());
-    // Each book's distinct slots: its primary range, and extras outside it, once each.
-    let mut distinct = 0u64;
-    for book in segment.books() {
-        let mut outside: Vec<u32> = book
-            .extras
-            .clone()
-            .map(|e| segment.extra(e).0)
-            .filter(|slot| !book.slots.contains(slot))
-            .collect();
-        outside.sort_unstable();
-        outside.dedup();
-        distinct += u64::from(book.slots.end - book.slots.start) + outside.len() as u64;
-    }
-    println!(
-        "runs: {} books, {} runs, {} bytes, built in {build:?}, opened in {open:?}, \
-         verified in {verify:?}; they cover {covered} slots for {records} records ({} slots a book reaches \
-         twice)",
-        runs.book_count(),
-        runs.run_count(),
-        std::fs::metadata(&path).unwrap().len(),
-        records - covered
-    );
-    assert_eq!(covered, distinct);
-
-    // Narrow-filter exact scans, warm, at a few book sizes.
-    let query = &queries[..d];
-    let scorer = layout.scorer(query).unwrap();
-    let reach = |b: usize| {
-        runs.runs_of(b)
-            .iter()
-            .map(|r| r.count as usize)
-            .sum::<usize>()
-    };
-    for target in [100usize, 2_000, 50_000] {
-        let book = (0..runs.book_count())
-            .min_by_key(|&b| reach(b).abs_diff(target))
-            .unwrap();
-        let book_runs: &[Run] = runs.runs_of(book);
-        let vectors = reach(book);
-        let mut scores = Vec::with_capacity(vectors);
-        scorer.score_runs(book_runs, &mut scores);
-        let rounds = (2_000_000 / vectors.max(1)).clamp(3, 2_000);
-        let started = Instant::now();
-        for _ in 0..rounds {
-            scores.clear();
-            scorer.score_runs(book_runs, &mut scores);
-            std::hint::black_box(&scores);
-        }
-        let each = started.elapsed() / rounds as u32;
-        println!(
-            "book {book}: {vectors} vectors in {} runs over {} lists — {each:?} a scan, {:.1} \
-             ns a vector",
-            book_runs.len(),
-            {
-                let mut lists: Vec<u32> = book_runs.iter().map(|r| r.list).collect();
-                lists.dedup();
-                lists.len()
-            },
-            each.as_nanos() as f64 / vectors as f64
-        );
-    }
 }
 
 fn ids_bytes(layout: &IvfLayout, list: usize) -> Vec<u8> {

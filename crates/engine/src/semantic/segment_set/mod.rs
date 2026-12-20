@@ -15,9 +15,7 @@
 //! |---|---|---|
 //! | [`SegmentSet::open`] | the directory | nothing, unless it can clean up after a crash |
 //! | [`install_package`] | a segment and its release manifest | a new generation |
-//! | [`install_package_with_ivf`] | the same, and the IVF files the manifest names | a new generation, the index beside its segment |
 //! | [`compact()`] | the set, optionally the live index's keys | a new generation of one segment |
-//! | [`install_ivf_retrain`] | a server's retrain release for the set's indexes | a compaction, its codes moved to the release's lists |
 //! | [`retire_previous`] | the directory | drops `PREVIOUS`, and its garbage with it |
 //! | [`info()`] | the directory | nothing |
 //! | [`scrub`] | the directory | marks a damaged segment |
@@ -35,30 +33,18 @@
 //! `CURRENT`'s generation without falling back may give it up with [`retire_previous`].
 
 mod compact;
-mod files;
-mod install;
-#[cfg(all(test, feature = "faiss-ivf"))]
-mod ivf_tests;
-mod origin;
-mod retrain;
-mod retry;
-mod sidecar;
-mod space;
+pub(crate) mod files;
+pub(crate) mod install;
+pub(crate) mod retry;
+pub(crate) mod space;
 #[cfg(test)]
 mod tests;
-#[cfg(all(test, feature = "faiss-ivf"))]
-mod vectorless_tests;
 
 pub use compact::{compact, CompactionPolicy, CompactionReport};
 pub use install::{
-    install_package, install_package_with_ivf, ApplyReport, InstallExpectation, InstallSource,
-    IvfFiles, ReleaseFile, ReleaseIvf, ReleaseManifest, ReleaseSegment,
+    install_package, ApplyReport, InstallExpectation, InstallSource, ReleaseFile, ReleaseIvf,
+    ReleaseManifest, ReleaseSegment,
 };
-pub use retrain::{
-    install_ivf_retrain, install_ivf_retrain_within, RetrainFile, RetrainFiles, RetrainManifest,
-    RetrainReport, RetrainSegment, RETRAIN_FORMAT, RETRAIN_FORMAT_VERSION,
-};
-pub use sidecar::{install_ivf, IvfInstallReport, IvfSource};
 
 use crate::cancellation::CancellationToken;
 use crate::distribution::package::PackageKind;
@@ -174,21 +160,6 @@ pub struct SegmentSet {
     reverse: Vec<ReverseLink>,
     duplicate_slots: DuplicateSlots,
     info: SetInfo,
-    /// Each segment's IVF index, when one sits beside it and opens; always, for a vectorless
-    /// segment.
-    #[cfg(feature = "faiss-ivf")]
-    ivf: Vec<Option<crate::semantic::ivf::SegmentIvf>>,
-    /// Off, every segment with vectors of its own is scanned: what a comparison with the
-    /// exact scan needs. A vectorless segment is searched through its index regardless.
-    #[cfg(feature = "faiss-ivf")]
-    use_ivf: bool,
-    /// On, the IVF only picks candidates, and the scan's scorer scores them.
-    #[cfg(feature = "faiss-ivf")]
-    ivf_rerank: bool,
-    /// Off, a filtered search scans the filter's slots of every segment that holds its
-    /// vectors instead of probing the index.
-    #[cfg(feature = "faiss-ivf")]
-    ivf_for_filters: bool,
 }
 
 impl std::fmt::Debug for SegmentSet {
@@ -367,35 +338,6 @@ impl SegmentSet {
             .map(|links| links.iter().filter(|link| link.target().is_none()).count() as u64)
             .collect();
         let info = info_of(&document, &dead, &unresolved, false);
-        // A damaged or foreign index costs speed, never results: its segment is scanned. A
-        // vectorless segment cannot be: without its index the generation does not open.
-        #[cfg(feature = "faiss-ivf")]
-        let ivf = segments
-            .iter()
-            .map(
-                |segment| match crate::semantic::ivf::SegmentIvf::open_beside(segment) {
-                    Ok(Some(ivf)) => Ok(Some(ivf)),
-                    Ok(None) if !segment.has_vectors() => {
-                        Err(no_index(segment, "none sits beside it".to_string()))
-                    }
-                    Err(error) if !segment.has_vectors() => {
-                        Err(no_index(segment, error.to_string()))
-                    }
-                    Ok(None) => Ok(None),
-                    Err(error) => {
-                        log::warn!("{}: IVF index not used: {error}", segment.path().display());
-                        Ok(None)
-                    }
-                },
-            )
-            .collect::<Result<_, SemanticSearchError>>()?;
-        #[cfg(not(feature = "faiss-ivf"))]
-        if let Some(segment) = segments.iter().find(|segment| !segment.has_vectors()) {
-            return Err(no_index(
-                segment,
-                "this build searches no IVF index (feature faiss-ivf)".to_string(),
-            ));
-        }
         Ok(Self {
             dir: dir.to_path_buf(),
             pointer: pointer.clone(),
@@ -406,14 +348,6 @@ impl SegmentSet {
             reverse,
             duplicate_slots: DuplicateSlots::default(),
             info,
-            #[cfg(feature = "faiss-ivf")]
-            ivf,
-            #[cfg(feature = "faiss-ivf")]
-            use_ivf: true,
-            #[cfg(feature = "faiss-ivf")]
-            ivf_rerank: false,
-            #[cfg(feature = "faiss-ivf")]
-            ivf_for_filters: true,
         })
     }
 
@@ -476,96 +410,7 @@ impl SegmentSet {
             segments: &views,
             reverse_links: &self.reverse,
         };
-        #[cfg(feature = "faiss-ivf")]
-        if let Some(ivfs) = self.ivf_views(request.books.is_some()) {
-            return scan::scan_ivf(
-                &set,
-                &ivfs,
-                query,
-                &prepared,
-                request,
-                also,
-                penalties,
-                cancel,
-                self.ivf_rerank,
-            );
-        }
         scan::scan_with_penalties(&set, &prepared, request, also, penalties, cancel)
-    }
-
-    /// Whether searches go through the segments' IVF indexes where they have one. On by
-    /// default; off, every search is the exact scan.
-    #[cfg(feature = "faiss-ivf")]
-    pub fn set_use_ivf(&mut self, on: bool) {
-        self.use_ivf = on;
-    }
-
-    /// Whether a segment that holds its vectors, searched through its IVF index, has every
-    /// slot scored from them as the exact scan scores it — the candidates the IVF returns,
-    /// the slots a filter gathers or a host names, `decode_slot` — so the IVF only decides
-    /// which slots are weighed. Off by default: every slot of an indexed segment then
-    /// carries the index's 8-bit score, as a vectorless segment's always does — except a
-    /// segment whose index holds coarser codes (SQ4, PQ), which only pick candidates and is
-    /// always scored from its vectors.
-    #[cfg(feature = "faiss-ivf")]
-    pub fn set_ivf_rerank(&mut self, on: bool) {
-        self.ivf_rerank = on;
-    }
-
-    /// Whether a search filtered to some books goes through the IVF indexes of segments
-    /// that hold their vectors. On by default; off, those segments scan exactly the
-    /// filter's slots — contiguous runs of their VECTORS — and only vectorless segments
-    /// are probed. A segment whose index holds coarser codes than SQ8 is scanned so under a
-    /// filter regardless: its codes cannot score the filter's slots.
-    #[cfg(feature = "faiss-ivf")]
-    pub fn set_ivf_for_filters(&mut self, on: bool) {
-        self.ivf_for_filters = on;
-    }
-
-    /// How many segments have an IVF index open.
-    #[cfg(feature = "faiss-ivf")]
-    pub fn ivf_segments(&self) -> usize {
-        self.ivf.iter().filter(|ivf| ivf.is_some()).count()
-    }
-
-    /// Segment `seg`'s index, when searches go through it: always for a vectorless
-    /// segment, and for one with its own vectors while IVF searches are on and its codec's
-    /// ranks compare with the index's cosines — under a filter, only while filters go
-    /// through indexes and its codes score slots alone. How the slots it reaches are then
-    /// scored is [`scan::ranks_through_index`]'s to decide.
-    #[cfg(feature = "faiss-ivf")]
-    fn ivf_in_use(&self, seg: usize, filtered: bool) -> Option<&crate::semantic::ivf::SegmentIvf> {
-        let segment = &self.segments[seg];
-        self.ivf[seg].as_ref().filter(|ivf| {
-            !segment.has_vectors()
-                || (self.use_ivf
-                    && (!filtered || (self.ivf_for_filters && ivf.vectors().kind().scores_alone()))
-                    && segment.codec().ranks_are_cosines())
-        })
-    }
-
-    #[cfg(feature = "faiss-ivf")]
-    fn ivf_views(&self, filtered: bool) -> Option<Vec<Option<&crate::semantic::ivf::SegmentIvf>>> {
-        let views: Vec<_> = (0..self.segments.len())
-            .map(|seg| self.ivf_in_use(seg, filtered))
-            .collect();
-        views.iter().any(Option::is_some).then_some(views)
-    }
-
-    /// What scores each segment's single slots in place of its VECTORS: its index, where
-    /// searches go through it.
-    fn slot_indexes(&self, filtered: bool) -> Vec<Option<&crate::semantic::ivf::IvfVectors>> {
-        #[cfg(feature = "faiss-ivf")]
-        {
-            (0..self.segments.len())
-                .map(|seg| self.ivf_in_use(seg, filtered).map(|ivf| ivf.vectors()))
-                .collect()
-        }
-        #[cfg(not(feature = "faiss-ivf"))]
-        {
-            let _ = filtered;
-            vec![None; self.segments.len()]
-        }
     }
 
     pub(crate) fn scan_selected(
@@ -582,18 +427,7 @@ impl SegmentSet {
             segments: &views,
             reverse_links: &self.reverse,
         };
-        let indexes = self.slot_indexes(request.books.is_some());
-        scan::scan_selected(
-            &set,
-            &indexes,
-            query,
-            &prepared,
-            request,
-            selected,
-            penalties,
-            cancel,
-            self.ivf_rerank(),
-        )
+        scan::scan_selected(&set, &prepared, request, selected, penalties, cancel)
     }
 
     /// The same ordered hits as [`Self::scan`] for each query. Scanning the vectors
@@ -624,13 +458,6 @@ impl SegmentSet {
         penalties: ScanPenalties,
         cancel: &CancellationToken,
     ) -> Result<Vec<Vec<VectorHit>>, VectorStoreError> {
-        #[cfg(feature = "faiss-ivf")]
-        if self.ivf_views(request.books.is_some()).is_some() {
-            return queries
-                .iter()
-                .map(|query| self.scan_with_penalties(query, request, &[], penalties, cancel))
-                .collect();
-        }
         let prepared = scan::prepare_queries(queries, self.codec(), cancel)?;
         let views = self.scan_views();
         let set = ScanSet {
@@ -850,17 +677,6 @@ impl SegmentSet {
         if !segment.key(slot.slot).same_text(slot.key) {
             return false;
         }
-        if let Some(index) = self.slot_indexes(false)[slot.seg as usize]
-            .filter(|index| scan::ranks_through_index(segment, index, self.ivf_rerank()))
-        {
-            return match index.decode(slot.slot, out) {
-                Ok(()) => true,
-                Err(error) => {
-                    log::error!("{error}");
-                    false
-                }
-            };
-        }
         segment.codec().decode(
             segment.vector(slot.slot),
             segment.vector_scale(slot.slot),
@@ -891,14 +707,12 @@ impl SegmentSet {
         };
         scan::score_slots_many(
             &set,
-            &self.slot_indexes(false),
             self.codec(),
             &self.duplicate_slots,
             queries,
             slots,
             window_penalty,
             cancel,
-            self.ivf_rerank(),
         )
     }
 
@@ -916,27 +730,7 @@ impl SegmentSet {
             segments: &views,
             reverse_links: &self.reverse,
         };
-        scan::score_selected_slots_many(
-            &set,
-            &self.slot_indexes(false),
-            self.codec(),
-            queries,
-            slots,
-            cancel,
-            self.ivf_rerank(),
-        )
-    }
-
-    /// Whether a full indexed segment's slots are scored from its own vectors.
-    fn ivf_rerank(&self) -> bool {
-        #[cfg(feature = "faiss-ivf")]
-        {
-            self.ivf_rerank
-        }
-        #[cfg(not(feature = "faiss-ivf"))]
-        {
-            false
-        }
+        scan::score_selected_slots_many(&set, self.codec(), queries, slots, cancel)
     }
 
     pub fn info(&self) -> &SetInfo {
@@ -996,17 +790,6 @@ impl SegmentSet {
     pub(crate) fn links(&self) -> &[Vec<Link>] {
         &self.links
     }
-}
-
-/// A vectorless segment whose index cannot be used, and `why`.
-fn no_index(segment: &Segment, why: String) -> SemanticSearchError {
-    VectorStoreError::OpenFailed {
-        reason: format!(
-            "segment {} keeps its vectors in its IVF index, and it cannot be searched: {why}",
-            segment.path().display()
-        ),
-    }
-    .into()
 }
 
 fn nothing_installed(dir: &Path) -> SemanticSearchError {
@@ -1169,21 +952,13 @@ pub fn info(dir: &Path) -> Result<Option<SetInfo>, SemanticSearchError> {
 }
 
 /// Read every block of every segment of the live generation and check its CRC, and every
-/// occurrence row, then the whole runs table of every index that opens beside a segment —
-/// the checks opening leaves out, run on demand. A segment that fails is condemned by a verdict
+/// occurrence row — the checks opening leaves out, run on demand. A segment that fails is condemned by a verdict
 /// (`segments/<id>.corrupt`) naming the SHA-256 of the bytes that failed, so every later open
 /// and [`info()`] pass its generation over rather than serve it, until an install writes or
 /// verifies the segment again; and the scrub returns [`VectorStoreError::Corrupted`].
 ///
-/// A runs table that fails ([`IvfVectors::verify`](crate::semantic::ivf::IvfVectors::verify))
-/// is set aside as `segments/<id>.ivf.runs.corrupt`, under the set's lock, and the scrub
-/// returns [`VectorStoreError::Corrupted`]: the index no longer opens, so the segment is
-/// scanned, or — a vectorless segment, which has nothing else — its generation does not open
-/// and the set falls back to `PREVIOUS`, until [`install_ivf`] builds the table again. With
-/// the lock held elsewhere the table stays where it is, and the error says so.
-///
 /// When the bytes that failed are no longer the file's — an install replaced it while the
-/// scrub read it — nothing is condemned or set aside, and the scrub returns a report marked
+/// scrub read it — nothing is condemned, and the scrub returns a report marked
 /// [`ScrubReport::superseded`]: scrub again to check what the set holds now.
 pub fn scrub(dir: &Path, cancel: &CancellationToken) -> Result<ScrubReport, SemanticSearchError> {
     let started = std::time::Instant::now();
@@ -1218,64 +993,7 @@ pub fn scrub(dir: &Path, cancel: &CancellationToken) -> Result<ScrubReport, Sema
             return Err(error.into());
         }
     }
-    let mut damaged = None;
-    for (segment, entry) in set.segments.iter().zip(&set.document.segments) {
-        cancel.checkpoint()?;
-        // An index that does not open is not used already, or its generation did not open.
-        let Ok(Some(index)) = crate::semantic::ivf::IvfVectors::open_beside(segment) else {
-            continue;
-        };
-        match index.verify(segment) {
-            Ok(()) => bytes += index.runs().file_len(),
-            Err(VectorStoreError::Corrupted { reason }) => {
-                damaged = Some((entry.id.clone(), segment.path().to_path_buf(), reason));
-                break;
-            }
-            Err(error) => return Err(error.into()),
-        }
-    }
-    let Some((id, segment_path, reason)) = damaged else {
-        return Ok(report(bytes, false));
-    };
-    files::damage_found();
-    drop(set);
-    if set_runs_aside(dir, &segment_path, &reason)? {
-        log::error!("Scrub of {}: {reason}", dir.display());
-        return Err(corrupted(reason).into());
-    }
-    log::warn!(
-        "Scrub of {}: {reason} — in a runs table segment {id} no longer has, so nothing is set \
-         aside",
-        dir.display()
-    );
-    Ok(report(bytes, true))
-}
-
-/// Set the damaged runs table beside `segment` aside, as `<id>.ivf.runs.corrupt`, so its
-/// index no longer opens: whether it was there to set aside. Under the set's lock, the table
-/// is opened and verified again first — one an install replaced since passes, stays, and is
-/// `false`. A lock held elsewhere refuses.
-fn set_runs_aside(dir: &Path, segment: &Path, reason: &str) -> Result<bool, SemanticSearchError> {
-    let Some(_lock) = SetLock::try_take(dir)? else {
-        return Err(corrupted(format!(
-            "{reason}; the set is locked, so the table is still in use: scrub again"
-        ))
-        .into());
-    };
-    let reopened = Segment::open(segment)?;
-    let still_damaged = match crate::semantic::ivf::IvfVectors::open_beside(&reopened) {
-        Ok(Some(index)) => index.verify(&reopened).is_err(),
-        Ok(None) => return Ok(false),
-        Err(_) => true,
-    };
-    if !still_damaged {
-        return Ok(false);
-    }
-    let runs = crate::semantic::ivf::sidecar_paths(segment).1;
-    let aside = segment.with_extension("ivf.runs.corrupt");
-    files::rename_into_place(&runs, &aside)
-        .map_err(io_error(format!("setting {} aside", runs.display())))?;
-    Ok(true)
+    Ok(report(bytes, false))
 }
 
 /// What [`retire_previous`] did.
@@ -1324,6 +1042,16 @@ pub fn retire_previous(dir: &Path) -> Result<RetireReport, SemanticSearchError> 
 /// Identifies an opened generation even when an installation reuses generation numbers.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OpenedGeneration(Pointer);
+
+impl OpenedGeneration {
+    pub(crate) fn of(pointer: Pointer) -> Self {
+        Self(pointer)
+    }
+
+    pub(crate) fn names(&self, pointer: &Pointer) -> bool {
+        &self.0 == pointer
+    }
+}
 
 /// Retire the fallback only if `CURRENT` still names the generation opened by the caller.
 /// A different generation or a cancelled verification leaves `PREVIOUS` intact.
@@ -1448,6 +1176,22 @@ thread_local! {
 /// Clean up after a crash: `staging/`, half-written pointers, and garbage. Called with the
 /// lock held.
 pub(crate) fn recover(dir: &Path) -> Result<(), ArtifactError> {
+    recover_with(dir, &oxv_segment_ids)
+}
+
+/// The segments generation `pointer` names, by id.
+pub(crate) type SegmentIds = dyn Fn(&Path, &Pointer) -> Result<Vec<String>, String>;
+
+fn oxv_segment_ids(dir: &Path, pointer: &Pointer) -> Result<Vec<String>, String> {
+    Ok(read_generation(dir, pointer)?
+        .segments
+        .into_iter()
+        .map(|entry| entry.id)
+        .collect())
+}
+
+/// [`recover`] for a set whose generations name their segments as `segment_ids` reads them.
+pub(crate) fn recover_with(dir: &Path, segment_ids: &SegmentIds) -> Result<(), ArtifactError> {
     #[cfg(test)]
     if RECOVERY_FAILS.with(|fails| fails.replace(false)) {
         return Err(ArtifactError::Io {
@@ -1472,19 +1216,27 @@ pub(crate) fn recover(dir: &Path) -> Result<(), ArtifactError> {
             retry::remove_file(&path).map_err(io_error(format!("removing {}", path.display())))?;
         }
     }
-    retrain::finish_journal(dir);
-    compact::finish_placements(dir);
-    collect_garbage(dir);
+    collect_garbage_of(dir, segment_ids, |_| 0);
     Ok(())
 }
 
 /// Remove files neither readable pointer keeps; unreadable pointers stop collection.
 /// Best effort: files held by readers remain for a later collection.
 pub(crate) fn collect_garbage(dir: &Path) {
-    collect_garbage_with_sizes(dir, |_| 0);
+    collect_garbage_of(dir, &oxv_segment_ids, |_| 0);
 }
 
 fn collect_garbage_with_sizes(dir: &Path, bytes: impl Fn(&Path) -> u64) -> u64 {
+    collect_garbage_of(dir, &oxv_segment_ids, bytes)
+}
+
+/// [`collect_garbage`] for generations whose segments `segment_ids` reads, the sizes of what
+/// it removes measured by `bytes`.
+pub(crate) fn collect_garbage_of(
+    dir: &Path,
+    segment_ids: &SegmentIds,
+    bytes: impl Fn(&Path) -> u64,
+) -> u64 {
     let pointers = [read_pointer(dir, CURRENT), read_pointer(dir, PREVIOUS)];
     if matches!(pointers, [Ok(None), Ok(Some(_))]) {
         return 0;
@@ -1493,10 +1245,10 @@ fn collect_garbage_with_sizes(dir: &Path, bytes: impl Fn(&Path) -> u64) -> u64 {
     let mut live_segments = BTreeSet::new();
     for pointer in pointers {
         match pointer {
-            Ok(Some(pointer)) => match read_generation(dir, &pointer) {
-                Ok(document) => {
+            Ok(Some(pointer)) => match segment_ids(dir, &pointer) {
+                Ok(ids) => {
                     live_generations.insert(generation_dir(pointer.generation));
-                    live_segments.extend(document.segments.iter().map(|entry| entry.id.clone()));
+                    live_segments.extend(ids);
                 }
                 // A generation that does not read names nothing that can be kept or
                 // removed with certainty.

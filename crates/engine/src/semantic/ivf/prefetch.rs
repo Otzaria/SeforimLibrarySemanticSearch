@@ -13,7 +13,7 @@
 //! clusters on each fault, and the search touches these pages next either way.
 
 use crate::semantic::ivf::layout::IvfLayout;
-use crate::semantic::ivf::runs::Run;
+use crate::semantic::ivf::layout::Run;
 use memmap2::Mmap;
 use std::ops::Range;
 use std::sync::atomic::{AtomicU64, Ordering};

@@ -27,9 +27,10 @@
 
 use crate::cancellation::CancellationToken;
 use crate::config::profiles::DEFAULT_WINDOW_PENALTY;
-use crate::errors::{ArtifactError, SemanticSearchError};
+use crate::errors::{ArtifactError, SemanticSearchError, VectorStoreError};
 use crate::semantic::backend::Pooling;
 use crate::semantic::embedding::{EmbeddingConfig, EmbeddingDeployment, EmbeddingRuntime};
+use crate::semantic::keyed_set::{self, KeyCatalogSource, KeyedSet, Penalties};
 use crate::semantic::oxv::codec::ROT_I8I4_NAME;
 use crate::semantic::oxv::format::{SEGMENT_FORMAT_V3, SEGMENT_FORMAT_VERSION};
 use crate::semantic::oxv::scan::{default_scan_threads, ScanPenalties, ScanRequest};
@@ -43,7 +44,7 @@ use crate::semantic::versioning::{
 use std::collections::BTreeSet;
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 
 /// The default store: `otzaria-oxv` segments, format 2, in the `i8-sym-vec` codec — what
 /// a plan declares, and what every release of the anchor family is.
@@ -198,11 +199,10 @@ impl LocalModel {
 const FP32_PASSAGE_GRAPH: &str = "document.fp32.onnx";
 
 fn verify_passage_membership(
-    set: &SegmentSet,
+    identity: &IndexVersion,
     package: &ModelPackage,
 ) -> Result<(), SemanticSearchError> {
-    if !set
-        .identity()
+    if !identity
         .model
         .query_packages
         .iter()
@@ -297,9 +297,92 @@ pub enum ReloadOutcome {
     },
 }
 
+/// The vectors an index searches: a server's segments, or a device's keyed indexes.
+enum Vectors {
+    Segments(SegmentSet),
+    Keyed(KeyedSet),
+}
+
+impl Vectors {
+    fn info(&self) -> &SetInfo {
+        match self {
+            Self::Segments(set) => set.info(),
+            Self::Keyed(set) => set.info(),
+        }
+    }
+
+    fn identity(&self) -> &IndexVersion {
+        match self {
+            Self::Segments(set) => set.identity(),
+            Self::Keyed(set) => set.identity(),
+        }
+    }
+
+    fn generation(&self) -> u64 {
+        match self {
+            Self::Segments(set) => set.generation(),
+            Self::Keyed(set) => set.generation(),
+        }
+    }
+
+    fn dir(&self) -> &Path {
+        match self {
+            Self::Segments(set) => set.dir(),
+            Self::Keyed(set) => set.dir(),
+        }
+    }
+
+    fn book_count(&self) -> u32 {
+        match self {
+            Self::Segments(set) => count_books(set),
+            Self::Keyed(set) => set.catalog().map_or(0, |catalog| catalog.books()),
+        }
+    }
+
+    /// The set at `dir`: keyed when it is one, opened through `catalogs`.
+    fn open(
+        dir: &Path,
+        read_only: bool,
+        catalogs: Option<&Arc<dyn KeyCatalogSource>>,
+    ) -> Result<Self, SemanticSearchError> {
+        if keyed_set::is_keyed(dir) {
+            let Some(catalogs) = catalogs else {
+                return Err(SemanticSearchError::Config(format!(
+                    "{} holds a keyed vector set, and no key catalog was given to open it",
+                    dir.display()
+                )));
+            };
+            let mut set = if read_only {
+                KeyedSet::open_without_recovery(dir)?
+            } else {
+                KeyedSet::open(dir)?
+            };
+            let catalog = catalogs
+                .catalog(&set)
+                .map_err(|reason| VectorStoreError::OpenFailed { reason })?;
+            set.attach(catalog);
+            return Ok(Self::Keyed(set));
+        }
+        Ok(Self::Segments(if read_only {
+            SegmentSet::open_without_recovery(dir)?
+        } else {
+            SegmentSet::open(dir)?
+        }))
+    }
+
+    fn unsupported(what: &str) -> SemanticSearchError {
+        VectorStoreError::SearchFailed {
+            reason: format!("a keyed vector set has no slots to {what}"),
+        }
+        .into()
+    }
+}
+
 /// An installed vector set, verified and open for queries.
 pub struct OfficialSemanticIndex {
-    set: SegmentSet,
+    set: Vectors,
+    /// Where a keyed set's catalog comes from, for every generation it opens.
+    catalogs: Option<Arc<dyn KeyCatalogSource>>,
     runtime: EmbeddingRuntime,
     passage: Option<LazyPassageRuntime>,
     /// The text normalization the vectors were built under, applied to every query.
@@ -321,7 +404,16 @@ impl OfficialSemanticIndex {
     /// Recover, open the set, load the model, and hold the set's identity to this
     /// installation's — see the module documentation for why in that order.
     pub fn open(config: OfficialIndexConfig) -> Result<Self, SemanticSearchError> {
-        Self::open_with(config, false)
+        Self::open_with(config, false, None)
+    }
+
+    /// [`Self::open`] for a set that may be keyed, whose generations' catalogs `catalogs`
+    /// gives.
+    pub fn open_keyed(
+        config: OfficialIndexConfig,
+        catalogs: Arc<dyn KeyCatalogSource>,
+    ) -> Result<Self, SemanticSearchError> {
+        Self::open_with(config, false, Some(catalogs))
     }
 
     /// [`Self::open`] for a process that only reads a set the application owns — an MCP
@@ -330,12 +422,13 @@ impl OfficialSemanticIndex {
     /// make an install or a compaction wait, nor remove anything an install still needs.
     /// The reader's contract is [`SegmentSet::open_without_recovery`]'s.
     pub fn open_read_only(config: OfficialIndexConfig) -> Result<Self, SemanticSearchError> {
-        Self::open_with(config, true)
+        Self::open_with(config, true, None)
     }
 
     fn open_with(
         config: OfficialIndexConfig,
         read_only: bool,
+        catalogs: Option<Arc<dyn KeyCatalogSource>>,
     ) -> Result<Self, SemanticSearchError> {
         let OfficialIndexConfig {
             vectors_dir,
@@ -392,13 +485,9 @@ impl OfficialSemanticIndex {
         } else {
             None
         };
-        let set = if read_only {
-            SegmentSet::open_without_recovery(&vectors_dir)?
-        } else {
-            SegmentSet::open(&vectors_dir)?
-        };
+        let set = Vectors::open(&vectors_dir, read_only, catalogs.as_ref())?;
         if let Some(package) = model.passage_package.as_ref().filter(|_| separate_passage) {
-            verify_passage_membership(&set, package)?;
+            verify_passage_membership(set.identity(), package)?;
         }
 
         let mut runtime = EmbeddingRuntime::with_deployment(
@@ -426,9 +515,10 @@ impl OfficialSemanticIndex {
                 passage.tokenizer_checksum = expected.model.tokenizer_checksum.clone();
                 passage
             });
-        let book_count = count_books(&set);
+        let book_count = set.book_count();
         let index = Self {
             set,
+            catalogs,
             runtime,
             passage,
             normalization,
@@ -526,18 +616,30 @@ impl OfficialSemanticIndex {
         penalties: ScanPenalties,
         cancel: &CancellationToken,
     ) -> Result<Vec<VectorHit>, SemanticSearchError> {
-        Ok(self.set.scan_with_penalties(
-            query_vector,
-            &ScanRequest {
+        Ok(match &self.set {
+            Vectors::Segments(set) => set.scan_with_penalties(
+                query_vector,
+                &ScanRequest {
+                    top_k,
+                    books,
+                    threads: self.scan_threads,
+                    window_penalty: penalties.window,
+                },
+                also,
+                penalties,
+                cancel,
+            )?,
+            Vectors::Keyed(set) => set.search(
+                query_vector,
                 top_k,
                 books,
-                threads: self.scan_threads,
-                window_penalty: penalties.window,
-            },
-            also,
-            penalties,
-            cancel,
-        )?)
+                Penalties {
+                    window: penalties.window,
+                    alias: penalties.alias,
+                },
+                cancel,
+            )?,
+        })
     }
 
     pub(crate) fn search_selected_hits(
@@ -548,7 +650,10 @@ impl OfficialSemanticIndex {
         penalties: ScanPenalties,
         cancel: &CancellationToken,
     ) -> Result<Vec<VectorHit>, SemanticSearchError> {
-        Ok(self.set.scan_selected(
+        let Vectors::Segments(set) = &self.set else {
+            return Err(Vectors::unsupported("select"));
+        };
+        Ok(set.scan_selected(
             query_vector,
             &ScanRequest {
                 top_k,
@@ -572,7 +677,18 @@ impl OfficialSemanticIndex {
         window_penalty: f32,
         cancel: &CancellationToken,
     ) -> Result<Vec<Vec<VectorHit>>, SemanticSearchError> {
-        Ok(self.set.scan_many_with_penalties(
+        let set = match &self.set {
+            Vectors::Segments(set) => set,
+            Vectors::Keyed(_) => {
+                return query_vectors
+                    .iter()
+                    .map(|query| {
+                        self.search_hits_with(query, top_k, books, &[], window_penalty, cancel)
+                    })
+                    .collect()
+            }
+        };
+        Ok(set.scan_many_with_penalties(
             query_vectors,
             &ScanRequest {
                 top_k,
@@ -655,13 +771,19 @@ impl OfficialSemanticIndex {
 
     /// The width of the set's vectors.
     pub fn dim(&self) -> usize {
-        self.set.codec().dim()
+        match &self.set {
+            Vectors::Segments(set) => set.codec().dim(),
+            Vectors::Keyed(set) => set.dim(),
+        }
     }
 
     /// Every record of `book` with the live slot that holds its vector: see
     /// [`SegmentSet::book_slots`]. Slots of this index's [generation](Self::generation).
     pub fn book_slots(&self, book: &str) -> Vec<StoredSlot> {
-        self.set.book_slots(book)
+        match &self.set {
+            Vectors::Segments(set) => set.book_slots(book),
+            Vectors::Keyed(_) => Vec::new(),
+        }
     }
 
     /// The vector each of `slots` holds, decoded as [`SegmentSet::decode_slot`] decodes
@@ -670,9 +792,12 @@ impl OfficialSemanticIndex {
         let dim = self.dim();
         slots
             .iter()
-            .map(|slot| {
-                let mut vector = vec![0.0; dim];
-                self.set.decode_slot(slot, &mut vector).then_some(vector)
+            .map(|slot| match &self.set {
+                Vectors::Segments(set) => {
+                    let mut vector = vec![0.0; dim];
+                    set.decode_slot(slot, &mut vector).then_some(vector)
+                }
+                Vectors::Keyed(set) => set.decode(slot.seg, slot.slot, slot.key),
             })
             .collect()
     }
@@ -686,9 +811,10 @@ impl OfficialSemanticIndex {
         window_penalty: f32,
         cancel: &CancellationToken,
     ) -> Result<Vec<Vec<Option<f32>>>, SemanticSearchError> {
-        Ok(self
-            .set
-            .score_slots_many(query_vectors, slots, window_penalty, cancel)?)
+        let Vectors::Segments(set) = &self.set else {
+            return Err(Vectors::unsupported("score"));
+        };
+        Ok(set.score_slots_many(query_vectors, slots, window_penalty, cancel)?)
     }
 
     /// The raw scores of these physical slots, as [SegmentSet::score_selected_slots_many].
@@ -698,7 +824,10 @@ impl OfficialSemanticIndex {
         slots: &[SlotRef],
         cancel: &CancellationToken,
     ) -> Result<Vec<Vec<Option<f32>>>, SemanticSearchError> {
-        Ok(self.set.score_selected_slots_many(queries, slots, cancel)?)
+        let Vectors::Segments(set) = &self.set else {
+            return Err(Vectors::unsupported("score"));
+        };
+        Ok(set.score_selected_slots_many(queries, slots, cancel)?)
     }
 
     /// Each text embedded as a stored passage is, under the recipe these vectors were built
@@ -738,7 +867,12 @@ impl OfficialSemanticIndex {
     pub fn reload_vectors(&mut self) -> Result<ReloadOutcome, SemanticSearchError> {
         let from_generation = self.set.generation();
         let dir = self.set.dir().to_path_buf();
-        let Some(info) = segment_set::info(&dir)? else {
+        let info = if keyed_set::is_keyed(&dir) {
+            keyed_set::info(&dir)?
+        } else {
+            segment_set::info(&dir)?
+        };
+        let Some(info) = info else {
             return Err(ArtifactError::MetadataUnusable {
                 path: dir.display().to_string(),
                 reason: "the vector set is gone".to_string(),
@@ -750,11 +884,7 @@ impl OfficialSemanticIndex {
                 generation: from_generation,
             });
         }
-        let set = if self.read_only {
-            SegmentSet::open_without_recovery(&dir)?
-        } else {
-            SegmentSet::open(&dir)?
-        };
+        let set = Vectors::open(&dir, self.read_only, self.catalogs.as_ref())?;
         set.identity().verify_matches(&self.expected)?;
         if self.expected.model.query_max_tokens.is_some()
             && self.text_recipe != EmbeddingTextRecipe::PardesLineOrNeighbourContext
@@ -775,14 +905,14 @@ impl OfficialSemanticIndex {
                         "the role-capped model has no verified FP32 passage package".to_string(),
                     )
                 })?;
-            verify_passage_membership(&set, passage_package)?;
+            verify_passage_membership(set.identity(), passage_package)?;
         }
         if set.generation() == from_generation {
             return Ok(ReloadOutcome::Unchanged {
                 generation: from_generation,
             });
         }
-        self.book_count = count_books(&set);
+        self.book_count = set.book_count();
         self.set = set;
         log::info!(
             "Reloaded the vector set at {}: generation {from_generation} → {}",
@@ -820,7 +950,18 @@ impl OfficialSemanticIndex {
     }
 
     pub(crate) fn opened_generation(&self) -> super::segment_set::OpenedGeneration {
-        self.set.opened_generation()
+        match &self.set {
+            Vectors::Segments(set) => set.opened_generation(),
+            Vectors::Keyed(set) => set.opened_generation(),
+        }
+    }
+
+    /// The keyed set open, when the vectors are a device's.
+    pub fn keyed(&self) -> Option<&KeyedSet> {
+        match &self.set {
+            Vectors::Keyed(set) => Some(set),
+            Vectors::Segments(_) => None,
+        }
     }
 
     /// The identity the set declares, which this installation accepted.

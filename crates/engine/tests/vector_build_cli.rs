@@ -352,7 +352,28 @@ fn a_base_and_a_delta_round_trip_through_the_cli() {
     }
     assert!(code == 0 || code == 2, "{text}");
 
-    let part = work.path("delta.oxv.zst");
+    // What devices download: the delta's IVF index, named in its manifest, then its files.
+    let index = work.path("delta.ivf.faiss");
+    let segment = otzaria_semantic_search::semantic::oxv::reader::Segment::open(
+        &Path::new(&delta).join("segment.oxv"),
+    )
+    .unwrap();
+    otzaria_semantic_search::semantic::ivf::fixture::index_of_segment(
+        &segment,
+        None,
+        2,
+        Path::new(&index),
+    )
+    .unwrap();
+    drop(segment);
+    ok(&[
+        "release-ivf",
+        "--release",
+        &format!("{delta}/release.json"),
+        "--index",
+        &index,
+    ]);
+    let part = work.path("delta.ivf.faiss.zst");
     std::fs::write(&part, b"compressed").unwrap();
     let published = work.path("delta.manifest.json");
     let text = ok(&[
@@ -370,7 +391,7 @@ fn a_base_and_a_delta_round_trip_through_the_cli() {
     assert_eq!(manifest["files"][0]["compression"], "zstd");
     assert_eq!(
         manifest["files"][0]["uncompressedSha256"],
-        manifest["segment"]["sha256"]
+        manifest["ivf"]["index"]["sha256"]
     );
 
     // A delta without its ledger is refused.

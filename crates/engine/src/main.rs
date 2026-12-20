@@ -61,12 +61,10 @@ Commands:
                                       of the updater's patch entries, in its manifest.
   model-checksum --model-file <path>  Validate a model and print the model_checksum an
                                       identity has to declare for it.
-  ivf-runs [options]                  Write a segment's runs table: where each book's
-                                      slots lie in its IVF index's lists.
-  strip-vectors [options]             Write a segment again without its vectors, which
-                                      its IVF index then holds alone.
   release-ivf [options]               Name the IVF index built for a release's segment in
-                                      its manifest, for clients to install beside it.
+                                      its manifest: what devices download.
+  key-ivf [options]                   Write an IVF index whose ids are a segment's slots
+                                      again with its slots' keys as ids.
 
 Options for 'search':
   --dir <path>       Directory holding semantic database (default: "./semantic_db")
@@ -202,20 +200,16 @@ Options for 'release-files':
   --compression <name>       How they are compressed (default: zstd)
   --out <path>               The manifest to write, with its files
 
-Options for 'ivf-runs':
-  --segment <path>           The segment, X.oxv
-  --index <path>             Its IVF index, X.ivf.faiss, whose ids are the segment's slots
-  --out <path>               The runs table to write, X.ivf.runs; read back and checked
-
-Options for 'strip-vectors':
-  --segment <path>           The full segment, X.oxv, its index X.ivf.faiss beside it
-  --out-dir <path>           Where to write Y.oxv, Y.ivf.runs and Y.ivf.faiss (a hard link to
-                             the index, or a copy across file systems); Y is a new id
 Options for 'release-ivf':
   --release <path>           An assembled release.json, its segment.oxv beside it
-  --index <path>             The segment's IVF index, its ids the segment's slots
+  --index <path>             The segment's IVF index, its ids the segment's slots' keys
   --rotation <path>          The index's rotation, when it was built with --rotate
   --out <path>               The manifest to write (default: --release, in place)
+
+Options for 'key-ivf':
+  --segment <path>           The segment, X.oxv
+  --index <path>             Its IVF index, X.ivf.faiss, whose ids are its slots
+  --out <path>               The index to write, ids the slots' keys
 
 Options for 'model-checksum':
   --model-file <path>        An .onnx graph, its tokenizer.json beside it. No other kind of
@@ -436,9 +430,8 @@ fn main() {
         "assemble" => run_assemble(&args),
         "release-files" => run_release_files(&args),
         "model-checksum" => run_model_checksum(&args),
-        "ivf-runs" => run_ivf_runs(&args),
-        "strip-vectors" => run_strip_vectors(&args),
         "release-ivf" => run_release_ivf(&args),
+        "key-ivf" => run_key_ivf(&args),
         "help" | "-h" | "--help" => {
             print_usage();
         }
@@ -448,79 +441,6 @@ fn main() {
             process::exit(1);
         }
     }
-}
-
-/// Build, write and check a segment's IVF runs table (`semantic::ivf::runs`).
-fn run_ivf_runs(args: &[String]) {
-    use otzaria_semantic_search::semantic::ivf::layout::IvfLayout;
-    use otzaria_semantic_search::semantic::ivf::runs::{build_runs, Runs};
-    use otzaria_semantic_search::semantic::oxv::reader::Segment;
-
-    let segment = Segment::open(Path::new(&require_arg(args, "--segment")))
-        .unwrap_or_else(|error| exit_with("Could not open the segment", error));
-    let layout = IvfLayout::open(Path::new(&require_arg(args, "--index")))
-        .unwrap_or_else(|error| exit_with("Could not open the IVF index", error));
-    let out = PathBuf::from(require_arg(args, "--out"));
-    let started = std::time::Instant::now();
-    let runs = build_runs(&layout, &segment)
-        .unwrap_or_else(|error| exit_with("The runs table could not be built", error));
-    let built = started.elapsed();
-    runs.write(&out)
-        .unwrap_or_else(|error| exit_with("The runs table could not be written", error));
-    Runs::open(&out, &layout, &segment)
-        .and_then(|written| written.verify(&layout, &segment))
-        .unwrap_or_else(|error| exit_with("The runs table did not read back", error));
-    let size = std::fs::metadata(&out).map_or(0, |meta| meta.len());
-    println!("=== IVF runs table ===");
-    println!("Segment:  {}", segment.path().display());
-    println!(
-        "Index:    {} ({} lists, {} vectors)",
-        layout.path().display(),
-        layout.nlist(),
-        layout.ntotal()
-    );
-    println!("Books:    {}", runs.book_count());
-    println!("Runs:     {} (built in {built:.2?})", runs.run_count());
-    println!("Written:  {} ({size} bytes, checked)", out.display());
-}
-
-/// Write a segment's vectorless form beside a copy of its index (`semantic::ivf::strip`).
-fn run_strip_vectors(args: &[String]) {
-    use otzaria_semantic_search::semantic::ivf::strip::strip_beside;
-    use otzaria_semantic_search::semantic::oxv::reader::Segment;
-    let hex = |bytes: &[u8]| -> String { bytes.iter().map(|b| format!("{b:02x}")).collect() };
-    let segment = Segment::open(Path::new(&require_arg(args, "--segment")))
-        .unwrap_or_else(|error| exit_with("Could not open the segment", error));
-    let out_dir = PathBuf::from(require_arg(args, "--out-dir"));
-    let started = std::time::Instant::now();
-    let stripped = strip_beside(&segment, &out_dir)
-        .unwrap_or_else(|error| exit_with("The segment could not be stripped", error));
-    println!("=== Vectorless segment ===");
-    println!(
-        "From:     {} ({} bytes)",
-        segment.path().display(),
-        segment.size()
-    );
-    println!(
-        "Written:  {} ({} bytes, id {}, SHA-256 {})",
-        stripped.segment.path.display(),
-        stripped.segment.size,
-        hex(&stripped.segment.segment_id),
-        hex(&stripped.segment.sha256)
-    );
-    println!("Runs:     {}", stripped.runs.display());
-    println!(
-        "Index:    {} ({})",
-        stripped.index.display(),
-        if stripped.linked { "hard link" } else { "copy" }
-    );
-    if let Some(rotation) = &stripped.rotation {
-        println!("Rotation: {}", rotation.display());
-    }
-    println!(
-        "Took:     {:.2?}, every file read back and checked",
-        started.elapsed()
-    );
 }
 
 /// Validate a model the way `build` and the runtime will, and print what an identity has
@@ -1282,6 +1202,27 @@ fn run_release_ivf(args: &[String]) {
         println!("On base:  {base}");
     }
     println!("Written:  {} (SHA-256 {sha256})", out.display());
+}
+
+/// An IVF index whose ids are a segment's slots, written again with the slots' keys.
+fn run_key_ivf(args: &[String]) {
+    use otzaria_semantic_search::semantic::ivf::layout::{rekey, IvfLayout};
+    use otzaria_semantic_search::semantic::oxv::reader::Segment;
+    let segment = Segment::open(Path::new(&require_arg(args, "--segment")))
+        .unwrap_or_else(|error| exit_with("Could not open the segment", error));
+    let layout = IvfLayout::open(Path::new(&require_arg(args, "--index")))
+        .unwrap_or_else(|error| exit_with("Could not open the IVF index", error));
+    let out = PathBuf::from(require_arg(args, "--out"));
+    let started = std::time::Instant::now();
+    let keys: Vec<u64> = segment.keys().map(|key| key.column_value()).collect();
+    rekey(&layout, &keys, &out)
+        .unwrap_or_else(|error| exit_with("Could not rewrite the ids", error));
+    println!(
+        "{}: {} ids rewritten to keys in {:.2?}",
+        out.display(),
+        keys.len(),
+        started.elapsed()
+    );
 }
 
 /// SHA-256 of a file, streamed; exits naming the file when it cannot be read.

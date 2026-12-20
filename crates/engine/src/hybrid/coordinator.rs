@@ -946,6 +946,28 @@ impl HybridCoordinator {
         })
     }
 
+    /// The vector of the code at `position` of a keyed set's generation `generation`, as its
+    /// index decodes it; `None` when the position holds no code, or `generation` is no
+    /// longer the open one.
+    pub fn decode_position(
+        &self,
+        position: u32,
+        generation: u64,
+    ) -> Result<Option<Vec<f32>>, SemanticSearchError> {
+        self.with_official("decode_position", |index| {
+            Ok(index
+                .keyed()
+                .filter(|set| set.generation() == generation)
+                .and_then(|set| {
+                    let (seg, local) = set.split(position)?;
+                    let key = set.key_at(seg, local)?;
+                    let mut bytes = [0u8; 16];
+                    bytes[..8].copy_from_slice(&key.to_be_bytes());
+                    set.decode(seg, local, crate::semantic::chunk_key::ChunkKey(bytes))
+                }))
+        })
+    }
+
     /// The score each of `slots` has for each query vector, as a scan under
     /// `window_penalty` gives it, one row per query; `None` as [`Self::decode_slots`]
     /// gives it, and for a duplicate slot that loses to another live copy of its key.

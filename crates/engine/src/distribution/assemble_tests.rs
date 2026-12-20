@@ -966,7 +966,13 @@ fn a_changed_release_fails_its_gates_and_files_are_listed() {
     let base = machine.assemble(&p1, PackageKind::Base, None, NEW, "base1");
     assert!(machine.verify(&p1, "base1", None).passed());
 
-    let part = machine.dir.join("x.oxv.zst");
+    let release = base.out_dir.join(RELEASE_FILE);
+    let index = machine.dir.join("x.ivf.faiss");
+    let segment = Segment::open(&base.out_dir.join(SEGMENT_FILE)).unwrap();
+    crate::semantic::ivf::fixture::index_of_segment(&segment, None, 2, &index).unwrap();
+    drop(segment);
+    let (named, _) = release_with_ivf(&release, &index, None, &release).unwrap();
+    let part = machine.dir.join("x.ivf.faiss.zst");
     std::fs::write(&part, b"compressed").unwrap();
     let (manifest, digest) = release_with_files(
         &base.out_dir.join(RELEASE_FILE),
@@ -978,7 +984,7 @@ fn a_changed_release_fails_its_gates_and_files_are_listed() {
     assert_eq!(manifest.files.len(), 1);
     assert_eq!(
         manifest.files[0].uncompressed_sha256,
-        manifest.segment.sha256
+        named.ivf.unwrap().index.sha256
     );
     assert_eq!(manifest.files[0].size, 10);
     assert_eq!(manifest.package_digest, base.manifest.package_digest);

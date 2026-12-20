@@ -8,7 +8,6 @@ use super::{
 use crate::cancellation::{CancellationToken, SCAN_CHECK_INTERVAL};
 use crate::errors::VectorStoreError;
 use crate::semantic::chunk_key::ChunkKey;
-use crate::semantic::ivf::vectors::IvfVectors;
 use crate::semantic::oxv::{codec::Codec, kernel::PreparedQuery};
 use crate::semantic::resolve::SlotRef;
 use std::cmp::Reverse;
@@ -219,19 +218,15 @@ fn slot_key(set: &ScanSet<'_>, slot: &SlotRef) -> Option<ChunkKey> {
     key.same_text(slot.key).then_some(key)
 }
 
-/// Each of `slots`' score for each query, as [`super::scan_ivf`] — or the exact scan, for a
-/// segment with no entry in `indexes` — scores it under `rerank`, penalties included.
-#[allow(clippy::too_many_arguments)]
+/// Each of `slots`' score for each query, as the exact scan scores it, penalties included.
 pub(crate) fn score_slots_many(
     set: &ScanSet<'_>,
-    indexes: &[Option<&IvfVectors>],
     codec: &Codec,
     duplicate_slots: &DuplicateSlots,
     queries: &[&[f32]],
     slots: &[SlotRef],
     window_penalty: f32,
     cancel: &CancellationToken,
-    rerank: bool,
 ) -> Result<Vec<Vec<Option<f32>>>, VectorStoreError> {
     cancel.check_scan_cancelled()?;
     let mut prepared = queries.iter().map(|query| {
@@ -249,27 +244,17 @@ pub(crate) fn score_slots_many(
     let plan = ScorePlan::new(set, duplicate_slots, slots, penalties, cancel)?;
     std::iter::once(Ok(first))
         .chain(prepared)
-        .zip(queries)
-        .map(|(prepared, query)| {
+        .map(|prepared| {
             let prepared = prepared?;
-            let indexes = indexes.iter().copied();
             match QueryScorer::new(&prepared) {
-                QueryScorer::Int8(scorer) => plan.score(
-                    &SlotRanker::new(set, &scorer, indexes, query, rerank)?,
-                    cancel,
-                ),
-                QueryScorer::Int8PerVector(scorer) => plan.score(
-                    &SlotRanker::new(set, &scorer, indexes, query, rerank)?,
-                    cancel,
-                ),
-                QueryScorer::Rotated(scorer) => plan.score(
-                    &SlotRanker::new(set, &scorer, indexes, query, rerank)?,
-                    cancel,
-                ),
-                QueryScorer::Float(scorer) => plan.score(
-                    &SlotRanker::new(set, &scorer, indexes, query, rerank)?,
-                    cancel,
-                ),
+                QueryScorer::Int8(scorer) => plan.score(&SlotRanker::exact(set, &scorer), cancel),
+                QueryScorer::Int8PerVector(scorer) => {
+                    plan.score(&SlotRanker::exact(set, &scorer), cancel)
+                }
+                QueryScorer::Rotated(scorer) => {
+                    plan.score(&SlotRanker::exact(set, &scorer), cancel)
+                }
+                QueryScorer::Float(scorer) => plan.score(&SlotRanker::exact(set, &scorer), cancel),
             }
         })
         .collect()
@@ -278,12 +263,10 @@ pub(crate) fn score_slots_many(
 /// Score physical slots already selected by a scan, without looking up other copies.
 pub(crate) fn score_selected_slots_many(
     set: &ScanSet<'_>,
-    indexes: &[Option<&IvfVectors>],
     codec: &Codec,
     queries: &[&[f32]],
     slots: &[SlotRef],
     cancel: &CancellationToken,
-    rerank: bool,
 ) -> Result<Vec<Vec<Option<f32>>>, VectorStoreError> {
     cancel.check_scan_cancelled()?;
     if queries.is_empty() {
@@ -300,28 +283,19 @@ pub(crate) fn score_selected_slots_many(
     for query in queries {
         cancel.check_scan_cancelled()?;
         let prepared = PreparedQuery::new(query, codec)?;
-        let indexes = indexes.iter().copied();
         rows.push(match QueryScorer::new(&prepared) {
-            QueryScorer::Int8(scorer) => score_selected(
-                &SlotRanker::new(set, &scorer, indexes, query, rerank)?,
-                &positions,
-                cancel,
-            )?,
-            QueryScorer::Int8PerVector(scorer) => score_selected(
-                &SlotRanker::new(set, &scorer, indexes, query, rerank)?,
-                &positions,
-                cancel,
-            )?,
-            QueryScorer::Rotated(scorer) => score_selected(
-                &SlotRanker::new(set, &scorer, indexes, query, rerank)?,
-                &positions,
-                cancel,
-            )?,
-            QueryScorer::Float(scorer) => score_selected(
-                &SlotRanker::new(set, &scorer, indexes, query, rerank)?,
-                &positions,
-                cancel,
-            )?,
+            QueryScorer::Int8(scorer) => {
+                score_selected(&SlotRanker::exact(set, &scorer), &positions, cancel)?
+            }
+            QueryScorer::Int8PerVector(scorer) => {
+                score_selected(&SlotRanker::exact(set, &scorer), &positions, cancel)?
+            }
+            QueryScorer::Rotated(scorer) => {
+                score_selected(&SlotRanker::exact(set, &scorer), &positions, cancel)?
+            }
+            QueryScorer::Float(scorer) => {
+                score_selected(&SlotRanker::exact(set, &scorer), &positions, cancel)?
+            }
         });
     }
     Ok(rows)

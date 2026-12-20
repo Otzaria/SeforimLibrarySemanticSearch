@@ -26,6 +26,7 @@ pub mod embedding;
 pub mod embedding_cache;
 pub mod engine;
 pub mod ivf;
+pub mod keyed_set;
 pub mod manifest;
 pub mod model_package;
 pub mod official_index;

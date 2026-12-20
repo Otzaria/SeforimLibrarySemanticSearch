@@ -118,7 +118,6 @@ mod sys {
             xids: *const idx_t,
         ) -> c_int;
         pub fn faiss_write_index_fname(idx: *const FaissIndex, fname: *const c_char) -> c_int;
-        pub fn faiss_Index_reset(index: *mut FaissIndex) -> c_int;
         pub fn faiss_IndexFlatIP_new_with(p_index: *mut *mut FaissIndex, d: idx_t) -> c_int;
         pub fn faiss_IndexIVFScalarQuantizer_new_with_metric(
             p_index: *mut *mut FaissIndex,
@@ -281,7 +280,7 @@ mod windows {
     }
 }
 
-/// A segment's IVF index: inner product, ids = the segment's slots, codes left in the
+/// A segment's IVF index: inner product, ids = the texts' keys, codes left in the
 /// file's mapping (`IO_FLAG_MMAP_IFC`), so opening reads the centroids and list sizes and
 /// nothing of the lists.
 pub struct FaissIvf {
@@ -399,10 +398,19 @@ impl FaissIvf {
             )
         })
         .map_err(search_failed)?;
-        collect(&lists, &scores)
+        lists
+            .iter()
+            .zip(&scores)
+            .filter(|(&list, _)| list >= 0)
+            .map(|(&list, &score)| {
+                u32::try_from(list)
+                    .map(|list| (list, score))
+                    .map_err(|_| search_failed(format!("list {list} is past the last")))
+            })
+            .collect()
     }
 
-    /// The `k` best slots for `query` among the `nprobe` nearest lists (clamped to
+    /// The `k` best ids for `query` among the `nprobe` nearest lists (clamped to
     /// `1..=nlist`), best first, restricted to `selector` when one is given. Fewer than
     /// `k` when fewer qualify.
     ///
@@ -415,7 +423,7 @@ impl FaissIvf {
         k: usize,
         nprobe: usize,
         selector: Option<&Selector>,
-    ) -> Result<Vec<(u32, f32)>, VectorStoreError> {
+    ) -> Result<Vec<(i64, f32)>, VectorStoreError> {
         self.check_query(query)?;
         // SAFETY: `self.index` is live, and the query was checked against its width.
         unsafe { search_ivf(self.index, query, k, nprobe.clamp(1, self.nlist), selector) }
@@ -456,16 +464,12 @@ fn search_failed(reason: String) -> VectorStoreError {
 }
 
 /// `(label, score)` pairs, FAISS's `-1` padding dropped.
-fn collect(labels: &[sys::idx_t], scores: &[f32]) -> Result<Vec<(u32, f32)>, VectorStoreError> {
+fn collect(labels: &[sys::idx_t], scores: &[f32]) -> Vec<(i64, f32)> {
     labels
         .iter()
         .zip(scores)
-        .filter(|(&label, _)| label >= 0)
-        .map(|(&label, &score)| {
-            u32::try_from(label)
-                .map(|label| (label, score))
-                .map_err(|_| search_failed(format!("label {label} is not a slot")))
-        })
+        .filter(|(&label, _)| label != -1)
+        .map(|(&label, &score)| (label, score))
         .collect()
 }
 
@@ -478,7 +482,7 @@ unsafe fn search_ivf(
     k: usize,
     nprobe: usize,
     selector: Option<&Selector>,
-) -> Result<Vec<(u32, f32)>, VectorStoreError> {
+) -> Result<Vec<(i64, f32)>, VectorStoreError> {
     if k == 0 {
         return Ok(Vec::new());
     }
@@ -505,7 +509,7 @@ unsafe fn search_ivf(
         labels.as_mut_ptr(),
     ))
     .map_err(search_failed)?;
-    collect(&labels, &scores)
+    Ok(collect(&labels, &scores))
 }
 
 struct ParamsGuard(*mut sys::FaissSearchParameters);
@@ -583,51 +587,6 @@ impl Drop for Selector {
     }
 }
 
-/// Write an `IVF{nlist},SQ8` inner-product index over `vectors` (`dim` wide), ids = their
-/// positions, to `path`: what the build tool makes, for tests.
-#[cfg(test)]
-pub(crate) fn write_test_index(path: &Path, dim: usize, nlist: usize, vectors: &[f32]) {
-    write_test_index_trained_on(path, dim, nlist, vectors, vectors);
-}
-
-/// [`write_test_index`] trained on `train` rather than on `vectors`: the same `train`
-/// gives the same centroids, as a delta built from its base's quantizer has.
-#[cfg(test)]
-pub(crate) fn write_test_index_trained_on(
-    path: &Path,
-    dim: usize,
-    nlist: usize,
-    train: &[f32],
-    vectors: &[f32],
-) {
-    write_test_index_of(path, dim, &format!("IVF{nlist},SQ8"), train, vectors);
-}
-
-/// An inner-product index of the factory's `description` — `IVF8,SQ4`, `IVF8,PQ8` —
-/// trained on `train`, over `vectors`, ids = their positions.
-#[cfg(test)]
-pub(crate) fn write_test_index_of(
-    path: &Path,
-    dim: usize,
-    description: &str,
-    train: &[f32],
-    vectors: &[f32],
-) {
-    let description = CString::new(description).unwrap();
-    let mut raw = std::ptr::null_mut();
-    // SAFETY: the index is handed to `train_add_write`, which frees it.
-    unsafe {
-        check(sys::faiss_index_factory(
-            &mut raw,
-            dim as c_int,
-            description.as_ptr(),
-            sys::METRIC_INNER_PRODUCT,
-        ))
-        .unwrap();
-        train_add_write(raw, dim, train, vectors, path);
-    }
-}
-
 /// An empty `IVF{nlist},SQ8` inner-product index whose codes are of the vectors themselves
 /// (`by_residual` false), not of their offsets from their lists' centroids: what the build
 /// tool makes with `--no-residual`. The caller frees it.
@@ -655,91 +614,6 @@ pub(crate) fn new_test_index_non_residual(dim: usize, nlist: usize) -> *mut sys:
         sys::faiss_IndexIVFScalarQuantizer_set_own_fields(raw, 1);
     }
     raw
-}
-
-/// [`write_test_index_trained_on`], its codes of the vectors themselves: the build tool's
-/// `--no-residual`.
-#[cfg(test)]
-pub(crate) fn write_test_index_non_residual(
-    path: &Path,
-    dim: usize,
-    nlist: usize,
-    train: &[f32],
-    vectors: &[f32],
-) {
-    // SAFETY: the index is handed to `train_add_write`, which frees it.
-    unsafe {
-        train_add_write(
-            new_test_index_non_residual(dim, nlist),
-            dim,
-            train,
-            vectors,
-            path,
-        )
-    }
-}
-
-/// Train `raw` on `train`, add `vectors` (ids = their positions), write it to `path` and
-/// free it.
-///
-/// # Safety
-///
-/// `raw` is an index of width `dim`, owned by the caller and not used after.
-#[cfg(test)]
-unsafe fn train_add_write(
-    raw: *mut sys::FaissIndex,
-    dim: usize,
-    train: &[f32],
-    vectors: &[f32],
-    path: &Path,
-) {
-    let n = vectors.len() / dim;
-    let ids: Vec<sys::idx_t> = (0..n as sys::idx_t).collect();
-    let fname = path_cstring(path).unwrap();
-    // SAFETY: every buffer is as long as the call is told.
-    unsafe {
-        check(sys::faiss_Index_train(
-            raw,
-            (train.len() / dim) as sys::idx_t,
-            train.as_ptr(),
-        ))
-        .unwrap();
-        check(sys::faiss_Index_add_with_ids(
-            raw,
-            n as sys::idx_t,
-            vectors.as_ptr(),
-            ids.as_ptr(),
-        ))
-        .unwrap();
-        check(sys::faiss_write_index_fname(raw, fname.as_ptr())).unwrap();
-        sys::faiss_Index_free(raw);
-    }
-}
-
-/// Write an index over `vectors`, ids = their positions, to `path`, on the trained quantizer
-/// and SQ ranges of the index at `base`: what the build tool makes of a delta with
-/// `--base-index`, for tests.
-#[cfg(test)]
-pub(crate) fn write_test_index_on(path: &Path, base: &Path, vectors: &[f32]) {
-    let base = path_cstring(base).unwrap();
-    let fname = path_cstring(path).unwrap();
-    let mut raw = std::ptr::null_mut();
-    // SAFETY: as in `write_test_index`; the index read is ours alone and freed below.
-    unsafe {
-        check(sys::faiss_read_index_fname(base.as_ptr(), 0, &mut raw)).unwrap();
-        let n = vectors.len() / sys::faiss_Index_d(raw) as usize;
-        let ids: Vec<sys::idx_t> = (0..n as sys::idx_t).collect();
-        check(sys::faiss_Index_reset(raw)).unwrap();
-        check(sys::faiss_Index_add_with_ids(
-            raw,
-            n as sys::idx_t,
-            vectors.as_ptr(),
-            ids.as_ptr(),
-        ))
-        .unwrap();
-        check(sys::faiss_write_index_fname(raw, fname.as_ptr())).unwrap();
-        sys::faiss_Index_free(raw);
-    }
 }
 
 #[cfg(test)]
