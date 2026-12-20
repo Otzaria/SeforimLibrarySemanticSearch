@@ -18,10 +18,16 @@ use std::time::Instant;
 
 const BUCKET_BITS: u32 = 20;
 
+type Lookup<'a> = Box<dyn Fn(u64, &mut Vec<(u32, u32)>) + 'a>;
+
 fn rss_mb() -> f64 {
     let mut ru: libc::rusage = unsafe { std::mem::zeroed() };
     unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut ru) };
-    if cfg!(target_os = "macos") { ru.ru_maxrss as f64 / 1048576.0 } else { ru.ru_maxrss as f64 / 1024.0 }
+    if cfg!(target_os = "macos") {
+        ru.ru_maxrss as f64 / 1048576.0
+    } else {
+        ru.ru_maxrss as f64 / 1024.0
+    }
 }
 
 fn mb(bytes: u64) -> f64 {
@@ -91,7 +97,11 @@ fn build(records: &str, dir: &str) {
         }
         d
     };
-    println!("entries={} distinct_keys={distinct} books={}", recs.len(), books.len());
+    println!(
+        "entries={} distinct_keys={distinct} books={}",
+        recs.len(),
+        books.len()
+    );
 
     // sorted16
     let t = Instant::now();
@@ -102,10 +112,18 @@ fn build(records: &str, dir: &str) {
         buf.extend_from_slice(&r.line.to_le_bytes());
     }
     write(&dir.join("sorted16.bin"), &buf);
-    println!("sorted16 bytes_mb={:.1} build_s={:.2} (plus the sort below)", mb(buf.len() as u64), t.elapsed().as_secs_f64());
+    println!(
+        "sorted16 bytes_mb={:.1} build_s={:.2} (plus the sort below)",
+        mb(buf.len() as u64),
+        t.elapsed().as_secs_f64()
+    );
 
     // the sort itself, timed on a shuffled copy, since every variant but sqlite starts from it
-    let mut copy: Vec<(u64, u32)> = recs.iter().rev().map(|r| (r.key ^ 0x9E37_79B9_7F4A_7C15, global(r.book, r.line))).collect();
+    let mut copy: Vec<(u64, u32)> = recs
+        .iter()
+        .rev()
+        .map(|r| (r.key ^ 0x9E37_79B9_7F4A_7C15, global(r.book, r.line)))
+        .collect();
     let t = Instant::now();
     copy.sort_unstable();
     println!("sort_of_all_entries_s={:.2}", t.elapsed().as_secs_f64());
@@ -119,7 +137,11 @@ fn build(records: &str, dir: &str) {
         buf.extend_from_slice(&global(r.book, r.line).to_le_bytes());
     }
     write(&dir.join("sorted12.bin"), &buf);
-    println!("sorted12 bytes_mb={:.1} build_s={:.2}", mb(buf.len() as u64 + table.len() as u64), t.elapsed().as_secs_f64());
+    println!(
+        "sorted12 bytes_mb={:.1} build_s={:.2}",
+        mb(buf.len() as u64 + table.len() as u64),
+        t.elapsed().as_secs_f64()
+    );
 
     // bucket10
     let t = Instant::now();
@@ -140,7 +162,11 @@ fn build(records: &str, dir: &str) {
         buf.extend_from_slice(&global(r.book, r.line).to_le_bytes());
     }
     write(&dir.join("bucket10.bin"), &buf);
-    println!("bucket10 bytes_mb={:.1} build_s={:.2}", mb(buf.len() as u64 + table.len() as u64), t.elapsed().as_secs_f64());
+    println!(
+        "bucket10 bytes_mb={:.1} build_s={:.2}",
+        mb(buf.len() as u64 + table.len() as u64),
+        t.elapsed().as_secs_f64()
+    );
 
     // mphf
     let t = Instant::now();
@@ -202,7 +228,11 @@ fn build(records: &str, dir: &str) {
         buf.extend_from_slice(&k.to_le_bytes());
     }
     write(&dir.join("scan.bin"), &buf);
-    println!("scan bytes_mb={:.1} build_s={:.2}", mb(buf.len() as u64 + table.len() as u64), t.elapsed().as_secs_f64());
+    println!(
+        "scan bytes_mb={:.1} build_s={:.2}",
+        mb(buf.len() as u64 + table.len() as u64),
+        t.elapsed().as_secs_f64()
+    );
 
     // sqlite, clustered on key, plus per-book key blobs for delete-by-book
     let t = Instant::now();
@@ -218,9 +248,12 @@ fn build(records: &str, dir: &str) {
     .unwrap();
     let tx = c.transaction().unwrap();
     {
-        let mut ins = tx.prepare("INSERT INTO key_line VALUES (?1, ?2, ?3)").unwrap();
+        let mut ins = tx
+            .prepare("INSERT INTO key_line VALUES (?1, ?2, ?3)")
+            .unwrap();
         for r in &recs {
-            ins.execute(rusqlite::params![r.key as i64, r.book, r.line]).unwrap();
+            ins.execute(rusqlite::params![r.key as i64, r.book, r.line])
+                .unwrap();
         }
         let mut bk = tx.prepare("INSERT INTO book_keys VALUES (?1, ?2)").unwrap();
         let mut i = 0;
@@ -237,7 +270,11 @@ fn build(records: &str, dir: &str) {
     }
     tx.commit().unwrap();
     drop(c);
-    println!("sqlite bytes_mb={:.1} build_s={:.2}", mb(std::fs::metadata(&path).unwrap().len()), t.elapsed().as_secs_f64());
+    println!(
+        "sqlite bytes_mb={:.1} build_s={:.2}",
+        mb(std::fs::metadata(&path).unwrap().len()),
+        t.elapsed().as_secs_f64()
+    );
 
     // probes: 100k present keys (spread over the map), 100k random absent keys
     let mut probes = Vec::new();
@@ -263,33 +300,47 @@ fn build(records: &str, dir: &str) {
 
 fn probe(variant: &str, dir: &str) {
     let dir = std::path::Path::new(dir);
-    let probes: Vec<u64> = std::fs::read(dir.join("probes.bin")).unwrap().chunks_exact(8).map(|c| u64::from_le_bytes(c.try_into().unwrap())).collect();
+    let probes: Vec<u64> = std::fs::read(dir.join("probes.bin"))
+        .unwrap()
+        .chunks_exact(8)
+        .map(|c| u64::from_le_bytes(c.try_into().unwrap()))
+        .collect();
     let (present, absent) = probes.split_at(100_000);
     let table: Vec<(u32, u32)> = std::fs::read(dir.join("books.bin"))
         .unwrap()
         .chunks_exact(8)
-        .map(|c| (u32::from_le_bytes(c[..4].try_into().unwrap()), u32::from_le_bytes(c[4..].try_into().unwrap())))
+        .map(|c| {
+            (
+                u32::from_le_bytes(c[..4].try_into().unwrap()),
+                u32::from_le_bytes(c[4..].try_into().unwrap()),
+            )
+        })
         .collect();
     let locate = |g: u32| -> (u32, u32) {
         let i = table.partition_point(|(_, s)| *s <= g) - 1;
         (table[i].0, g - table[i].1)
     };
     let rss0 = rss_mb();
-    let map = |name: &str| unsafe { memmap2::Mmap::map(&std::fs::File::open(dir.join(name)).unwrap()).unwrap() };
+    let map = |name: &str| unsafe {
+        memmap2::Mmap::map(&std::fs::File::open(dir.join(name)).unwrap()).unwrap()
+    };
     let mut found = 0u64;
     let mut sink = 0u64;
     let t_open = Instant::now();
-    let run: Box<dyn Fn(u64, &mut Vec<(u32, u32)>)>;
-    match variant {
+    let run: Lookup<'_> = match variant {
         "sorted16" => {
             let m = map("sorted16.bin");
-            run = Box::new(move |k, out| {
+            Box::new(move |k, out| {
                 let e = |i: usize| u64::from_le_bytes(m[i * 16..i * 16 + 8].try_into().unwrap());
                 let n = m.len() / 16;
                 let (mut lo, mut hi) = (0, n);
                 while lo < hi {
                     let mid = (lo + hi) / 2;
-                    if e(mid) < k { lo = mid + 1 } else { hi = mid }
+                    if e(mid) < k {
+                        lo = mid + 1
+                    } else {
+                        hi = mid
+                    }
                 }
                 while lo < n && e(lo) == k {
                     let b = u32::from_le_bytes(m[lo * 16 + 8..lo * 16 + 12].try_into().unwrap());
@@ -297,30 +348,37 @@ fn probe(variant: &str, dir: &str) {
                     out.push((b, l));
                     lo += 1;
                 }
-            });
+            })
         }
         "sorted12" => {
             let m = map("sorted12.bin");
-            run = Box::new(move |k, out| {
+            Box::new(move |k, out| {
                 let e = |i: usize| u64::from_le_bytes(m[i * 12..i * 12 + 8].try_into().unwrap());
                 let n = m.len() / 12;
                 let (mut lo, mut hi) = (0, n);
                 while lo < hi {
                     let mid = (lo + hi) / 2;
-                    if e(mid) < k { lo = mid + 1 } else { hi = mid }
+                    if e(mid) < k {
+                        lo = mid + 1
+                    } else {
+                        hi = mid
+                    }
                 }
                 while lo < n && e(lo) == k {
-                    out.push(locate(u32::from_le_bytes(m[lo * 12 + 8..lo * 12 + 12].try_into().unwrap())));
+                    out.push(locate(u32::from_le_bytes(
+                        m[lo * 12 + 8..lo * 12 + 12].try_into().unwrap(),
+                    )));
                     lo += 1;
                 }
-            });
+            })
         }
         "bucket10" => {
             let m = map("bucket10.bin");
             let base = ((1usize << BUCKET_BITS) + 1) * 4;
-            run = Box::new(move |k, out| {
+            Box::new(move |k, out| {
                 let b = (k >> (64 - BUCKET_BITS)) as usize;
-                let off = |i: usize| u32::from_le_bytes(m[i * 4..i * 4 + 4].try_into().unwrap()) as usize;
+                let off =
+                    |i: usize| u32::from_le_bytes(m[i * 4..i * 4 + 4].try_into().unwrap()) as usize;
                 let (a, z) = (off(b), off(b + 1));
                 let low = k & 0xFFFF_FFFF_FFFF;
                 for i in a..z {
@@ -328,17 +386,20 @@ fn probe(variant: &str, dir: &str) {
                     let mut kb = [0u8; 8];
                     kb[..6].copy_from_slice(&m[p..p + 6]);
                     if u64::from_le_bytes(kb) == low {
-                        out.push(locate(u32::from_le_bytes(m[p + 6..p + 10].try_into().unwrap())));
+                        out.push(locate(u32::from_le_bytes(
+                            m[p + 6..p + 10].try_into().unwrap(),
+                        )));
                     }
                 }
-            });
+            })
         }
         "mphf" => {
-            let phf: boomphf::Mphf<u64> = bincode::deserialize(&std::fs::read(dir.join("mphf.phf")).unwrap()).unwrap();
+            let phf: boomphf::Mphf<u64> =
+                bincode::deserialize(&std::fs::read(dir.join("mphf.phf")).unwrap()).unwrap();
             let meta = String::from_utf8(std::fs::read(dir.join("mphf.meta")).unwrap()).unwrap();
             let n: usize = meta.split(' ').next().unwrap().parse().unwrap();
             let m = map("mphf.arr");
-            run = Box::new(move |k, out| {
+            Box::new(move |k, out| {
                 let w = |i: usize| u32::from_le_bytes(m[i * 4..i * 4 + 4].try_into().unwrap());
                 let Some(h) = phf.try_hash(&k) else { return };
                 let h = h as usize;
@@ -354,24 +415,32 @@ fn probe(variant: &str, dir: &str) {
                         out.push(locate(w(at + 1 + j)));
                     }
                 }
-            });
+            })
         }
         "sqlite" => {
-            let c = rusqlite::Connection::open_with_flags(dir.join("keymap.sqlite"), rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+            let c = rusqlite::Connection::open_with_flags(
+                dir.join("keymap.sqlite"),
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+            )
+            .unwrap();
             let c = Box::leak(Box::new(c));
-            let st = std::cell::RefCell::new(c.prepare("SELECT book, line FROM key_line WHERE key = ?1").unwrap());
-            run = Box::new(move |k, out| {
+            let st = std::cell::RefCell::new(
+                c.prepare("SELECT book, line FROM key_line WHERE key = ?1")
+                    .unwrap(),
+            );
+            Box::new(move |k, out| {
                 let mut st = st.borrow_mut();
                 let mut rows = st.query([k as i64]).unwrap();
                 while let Some(r) = rows.next().unwrap() {
                     out.push((r.get(0).unwrap(), r.get(1).unwrap()));
                 }
-            });
+            })
         }
         "scan" => {
             let m = map("scan.bin");
             // A query looks up its whole batch (80 keys) in one pass over every key.
-            let keys: &[u64] = unsafe { std::slice::from_raw_parts(m.as_ptr() as *const u64, m.len() / 8) };
+            let keys: &[u64] =
+                unsafe { std::slice::from_raw_parts(m.as_ptr() as *const u64, m.len() / 8) };
             let t = Instant::now();
             let mut hits = 0;
             for batch in present.chunks(80).take(20) {
@@ -383,7 +452,7 @@ fn probe(variant: &str, dir: &str) {
             return;
         }
         _ => panic!("variant"),
-    }
+    };
     let open_ms = t_open.elapsed().as_secs_f64() * 1e3;
     let rss1 = rss_mb();
     let mut out = Vec::new();
