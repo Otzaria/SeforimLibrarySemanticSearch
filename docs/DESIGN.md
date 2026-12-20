@@ -68,13 +68,14 @@ does or does not record.
   lines by `lineIndex`, windows by ordinal. Three parts:
   - a book table: `book.id`, `contentHash`, first line, line count;
   - one `u8` per line: its window count;
-  - one `u64` per window: the 64 bits a published set stores of each key.
+  - per window, its `u64` key (the 64 bits a published set stores of each key) and its `u8`
+    window ordinal (ordinals can skip: a window that cleans to nothing or repeats is dropped).
 
   A hit's record `(book, hint, window)` is checked by reading one entry, so no text and no
   `anchor` are needed on the device.
 - **Built** in the same server pass that plans the vectors (S1), so it agrees with them by
   construction.
-- **Size.** 12,725,971 × 8 B + 8,068,680 × 1 B + about 0.4 MB ≈ 110 MB, downloaded once with
+- **Size.** 12,725,971 × 9 B + 8,068,680 × 1 B + about 0.4 MB ≈ 123 MB, downloaded once with
   a base (the base vector set is 3.5 GB). Keys are hashes and do not compress.
 - **Incremental updates.** Each library update ships a small key delta inside the same release
   package as that library version's vector delta (packages already carry `from` and `to`
@@ -103,9 +104,32 @@ does or does not record.
 The engine implements `CandidateResolver` and `LiveKeySource` itself, over the key file
 (mmap), with today's algorithm: each record at its hint; else that book's lines nearest-first;
 else one pass over the whole array for the hits still unresolved, cached per generation; the
-same arrivals planning for filtered searches. No text verification and no recomputation: the
-keys come from the same server pass as the vectors. Whether this is at least as fast as today's
-column is being measured on the weak laptop; nothing is built on it until it is.
+same arrivals planning for filtered searches. No text is read and no key is recomputed: the
+keys come from the same server pass as the vectors.
+
+**Measured against today** (win-pc, 2 CPUs under `MemoryMax=4G`; library v42, with its own
+Tantivy index and key file; the same 119 queries' top-100 hits from the published set, handed
+to both sides). With the published Daas set, today's `LiveResolver` does not use the `chunkKey`
+column (it holds another recipe's keys): it reads the text near each hint from `seforim.db`,
+normalizes it and recomputes keys. That is where its time goes.
+
+| | Today | Key file |
+|---|---|---|
+| Unfiltered, cold: first query, then p50 / p95 | 148 ms, then 2,252 / 5,254 ms | 74 ms, then 14.2 / 29.9 ms |
+| Unfiltered, warm: p50 / p95 | 2,847 / 7,236 ms (machine loaded) | 13.8 / 30.2 ms |
+| Talmud Bavli filter (1,966 books), cold: p50 / p95 | 756 / 3,283 ms | 9.2 / 15.1 ms |
+| Mishna Berura filter (3 books), cold: p50 / p95 | 167 / 432 ms | 0.03 / 0.05 ms |
+| Startup before the first resolve, cold | 143 ms index open (the app opens it anyway) + 31 ms | 3.7 ms |
+| Peak RSS | 521 MB | 181 MB |
+
+On the Mac (v44): today 1,775 / 4,088 ms, the key file 5.8 / 15.2 ms (p50 / p95, unfiltered).
+Lines per hit: every line today returns, the key file returns too (one exception: an alias
+whose text a book holds twice; each side picks a valid copy). The key file also finds 358–752
+more lines per run, almost all further copies of a hit's text that today misses because it
+looks for copies by raw `lineHash`. Today's key, recomputed from text, equals the key file's on
+every sampled line (17,440 lines in 86 books on v42; 20,044 in 87 books on v44). Not measured:
+describing the lines (id, section, facets), which today's resolve includes and the host does
+after the key file's; arrivals planning on either side.
 
 ## S4. Host interface: a C ABI with C# and Dart bindings
 
