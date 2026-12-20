@@ -16,8 +16,11 @@ use crate::locator::{Candidate, Locator, VectorsFamily, VectorsFile, VectorsRele
 use crate::model::{self, Installed};
 use crate::release_assets::{self, Extras};
 use otzaria_semantic_search::cancellation::CancellationToken;
+use otzaria_semantic_search::errors::{SemanticSearchError, VectorStoreError};
 use otzaria_semantic_search::semantic::keyed_set::{self, KeyedSet};
-use otzaria_semantic_search::semantic::segment_set::{self, ReleaseManifest};
+use otzaria_semantic_search::semantic::official_index::readable_store_for;
+use otzaria_semantic_search::semantic::segment_set::{self, ReleaseManifest, SetInfo};
+use otzaria_semantic_search::semantic::versioning::{IndexVersion, TextIdentity};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::fs::{self, File, OpenOptions};
@@ -545,6 +548,23 @@ fn candidate(profile: &CatalogProfile) -> Candidate {
     }
 }
 
+/// Whether this build opens the set `info` describes, as `Engine::open` checks before it
+/// reads a vector: its line recipe and key function, a store it reads, and the key file of
+/// its version.
+fn opens(vectors_dir: &Path, info: &SetInfo) -> bool {
+    let identity = &info.identity;
+    let expected = IndexVersion {
+        text: TextIdentity::with_line_text_version(LINE_TEXT_VERSION),
+        model: identity.model.clone(),
+        store: readable_store_for(&identity.store),
+    };
+    let keys = crate::resolver::key_file_path(vectors_dir, info.library_version);
+    identity.validate_complete().is_ok()
+        && identity.is_compatible(&expected)
+        && line_keys::KeyFile::open(&keys)
+            .is_ok_and(|file| file.library_version() == info.library_version)
+}
+
 /// `_isBrokenDelta`: a delta that failed for anything but the network or a cancel is replaced
 /// by the base.
 fn is_broken_delta(error: &Error) -> bool {
@@ -705,7 +725,19 @@ pub fn check_for_updates(
     if cancel.is_cancelled() {
         return Err(Error::Cancelled);
     }
-    let set_info = keyed_set::info(vectors_dir)?;
+    // `_needsRepair`: a set this build does not open is replaced by a base, never patched or
+    // kept as up to date; a damaged one counts as absent.
+    let (set_info, repair) = match keyed_set::info(vectors_dir) {
+        Ok(info) => {
+            let repair = info.as_ref().is_some_and(|i| !opens(vectors_dir, i));
+            (info, repair)
+        }
+        Err(SemanticSearchError::VectorStore(VectorStoreError::Corrupted { reason })) => {
+            log::warn!("The vector set is replaced by a base: {reason}");
+            (None, true)
+        }
+        Err(error) => return Err(error.into()),
+    };
     let current = set_info.as_ref().map(|info| info.library_version);
     let version = request.library_version;
     let installed_family = set_info
@@ -714,7 +746,8 @@ pub fn check_for_updates(
     // `_hasCurrentModel`, and the installed family being the preferred one.
     let installed_model_matches = installed_family.is_some_and(|f| store.for_family(f).is_some());
     let installed_is_preferred = installed_family == Some(profile.identity.family_id.as_str());
-    let up_to_date = current == Some(version) && installed_is_preferred && installed_model_matches;
+    let up_to_date =
+        current == Some(version) && installed_is_preferred && installed_model_matches && !repair;
     set(&|p| {
         p.current_version = current;
         p.latest_version = Some(version);
@@ -738,11 +771,12 @@ pub fn check_for_updates(
             None => unpublished_version = Some(version),
             // `_isInstalledRelease`.
             Some(r)
-                if set_info.as_ref().is_some_and(|info| {
-                    info.library_version == r.to_library_version
-                        && !info.identity_digest.is_empty()
-                        && info.identity_digest == r.identity_digest
-                }) => {}
+                if !repair
+                    && set_info.as_ref().is_some_and(|info| {
+                        info.library_version == r.to_library_version
+                            && !info.identity_digest.is_empty()
+                            && info.identity_digest == r.identity_digest
+                    }) => {}
             Some(r) => release = Some(r),
         }
     }
@@ -763,7 +797,9 @@ pub fn check_for_updates(
     }
     let chain = match (&release, &set_info) {
         (Some(release), Some(info))
-            if installed_is_preferred && info.identity_digest == release.identity_digest =>
+            if !repair
+                && installed_is_preferred
+                && info.identity_digest == release.identity_digest =>
         {
             locator.find_delta_chain(release, info.library_version)?
         }

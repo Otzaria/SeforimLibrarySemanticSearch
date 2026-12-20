@@ -592,6 +592,53 @@ mod with_fixture {
         assert!(error.to_string().contains("keys/v30.olk"), "{error}");
     }
 
+    /// A set this build does not open (damaged, of a line recipe it no longer writes, or
+    /// without its key file) is not up to date: the check installs the base again
+    /// (`_needsRepair`), even at the version it stands at.
+    #[test]
+    fn a_set_this_build_does_not_open_is_replaced_by_its_base() {
+        for case in ["damaged", "line-recipe", "keys"] {
+            let (_scratch, fixture, vectors, engine) = installed(&format!("repair-{case}"));
+            drop(engine);
+            match case {
+                "damaged" => std::fs::write(vectors.join("CURRENT"), b"not a pointer").unwrap(),
+                "line-recipe" => {
+                    let pointer_path = vectors.join("CURRENT");
+                    let mut pointer: serde_json::Value =
+                        serde_json::from_slice(&std::fs::read(&pointer_path).unwrap()).unwrap();
+                    let set_path = vectors.join(pointer["set"].as_str().unwrap());
+                    let mut set: serde_json::Value =
+                        serde_json::from_slice(&std::fs::read(&set_path).unwrap()).unwrap();
+                    set["identity"]["text"]["line_text_version"] = 3.into();
+                    let identity: otzaria_semantic_search::semantic::versioning::IndexVersion =
+                        serde_json::from_value(set["identity"].clone()).unwrap();
+                    set["identity_digest"] = identity.identity_digest_hex().into();
+                    let bytes = serde_json::to_vec(&set).unwrap();
+                    pointer["set_sha256"] = github::sha256_hex(&bytes).into();
+                    std::fs::write(&set_path, bytes).unwrap();
+                    std::fs::write(&pointer_path, serde_json::to_vec(&pointer).unwrap()).unwrap();
+                }
+                _ => std::fs::remove_file(vectors.join("keys/v30.olk")).unwrap(),
+            }
+            assert!(open(&vectors).is_err(), "{case}");
+            let outcome = run(&request(&vectors, &fixture, 30)).unwrap();
+            let tags: Vec<(&str, Option<u32>)> = outcome
+                .packages
+                .iter()
+                .map(|p| (p.release_tag.as_str(), p.from))
+                .collect();
+            assert_eq!(tags, [(fixture::release_tag(30).as_str(), None)], "{case}");
+            let engine = open(&vectors).unwrap();
+            let result = engine.search(&query(), &never()).unwrap();
+            assert_eq!(
+                (result.hits[0].book_id, result.hits[0].line_index),
+                (1, 2),
+                "{case}"
+            );
+            assert!(!run(&request(&vectors, &fixture, 30)).unwrap().updated);
+        }
+    }
+
     #[test]
     fn over_http_resuming_a_partial_download() {
         let scratch = Scratch::new("resume");
