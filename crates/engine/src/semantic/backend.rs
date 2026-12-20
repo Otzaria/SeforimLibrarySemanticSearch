@@ -182,6 +182,13 @@ pub trait EmbeddingBackend: Send + Sync {
     /// * at most [`EmbeddingConfig::batch_size`] inputs.
     fn embed_batch_raw(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>, EmbeddingError>;
 
+    /// Like [`Self::embed_batch_raw`] for any number of texts, as fast as the backend can
+    /// make them, padded into one run if it likes: for vectors compared within one call and
+    /// never stored, which may then differ from the unpadded ones by rounding.
+    fn embed_padded_raw(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>, EmbeddingError> {
+        self.embed_batch_raw(texts)
+    }
+
     /// A per-call cap below the loaded maximum, preserving the tokenizer's special tokens.
     fn tokenize_capped(&self, text: &str, max_tokens: usize) -> Result<Vec<u32>, EmbeddingError> {
         if max_tokens != self.max_tokens() {

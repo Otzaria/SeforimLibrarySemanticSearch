@@ -148,7 +148,9 @@ a real search for the query (the first three such lines per query), labelled wit
 |---|---|---|---|
 | Nearest clause, never abstaining | 93.6% | 0% | 75.4% |
 | Floor 0.2, margin 0.01 (the first guess) | 87.9% | 82.4% | 86.9% |
-| **Floor 0.45, margin 0 (adopted)** | **93.6%** | **100%** | **94.9%** |
+| Floor 0.45, margin 0, six preselected (the first calibration) | 93.6% | 100% | 94.9% |
+| The same, three preselected | 95.0% | 100% | 96.0% |
+| **The same, and words decide a clause sharing 2+ query words, more than any other (adopted)** | **94.3%** | **100%** | **95.4%** |
 | Most shared query words (preselection's count, earlier on a tie) | 90.1% | 0% | 72.6% |
 | The same, abstaining when no word is shared | 86.5% | 91.2% | 87.4% |
 | First clause | 63.1% | 0% | 50.9% |
@@ -160,7 +162,28 @@ a real search for the query (the first three such lines per query), labelled wit
 - Q4, baselines: the model beats word overlap by 3.5 points (5 on lines of 3+ clauses: 91.1% vs 88.1%; 100% vs
   95% on two-clause lines) and the first clause by 30.
 - Q3, preselection: on the 37 lines with more than six clauses, the nearest of all clauses was outside the six
-  preselected three times; accuracy was the same either way (21 of 26 labelled).
-- Q1, cost: about 45 ms per clause on this Mac with other work running (load ~5 on 10 cores), batched or one at a
-  time alike (40 clauses: 1.7–2.0 s either way); a screen of 10 long lines (29–49 clauses) took 1.2–2.5 s. Not
-  measured on a phone.
+  preselected three times; accuracy was the same either way (21 of 26 labelled). Three preselected lose nothing
+  (above) and embed 479 clauses of the set instead of 678; letting words decide (2+ shared query words, more than
+  any other clause; never on a "no answer" item) leaves 258, at one right mark less than three alone.
+- Q1, cost (2026-12-20, ONNX Runtime 1.28): the int8 graph's weights (`MatMulNBits`, 8-bit) are dequantized on every
+  run, whatever its length: ~40 ms on the M4 (4 threads, KleidiAI off as for every Pardes session) and ~80 ms on two
+  x86 threads. That was the 45 ms "per clause". Padded into one `[n, len]` run the vectors match the single runs
+  (cosine ≥ 0.9999999: weights-only quantization, masked mean pooling), so the clauses now go in padded runs,
+  shortest together, cut where a run costs less than its padding (a run ≈ 70 tokens on both machines). Per screen:
+  17 screens of 10 consecutive set lines with the first line's query, so ~9 of 10 lines are another query's and need
+  the model, worse than a screen of real results:
+
+  | Path | Clauses per screen | M4, load ~6 | x86, 2 CPUs (i7-14700, `AllowedCPUs=4,5`) |
+  |---|---|---|---|
+  | One run per clause, six preselected (before) | 38.9 | 1,536 ms | 4,586 ms |
+  | Padded runs, six preselected | 38.9 | 460 ms | 989 ms |
+  | **Padded runs, three preselected, words decide (adopted)** | 24.4 | **310 ms** (max 419) | **688 ms** (max 963) |
+  | **`highlights_now`, no model** | 0 | **0.2 ms** | **0.4 ms** |
+
+  What is left is the model's arithmetic (~170 MFLOP a token): a whole screen under 100 ms is out of reach on two
+  CPUs with this model. So `highlights_now` returns at once every line settled without it, final (83 of the 175 set
+  lines, 59% of the labelled ones: words decide), and which are pending; `highlights` brings the rest.
+- Rejected: int8 arithmetic (`accuracy_level` 4) runs a clause in 6 ms (M4) / 15 ms (x86) alone, but needs a
+  rewritten graph and moves vectors (cosine 0.997); KleidiAI on makes a padded run 2.6x faster on the M4, but the
+  Pardes policy turns it off in the one session; showing the most-shared-words clause while a line is pending would
+  agree with the model's mark on 62 of the 92 pending set lines, so a third of them would jump.

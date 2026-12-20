@@ -703,6 +703,7 @@ impl OfficialSemanticIndex {
 
     /// Each text embedded as a stored passage is, under the recipe these vectors were built
     /// with, so it compares with a query this index embeds; one vector per text, in order.
+    /// All in one padded run where the graph allows it, so to rounding of a stored one.
     pub fn embed_passages(
         &self,
         texts: &[&str],
@@ -723,7 +724,7 @@ impl OfficialSemanticIndex {
         let inputs: Vec<&str> = inputs.iter().map(String::as_str).collect();
         let embed = |runtime: &EmbeddingRuntime| {
             cancel.checkpoint()?;
-            Ok(runtime.embed_batch(&inputs)?)
+            Ok(runtime.embed_padded(&inputs)?)
         };
         match &self.passage {
             Some(passage) => passage.with_runtime(cancel, embed),

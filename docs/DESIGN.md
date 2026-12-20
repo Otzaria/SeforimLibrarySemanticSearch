@@ -255,12 +255,17 @@ resolver (S3) over the key file of the version a generation is for, else the eng
 texts of the lines the host shows, and returns for each text the span of its clause nearest the
 query as UTF-16 code-unit offsets plus the cosine, or `None`; the host draws the mark, the engine
 emits no HTML. The method is today's in Otzaria (docs/HIGHLIGHT_RESEARCH.md): lines of 12 words or
-fewer get nothing, clauses of 4–20 words cut at punctuation (14-word windows, step 10), up to six
-preselected per line by the first clause and query-word overlap, the nearest by cosine, widened up
-to three words to take in query words. Changed: `None` when the best cosine is under
+fewer get nothing, clauses of 4–20 words cut at punctuation (14-word windows, step 10), the nearest by
+cosine, widened up to three words to take in query words. Changed: `None` when the best cosine is under
 `HIGHLIGHT_MIN_SCORE` (0.45) or ahead of the runner-up by less than `HIGHLIGHT_MIN_MARGIN` (0, so
-off), both calibrated on 175 labelled Hebrew items (docs/HIGHLIGHT_RESEARCH.md §4); every clause of
-the call in one `embed_batch`; an LRU of 1,024 results keyed by model, query (and vector) and text. The hit's window is not used:
+off), both calibrated on 175 labelled Hebrew items (docs/HIGHLIGHT_RESEARCH.md §4); up to three
+clauses per line preselected by the first clause and query-word overlap; a clause sharing two or more
+query words, more than any other, marked without the model (`score: None`); the rest of the call's
+clauses in padded runs, shortest together (`EmbeddingRuntime::embed_padded`, never for stored vectors);
+an LRU of 1,024 results keyed by model, query (and vector) and text. A screen of 10 long lines takes
+~0.3 s on the M4 and ~0.7 s on two x86 CPUs (was 1.5 s and 4.6 s), so `Engine::highlights_now` gives
+in under a millisecond, without the model, every line it settles and the indices still pending; the
+host shows those as lines scroll in and asks `highlights` for the pending ones. The hit's window is not used:
 its span is in the recipe's normalized text, not the host's.
 
 ## S5. Kept as it is

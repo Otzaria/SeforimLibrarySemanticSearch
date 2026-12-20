@@ -20,10 +20,14 @@ const WINDOW_WORDS: usize = 14;
 const WINDOW_STEP: usize = 10;
 /// How far past a clause's edge a word of the query still joins its span.
 const EDGE_WORDS: usize = 3;
-/// Clauses embedded per line, and per call.
-const MAX_CLAUSES_PER_LINE: usize = 6;
+/// Clauses embedded per line, and per call. Three, not six: as accurate on the labelled set,
+/// with 30% fewer clauses to embed (docs/HIGHLIGHT_RESEARCH.md).
+const MAX_CLAUSES_PER_LINE: usize = 3;
 const MAX_CLAUSES_PER_CALL: usize = 48;
 const CACHE_ENTRIES: usize = 1024;
+/// A clause sharing at least this many of the query's words, and more than any other clause
+/// of its line, is marked without the model.
+const DECISIVE_WORDS: usize = 2;
 
 /// No span when the best clause's cosine with the query is under this. Calibrated 2026-12-20
 /// on 175 labelled Hebrew items (`tests/data/highlight_calibration.jsonl`, Daas-P256 int8):
@@ -65,8 +69,8 @@ impl HighlightRequest {
 pub struct Highlight {
     pub start: usize,
     pub end: usize,
-    /// The clause's cosine with the query.
-    pub score: f32,
+    /// The clause's cosine with the query; `None` when the query's words alone chose it.
+    pub score: Option<f32>,
 }
 
 /// Computed highlights by model, query and text.
@@ -111,8 +115,91 @@ fn cache_key(model: &str, request: &HighlightRequest, text: &str) -> [u8; 32] {
     hash.finalize().into()
 }
 
-/// One entry per text, in order. `query_vector` runs only if a line needs it, and `embed`
-/// at most once, with every clause to embed.
+/// What [`crate::Engine::highlights_now`] settles without the model.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct QuickHighlights {
+    /// One entry per text: what `highlights` returns for it, unless it is in `pending`.
+    pub highlights: Vec<Option<Highlight>>,
+    /// The texts, by index, whose clause only the model can choose.
+    pub pending: Vec<usize>,
+}
+
+/// A line as far as the cache, its length and its words take it.
+enum Settled {
+    Known(Option<Highlight>),
+    /// For the model: the line's clauses and how many query words each shares.
+    Model {
+        key: [u8; 32],
+        clauses: Vec<(Range<usize>, Range<usize>)>,
+        shared: Vec<usize>,
+    },
+}
+
+fn settle(
+    request: &HighlightRequest,
+    model: &str,
+    cache: &Cache,
+    wanted: &HashSet<String>,
+    text: &str,
+) -> Settled {
+    let key = cache_key(model, request, text);
+    if let Some(known) = cache.get(&key) {
+        return Settled::Known(known);
+    }
+    let clauses = clauses_in_parts(text);
+    let shared: Vec<usize> = clauses
+        .iter()
+        .map(|(clause, _)| {
+            let words = tokens(&text[clause.clone()]);
+            words.iter().filter(|word| wanted.contains(*word)).count()
+        })
+        .collect();
+    let known = match decisive(&shared) {
+        _ if clauses.is_empty() => None,
+        Some(best) => Some(mark(text, clauses[best].clone(), None, wanted)),
+        None => {
+            return Settled::Model {
+                key,
+                clauses,
+                shared,
+            }
+        }
+    };
+    cache.put(key, known);
+    Settled::Known(known)
+}
+
+fn query_words(request: &HighlightRequest) -> Result<HashSet<String>> {
+    if request.query.trim().is_empty() && request.query_vector.is_none() {
+        return Err(Error::Invalid(
+            "a highlight needs a query or a query vector".into(),
+        ));
+    }
+    Ok(tokens(&request.query).into_iter().collect())
+}
+
+/// The lines settled without the model, at once; the rest pending.
+pub(crate) fn highlights_now(
+    request: &HighlightRequest,
+    model: &str,
+    cache: &Cache,
+) -> Result<QuickHighlights> {
+    let wanted = query_words(request)?;
+    let mut quick = QuickHighlights {
+        highlights: vec![None; request.texts.len()],
+        pending: Vec::new(),
+    };
+    for (index, text) in request.texts.iter().enumerate() {
+        match settle(request, model, cache, &wanted, text) {
+            Settled::Known(known) => quick.highlights[index] = known,
+            Settled::Model { .. } => quick.pending.push(index),
+        }
+    }
+    Ok(quick)
+}
+
+/// One entry per text, in order. `query_vector` runs only if a line needs the model, and
+/// `embed` at most once, with every clause to embed.
 pub(crate) fn highlights(
     request: &HighlightRequest,
     model: &str,
@@ -120,45 +207,33 @@ pub(crate) fn highlights(
     query_vector: impl FnOnce() -> Result<Vec<f32>>,
     embed: impl FnOnce(&[&str]) -> Result<Vec<Vec<f32>>>,
 ) -> Result<Vec<Option<Highlight>>> {
-    if request.query.trim().is_empty() && request.query_vector.is_none() {
-        return Err(Error::Invalid(
-            "a highlight needs a query or a query vector".into(),
-        ));
-    }
     struct Line {
         text: usize,
         key: [u8; 32],
         clauses: Vec<(Range<usize>, Range<usize>)>,
         chosen: Vec<usize>,
     }
-    let wanted: HashSet<String> = tokens(&request.query).into_iter().collect();
+    let wanted = query_words(request)?;
     let mut out = vec![None; request.texts.len()];
     let mut lines = Vec::new();
     let mut inputs: Vec<&str> = Vec::new();
     for (index, text) in request.texts.iter().enumerate() {
-        let key = cache_key(model, request, text);
-        if let Some(known) = cache.get(&key) {
-            out[index] = known;
-            continue;
-        }
-        let clauses = clauses_in_parts(text);
-        if clauses.is_empty() {
-            cache.put(key, None);
-            continue;
-        }
+        let (key, clauses, shared) = match settle(request, model, cache, &wanted, text) {
+            Settled::Known(known) => {
+                out[index] = known;
+                continue;
+            }
+            Settled::Model {
+                key,
+                clauses,
+                shared,
+            } => (key, clauses, shared),
+        };
         let cap = MAX_CLAUSES_PER_LINE.min(MAX_CLAUSES_PER_CALL - inputs.len());
         if cap < 2 {
             continue;
         }
-        let chosen = if clauses.len() <= cap {
-            (0..clauses.len()).collect()
-        } else {
-            let clause_tokens: Vec<_> = clauses
-                .iter()
-                .map(|(clause, _)| tokens(&text[clause.clone()]))
-                .collect();
-            preselect(&clause_tokens, &wanted, cap)
-        };
+        let chosen = preselect(&shared, cap);
         inputs.extend(chosen.iter().map(|&c| &text[clauses[c].0.clone()]));
         lines.push(Line {
             text: index,
@@ -191,21 +266,46 @@ pub(crate) fn highlights(
             .map(|vector| cosine(&query, vector))
             .collect();
         let highlight = clear_best(&scores).map(|(best, score)| {
-            let (clause, part) = line.clauses[line.chosen[best]].clone();
-            let span = widen_to_query_words(text, clause, part, |word| {
-                tokens(word).iter().any(|t| wanted.contains(t))
-            });
-            let span = whole_clusters(text, span);
-            Highlight {
-                start: utf16_len(&text[..span.start]),
-                end: utf16_len(&text[..span.end]),
-                score,
-            }
+            mark(
+                text,
+                line.clauses[line.chosen[best]].clone(),
+                Some(score),
+                &wanted,
+            )
         });
         cache.put(line.key, highlight);
         out[line.text] = highlight;
     }
     Ok(out)
+}
+
+/// The span of `clause`, widened to the query's words around it, in UTF-16 units.
+fn mark(
+    text: &str,
+    (clause, part): (Range<usize>, Range<usize>),
+    score: Option<f32>,
+    wanted: &HashSet<String>,
+) -> Highlight {
+    let span = widen_to_query_words(text, clause, part, |word| {
+        tokens(word).iter().any(|t| wanted.contains(t))
+    });
+    let span = whole_clusters(text, span);
+    Highlight {
+        start: utf16_len(&text[..span.start]),
+        end: utf16_len(&text[..span.end]),
+        score,
+    }
+}
+
+/// The clause that shares [`DECISIVE_WORDS`] or more of the query's words, `shared[i]` for
+/// clause `i`, and more than every other clause does.
+fn decisive(shared: &[usize]) -> Option<usize> {
+    let best = (0..shared.len()).max_by_key(|&i| (shared[i], std::cmp::Reverse(i)))?;
+    let alone = shared
+        .iter()
+        .enumerate()
+        .all(|(i, &n)| i == best || n < shared[best]);
+    (shared[best] >= DECISIVE_WORDS && alone).then_some(best)
 }
 
 /// The best position and its score, unless it is under [`HIGHLIGHT_MIN_SCORE`] or within
@@ -412,17 +512,13 @@ fn widen_to_query_words(
 }
 
 /// The indices of at most `cap` clauses worth embedding, in order: the first clause always, and
-/// those that share the most of `wanted` with the query, the earlier on a tie.
-fn preselect(clause_tokens: &[Vec<String>], wanted: &HashSet<String>, cap: usize) -> Vec<usize> {
-    if cap == 0 || clause_tokens.is_empty() {
+/// those that share the most of the query's words, `shared[i]` for clause `i`, the earlier on
+/// a tie.
+fn preselect(shared: &[usize], cap: usize) -> Vec<usize> {
+    if cap == 0 || shared.is_empty() {
         return Vec::new();
     }
-    let mut rest: Vec<(usize, usize)> = clause_tokens
-        .iter()
-        .enumerate()
-        .skip(1)
-        .map(|(index, tokens)| (index, tokens.iter().filter(|t| wanted.contains(*t)).count()))
-        .collect();
+    let mut rest: Vec<(usize, usize)> = shared.iter().copied().enumerate().skip(1).collect();
     rest.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
     let mut chosen: Vec<usize> = std::iter::once(0)
         .chain(rest.into_iter().map(|(index, _)| index))
@@ -524,21 +620,18 @@ mod tests {
 
     #[test]
     fn preselection_keeps_the_first_clause_and_the_best_overlaps_in_order() {
-        let clause_tokens: Vec<Vec<String>> = [
-            &["א", "ב"][..],
-            &["שבת", "קודש"],
-            &["ג"],
-            &["שבת"],
-            &["ד"],
-            &["קודש", "שבת", "שבת"],
-            &["ה"],
-        ]
-        .iter()
-        .map(|clause| clause.iter().map(|t| t.to_string()).collect())
-        .collect();
-        let wanted: HashSet<String> = ["שבת", "קודש"].map(String::from).into();
-        assert_eq!(preselect(&clause_tokens, &wanted, 3), [0, 1, 5]);
-        assert_eq!(preselect(&clause_tokens, &wanted, 6), [0, 1, 2, 3, 4, 5]);
+        let shared = [0, 2, 0, 1, 0, 3, 0];
+        assert_eq!(preselect(&shared, 3), [0, 1, 5]);
+        assert_eq!(preselect(&shared, 6), [0, 1, 2, 3, 4, 5]);
+        assert_eq!(preselect(&shared[..2], 3), [0, 1]);
+    }
+
+    #[test]
+    fn words_alone_decide_only_two_or_more_and_unrivalled() {
+        assert_eq!(decisive(&[0, 2, 1]), Some(1));
+        assert_eq!(decisive(&[3, 0, 3]), None, "a tie");
+        assert_eq!(decisive(&[0, 1, 0]), None, "one word");
+        assert_eq!(decisive(&[]), None);
     }
 
     #[test]
@@ -616,7 +709,7 @@ mod tests {
         let at = POINTED.find(SECOND).unwrap();
         assert_eq!(span.start, POINTED[..at].encode_utf16().count());
         assert_ne!(span.start, POINTED[..at].chars().count());
-        assert_eq!(span.score, 1.0);
+        assert_eq!(span.score, Some(1.0));
 
         let comma = "אבג,\u{05B0}דה";
         let after = comma.find('\u{05B0}').unwrap();
@@ -676,6 +769,40 @@ mod tests {
             },
         );
         assert_eq!((other_model.unwrap(), calls.get()), (found, 2));
+    }
+
+    #[test]
+    fn words_settle_a_line_at_once_and_leave_the_rest_to_the_model() {
+        let words: Vec<String> = (1..=27).map(|n| format!("מילה{n}")).collect();
+        let long = words.join(" ");
+        let texts = [POINTED, "שורה קצרה", long.as_str()];
+        let cache = Cache::default();
+        let query = request("מילה15 מילה16", &texts);
+        let quick = highlights_now(&query, "m", &cache).unwrap();
+        assert_eq!(quick.pending, [0]);
+        assert_eq!(quick.highlights[1], None, "a short line");
+        let span = quick.highlights[2].expect("two query words in one window only");
+        assert_eq!(span.score, None);
+        let units: Vec<u16> = long.encode_utf16().collect();
+        assert_eq!(
+            String::from_utf16(&units[span.start..span.end]).unwrap(),
+            words[10..24].join(" ")
+        );
+        let found = highlights(
+            &query,
+            "m",
+            &cache,
+            || unreachable!(),
+            |inputs| {
+                assert_eq!(inputs.len(), 3, "the pending line's clauses only");
+                Ok(towards("הָיְתָ֥ה", inputs))
+            },
+        )
+        .unwrap();
+        assert_eq!(found[2], quick.highlights[2]);
+        assert_eq!(found[0].unwrap().score, Some(1.0));
+        let again = highlights_now(&query, "m", &cache).unwrap();
+        assert_eq!((again.highlights, again.pending), (found, vec![]));
     }
 
     #[test]
@@ -753,25 +880,22 @@ mod tests {
             let query = engine.embed(&[&item.query], false).unwrap().remove(0);
             let vectors = engine.embed(&texts, true).unwrap();
             let wanted: HashSet<String> = tokens(&item.query).into_iter().collect();
-            let clause_tokens: Vec<_> = texts.iter().map(|t| tokens(t)).collect();
-            let chosen = if texts.len() <= MAX_CLAUSES_PER_LINE {
-                (0..texts.len()).collect()
-            } else {
-                preselect(&clause_tokens, &wanted, MAX_CLAUSES_PER_LINE)
-            };
+            let shared: Vec<usize> = texts
+                .iter()
+                .map(|t| tokens(t).iter().filter(|t| wanted.contains(*t)).count())
+                .collect();
+            let chosen = preselect(&shared, MAX_CLAUSES_PER_LINE);
             let scores: Vec<f32> = chosen
                 .iter()
                 .map(|&c| cosine(&query, &vectors[c]))
                 .collect();
-            let decision = clear_best(&scores).map(|(best, _)| chosen[best]);
+            let decision =
+                decisive(&shared).or_else(|| clear_best(&scores).map(|(best, _)| chosen[best]));
             let found = engine
                 .highlights(&HighlightRequest::new(&item.query, vec![item.text.clone()]))
                 .unwrap();
             assert_eq!(found[0].is_some(), decision.is_some(), "{line}");
-            let shared: Vec<f32> = clause_tokens
-                .iter()
-                .map(|ts| ts.iter().filter(|t| wanted.contains(*t)).count() as f32)
-                .collect();
+            let shared: Vec<f32> = shared.iter().map(|&n| n as f32).collect();
             match item.label {
                 Some(answers) => {
                     labelled += 1;

@@ -55,6 +55,13 @@
 //! A batch dimension is therefore only *inspected* — refused if it is fixed above 1 —
 //! and the throughput a batch would buy comes from the session pool instead.
 //!
+//! The one exception is [`EmbeddingBackend::embed_padded_raw`], for vectors that are
+//! compared within one call and never stored (highlights): one `[n, len]` run, padded
+//! with masked-out zeros. On a graph whose int8 weights are dequantized per run
+//! (`MatMulNBits`) that per-run cost is most of a short text's time, so one run for a
+//! screen's clauses is ~7x faster than one per clause, and its vectors measured cosine
+//! ≥ 0.9999999 with the unpadded ones.
+//!
 //! # Concurrency
 //!
 //! Who embeds what decides how many sessions there are. The library's vectors are built on
@@ -811,8 +818,8 @@ struct Wiring {
     token_type_ids: bool,
     /// The first output's name: the only output requested from a run.
     output: String,
-    /// Whether the graph fixes the batch at 1 (else it is dynamic). Reported only: the
-    /// backend runs one text per call either way.
+    /// Whether the graph fixes the batch at 1 (else it is dynamic). Stored vectors are one
+    /// text per run either way; a fixed batch also keeps `embed_padded_raw` to one.
     batch_fixed_at_one: bool,
     /// The output width the graph declares, or `None` for a dynamic one — then the probe
     /// measures it.
@@ -1035,18 +1042,27 @@ impl Worker {
         Ok(Self { session, options })
     }
 
-    /// Run one text's ids, `[1, len]`, and return the first output's single row.
-    fn run(&mut self, wiring: &Wiring, ids: &[u32]) -> ort::Result<RunOutput> {
-        let len = ids.len();
-        let input_ids: Vec<i64> = ids.iter().map(|&id| i64::from(id)).collect();
+    /// Run the texts' ids as one `[n, len]` batch, each row padded to the longest with
+    /// masked-out zeros, and return the first output. One text is `[1, len]`, unpadded.
+    fn run(&mut self, wiring: &Wiring, sequences: &[&[u32]]) -> ort::Result<RunOutput> {
+        let rows = sequences.len();
+        let len = sequences.iter().map(|ids| ids.len()).max().unwrap_or(0);
+        let mut input_ids = vec![0i64; rows * len];
+        let mut mask = vec![0i64; rows * len];
+        for (row, ids) in sequences.iter().enumerate() {
+            for (at, &id) in ids.iter().enumerate() {
+                input_ids[row * len + at] = i64::from(id);
+                mask[row * len + at] = 1;
+            }
+        }
         let mut inputs = ort::inputs![
-            INPUT_IDS => Tensor::from_array(([1usize, len], input_ids))?,
-            ATTENTION_MASK => Tensor::from_array(([1usize, len], vec![1i64; len]))?,
+            INPUT_IDS => Tensor::from_array(([rows, len], input_ids))?,
+            ATTENTION_MASK => Tensor::from_array(([rows, len], mask))?,
         ];
         if wiring.token_type_ids {
             inputs.push((
                 TOKEN_TYPE_IDS.into(),
-                Tensor::from_array(([1usize, len], vec![0i64; len]))?.into(),
+                Tensor::from_array(([rows, len], vec![0i64; rows * len]))?.into(),
             ));
         }
 
@@ -1519,15 +1535,18 @@ impl OnnxBackend {
             (0..self.pool.size).map(|_| self.pool.check_out()).collect();
         let mut reference: Option<Vec<f32>> = None;
         for (index, lease) in leases.iter_mut().enumerate() {
-            let vector = self.run_checked(lease, &ids).map_err(|e| {
-                invalid(format!(
+            let vector = self
+                .run_checked(lease, &[&ids])
+                .map(|mut rows| rows.remove(0))
+                .map_err(|e| {
+                    invalid(format!(
                     "the load-time probe of exactly max_tokens = {} tokens failed on session {} \
                      of {}: {e}. If the model has fewer positions, lower max_tokens",
                     self.max_tokens,
                     index + 1,
                     self.pool.size
                 ))
-            })?;
+                })?;
             let norm = vector
                 .iter()
                 .map(|x| f64::from(*x) * f64::from(*x))
@@ -1609,31 +1628,30 @@ impl OnnxBackend {
         Ok(ids.to_vec())
     }
 
-    /// One run on a leased session, checked: exactly one row of the expected width.
+    /// One run on a leased session, checked: one row of the expected width per text.
     fn run_checked(
         &self,
         lease: &mut Lease<'_, Worker>,
-        ids: &[u32],
-    ) -> Result<Vec<f32>, EmbeddingError> {
-        if ids.is_empty() {
+        sequences: &[&[u32]],
+    ) -> Result<Vec<Vec<f32>>, EmbeddingError> {
+        if sequences.iter().any(|ids| ids.is_empty()) {
             return Err(EmbeddingError::InferenceFailed {
                 reason: "the text tokenized to no ids at all, not even special tokens; there is \
                          nothing to embed"
                     .to_string(),
             });
         }
-        let output =
-            lease
-                .get()
-                .run(&self.wiring, ids)
-                .map_err(|e| EmbeddingError::InferenceFailed {
-                    reason: format!(
-                        "ONNX Runtime failed on a {}-token input ({:?}): {}",
-                        ids.len(),
-                        e.code(),
-                        e.message()
-                    ),
-                })?;
+        let longest = sequences.iter().map(|ids| ids.len()).max().unwrap_or(0);
+        let output = lease.get().run(&self.wiring, sequences).map_err(|e| {
+            EmbeddingError::InferenceFailed {
+                reason: format!(
+                    "ONNX Runtime failed on {} input(s) of up to {longest} tokens ({:?}): {}",
+                    sequences.len(),
+                    e.code(),
+                    e.message()
+                ),
+            }
+        })?;
         let (shape, data) = match output {
             RunOutput::Tensor { shape, data } => (shape, data),
             RunOutput::Missing => {
@@ -1642,14 +1660,23 @@ impl OnnxBackend {
                 })
             }
         };
-        let [1, width] = shape[..] else {
+        let rows = sequences.len();
+        let [batch, width] = shape[..] else {
             return Err(EmbeddingError::InferenceFailed {
                 reason: format!(
-                    "the first output came back with shape {shape:?} for one text; [1, dim] was \
-                     required"
+                    "the first output came back with shape {shape:?} for {rows} text(s); \
+                     [{rows}, dim] was required"
                 ),
             });
         };
+        if usize::try_from(batch).ok() != Some(rows) {
+            return Err(EmbeddingError::InferenceFailed {
+                reason: format!(
+                    "the first output came back with shape {shape:?} for {rows} text(s); \
+                     [{rows}, dim] was required"
+                ),
+            });
+        }
         let width = u32::try_from(width).unwrap_or(0);
         // `self.dim` is 0 only during the probe of a graph with a dynamic width, where
         // the probe itself decides it.
@@ -1659,15 +1686,15 @@ impl OnnxBackend {
                 actual: width,
             });
         }
-        if data.len() != width as usize {
+        if width == 0 || data.len() != width as usize * rows {
             return Err(EmbeddingError::InferenceFailed {
                 reason: format!(
-                    "the output declares {width} components and holds {}",
+                    "the output declares {rows} x {width} components and holds {}",
                     data.len()
                 ),
             });
         }
-        Ok(data)
+        Ok(data.chunks(width as usize).map(<[f32]>::to_vec).collect())
     }
 }
 
@@ -1836,12 +1863,71 @@ impl EmbeddingBackend for OnnxBackend {
         let mut out = Vec::with_capacity(sequences.len());
         for ids in &sequences {
             let mut lease = self.pool.check_out();
-            let vector = self.run_checked(&mut lease, ids)?;
+            let vector = self.run_checked(&mut lease, &[ids])?.remove(0);
             drop(lease);
             out.push(vector);
         }
         Ok(out)
     }
+
+    /// Padded runs, shortest texts together, where the graph's batch is dynamic: see
+    /// [`EmbeddingBackend::embed_padded_raw`].
+    fn embed_padded_raw(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>, EmbeddingError> {
+        if texts.len() < 2 || self.wiring.batch_fixed_at_one {
+            return self.embed_batch_raw(texts);
+        }
+        let sequences = texts
+            .iter()
+            .map(|text| self.token_ids(text))
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut order: Vec<usize> = (0..sequences.len()).collect();
+        order.sort_by_key(|&i| sequences[i].len());
+        let lengths: Vec<usize> = order.iter().map(|&i| sequences[i].len()).collect();
+        let mut out = vec![Vec::new(); sequences.len()];
+        let mut lease = self.pool.check_out();
+        for group in padded_groups(&lengths) {
+            let rows: Vec<&[u32]> = order[group.clone()]
+                .iter()
+                .map(|&i| sequences[i].as_slice())
+                .collect();
+            for (&i, vector) in order[group]
+                .iter()
+                .zip(self.run_checked(&mut lease, &rows)?)
+            {
+                out[i] = vector;
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// What a run costs beyond its padded tokens, in tokens: the int8 weights a `MatMulNBits`
+/// graph dequantizes on every run took as long as ~70 tokens of the run itself, on an M4
+/// without KleidiAI (40 ms) and two x86 threads (80 ms) alike.
+const RUN_COST_IN_TOKENS: usize = 70;
+
+/// `lengths`, ascending, cut into the runs that cost least: each run pads to its longest.
+fn padded_groups(lengths: &[usize]) -> Vec<std::ops::Range<usize>> {
+    // best[j]: the least cost of the first j, from `start[j]` in its last run.
+    let mut best = vec![0usize; lengths.len() + 1];
+    let mut start = vec![0usize; lengths.len() + 1];
+    for end in 1..=lengths.len() {
+        (best[end], start[end]) = (0..end)
+            .map(|from| {
+                let cost = best[from] + RUN_COST_IN_TOKENS + (end - from) * lengths[end - 1];
+                (cost, from)
+            })
+            .min()
+            .expect("at least one start");
+    }
+    let mut groups = Vec::new();
+    let mut end = lengths.len();
+    while end > 0 {
+        groups.push(start[end]..end);
+        end = start[end];
+    }
+    groups.reverse();
+    groups
 }
 
 #[cfg(test)]
@@ -3302,6 +3388,32 @@ mod tests {
     }
 
     #[test]
+    fn padded_runs_match_single_ones_and_a_fixed_batch_is_not_padded() {
+        if !runtime_configured() {
+            return;
+        }
+        let backend = open_fixture("dynamic.onnx", 32, &tuning(1, 1)).unwrap();
+        let padded = backend.embed_padded_raw(&TEXTS).unwrap();
+        assert_eq!(padded.len(), TEXTS.len());
+        for (index, text) in TEXTS.iter().enumerate() {
+            let single = backend.embed_batch_raw(&[text]).unwrap().remove(0);
+            assert!(cosine(&padded[index], &single) > 0.99999, "text {index}");
+        }
+        let fixed = open_fixture("static_batch.onnx", 32, &tuning(1, 1)).unwrap();
+        assert_eq!(
+            fixed.embed_padded_raw(&TEXTS).unwrap(),
+            fixed.embed_batch_raw(&TEXTS).unwrap()
+        );
+    }
+
+    #[test]
+    fn short_texts_share_a_run_and_a_long_one_runs_alone() {
+        assert!(padded_groups(&[]).is_empty());
+        assert_eq!(padded_groups(&[8, 9, 12, 14]), vec![0..4]);
+        assert_eq!(padded_groups(&[10, 10, 10, 200]), [0..3, 3..4]);
+    }
+
+    #[test]
     fn an_empty_batch_returns_no_vectors() {
         if !runtime_configured() {
             return;
@@ -4220,7 +4332,7 @@ mod golden {
                 let started = std::time::Instant::now();
                 let vectors = ids
                     .iter()
-                    .map(|ids| match worker.run(wiring, ids).expect("a run") {
+                    .map(|ids| match worker.run(wiring, &[ids]).expect("a run") {
                         RunOutput::Tensor { data, .. } => data,
                         RunOutput::Missing => panic!("the run returned no '{}'", wiring.output),
                     })

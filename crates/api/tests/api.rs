@@ -420,7 +420,7 @@ mod with_a_set {
             String::from_utf16(&units[span.start..span.end]).unwrap(),
             clause
         );
-        assert!(span.score >= HIGHLIGHT_MIN_SCORE);
+        assert_eq!(span.score, None, "its five query words chose it");
         assert_eq!(found[1], None, "a short line");
 
         let vector = engine.embed(&[query], false).unwrap().remove(0);

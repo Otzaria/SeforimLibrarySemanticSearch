@@ -2,7 +2,7 @@
 //! capability the host uses.
 
 use crate::error::{Error, Result};
-use crate::highlight::{self, Highlight, HighlightRequest};
+use crate::highlight::{self, Highlight, HighlightRequest, QuickHighlights};
 use crate::resolver::{book_id_of, book_key, live_keys_for, resolver_for, RecordingResolver};
 use crate::update::{Update, UpdateRequest};
 use otzaria_semantic_search::cancellation::CancellationToken;
@@ -605,8 +605,9 @@ impl Engine {
     }
 
     /// For each text, the span of its clause nearest the query, or `None` when the line is
-    /// short or no clause clearly fits; in order, one entry per text. All the clauses to
-    /// embed go to the model in one batch.
+    /// short or no clause clearly fits; in order, one entry per text. A clause that shares
+    /// two or more query words, more than any other, is chosen by them; the clauses left go
+    /// to the model together, in as few padded runs as pay.
     pub fn highlights(&self, request: &HighlightRequest) -> Result<Vec<Option<Highlight>>> {
         let cancel = CancellationToken::new();
         highlight::highlights(
@@ -620,6 +621,13 @@ impl Engine {
             },
             |texts| Ok(self.coordinator.embed_passages(texts, &cancel)?),
         )
+    }
+
+    /// At once, without the model: what [`Self::highlights`] gives for each line that the
+    /// cache, its length or its words settle, and which lines are left for it. A host shows
+    /// these as a line scrolls into view and asks `highlights` for the pending ones.
+    pub fn highlights_now(&self, request: &HighlightRequest) -> Result<QuickHighlights> {
+        highlight::highlights_now(request, &self.model_key, &self.highlights)
     }
 
     /// Each text's length as a query, in the model's tokens.

@@ -403,32 +403,44 @@ impl EmbeddingRuntime {
         let Some(backend) = self.backend.as_deref() else {
             return Err(EmbeddingError::NotLoaded);
         };
-
-        let dim = self.config.embedding_dim;
         let mut results = Vec::with_capacity(texts.len());
-
         for group in texts.chunks(self.batch_size()) {
             let raw = backend.embed_batch_raw_capped(group, max_tokens)?;
-
-            // Vectors get their metadata by position upstream, so a short batch
-            // would attach one line's text to another line's reference.
-            if raw.len() != group.len() {
-                return Err(EmbeddingError::InferenceFailed {
-                    reason: format!(
-                        "backend returned {} vectors for {} inputs",
-                        raw.len(),
-                        group.len()
-                    ),
-                });
-            }
-
-            for mut vector in raw {
-                normalize_validated(&mut vector, dim)?;
-                results.push(vector);
-            }
+            self.push_normalized(&mut results, raw, group.len())?;
         }
-
         Ok(results)
+    }
+
+    /// Like [`Self::embed_batch`], but in as few runs as the backend can
+    /// ([`EmbeddingBackend::embed_padded_raw`]): for vectors compared within one call,
+    /// never for ones that are stored.
+    pub fn embed_padded(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>, EmbeddingError> {
+        let Some(backend) = self.backend.as_deref() else {
+            return Err(EmbeddingError::NotLoaded);
+        };
+        let mut results = Vec::with_capacity(texts.len());
+        self.push_normalized(&mut results, backend.embed_padded_raw(texts)?, texts.len())?;
+        Ok(results)
+    }
+
+    fn push_normalized(
+        &self,
+        results: &mut Vec<Vec<f32>>,
+        raw: Vec<Vec<f32>>,
+        inputs: usize,
+    ) -> Result<(), EmbeddingError> {
+        // Vectors get their metadata by position upstream, so a short batch
+        // would attach one line's text to another line's reference.
+        if raw.len() != inputs {
+            return Err(EmbeddingError::InferenceFailed {
+                reason: format!("backend returned {} vectors for {inputs} inputs", raw.len()),
+            });
+        }
+        for mut vector in raw {
+            normalize_validated(&mut vector, self.config.embedding_dim)?;
+            results.push(vector);
+        }
+        Ok(())
     }
 
     /// Expected embedding dimensionality: the configured value, which `adopt` has
