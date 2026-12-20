@@ -96,13 +96,11 @@ is; it uses the engine only for the resolver ports and the set it plans against.
   | `--keys-only` build | 40.9 s, 385 MB peak RSS (10 threads); 63.7 s, 219 MB (4 threads) | 158 s, 132 MB (2 threads) |
 
   The 4- and 10-thread files are byte-identical.
-- **Incremental updates (S2a).** Everything a device at version `v` lacks is one suffix: from
-  the first block of a release after `v` (`KeyFile::suffix_start(v)`, or the manifest's
-  offset) to the end, which carries the new table, footer and trailer. The device rebuilds the
-  whole file in one streaming pass (`line_keys::update::rebuild`): its own blocks the new table
-  places before the suffix, copied in file order (each must be in its old file with the same
-  release), then the suffix as it is; the result is kept only if its trailer and the
-  manifest's per-8-MiB SHA-256 (`update::chunk_hashes`) match. Memory: one book and the tables.
+- **Incremental updates (S2a).** Each release package carries a key delta for its library
+  versions: removed books, and for each added or changed book an edit script against its
+  previous key list (runs copied from the old list, plus the new lines' window counts and keys).
+  The device applies it in one streaming pass into the next generation's file, checks the
+  result's SHA-256, then flips `CURRENT`.
 - **Measured, v42 to v44** (the real update; each side's key file built where its `seforim.db`
   is, only the changed books' blocks moved between the machines; v44 rebuilt from them on
   win-pc has the Mac file's SHA-256): 7,854 books unchanged, 418 changed, 100 added, 28
@@ -110,9 +108,9 @@ is; it uses the engine only for the resolver ports and the set it plans against.
   keys are hashes and barely compress. Rebuilt on win-pc (2 CPUs, `MemoryMax=4G`) in 0.45 s at
   **8.8 MB peak RSS**, byte-identical to the published v44 file, chunk hashes matching. The
   418 changed books are large (1,751,612 lines); 177,756 of their 2,814,820 windows are new,
-  so a per-line edit script against the old blocks would carry 3.5 MB raw (2.6 MB with zstd),
-  measured with an earlier build of this crate; that delivery was dropped for the suffix
-  (S2a), which needs no per-version deltas.
+  so the per-line edit script carries 3.5 MB raw (2.6 MB with zstd), applied in 0.40 s at
+  11 MB peak RSS, byte-identical (measured with an earlier build of this crate). Shipping the
+  changed books whole would be 22.7 MB (zstd), eight times more.
 - **In step with the host's library (R7).** Updates go by library version only: the engine
   knows the version its data is for and fetches what it needs itself (S2a). The engine reports
   that version (`KeyFileResolver::library_version`); the host compares it with its own
@@ -122,56 +120,23 @@ is; it uses the engine only for the resolver ports and the set it plans against.
   (`gen-NNNNNN/keys.olk`); the generation and `CURRENT` mechanism is unchanged. The API's seam
   (`resolver_for`, `live_keys_for`) opens it; putting it there on install is not wired yet.
 
-## S2a. Updates: the engine fetches its own, in one suffix from any version
+## S2a. Updates: simple, incremental, cheap for the server and the user
 
-Researched in [`UPDATE_DELIVERY_RESEARCH.md`](UPDATE_DELIVERY_RESEARCH.md) (sources there).
-What professional systems learned, in short:
+- **The app only asks.** The app calls "check for updates". The engine reads the server's
+  small release index, compares the library version its data is for with the latest, and
+  downloads and installs what it needs on its own.
+- **Today's release packages, unchanged:** one delta package per library version (vectors
+  and, now, the key delta of S2), and a full base re-published from time to time. Only the
+  packages that exist are kept on the server: no fan of deltas from older versions.
+- **The engine picks the cheapest path:** the chain of deltas from its version, or the full base
+  when that is smaller (sizes from the index). This is how Otzaria's own `seforim.db` updater
+  chooses, and how Debian's apt falls back to the whole file.
+- **Download** into the set's `incoming/` directory, resumable (HTTP ranges), each file checked
+  against its SHA-256, then the existing install path and the usual generation flip, so a crash
+  or a lost connection leaves the old data in use. Progress is reported; the app may cancel.
 
-- Deltas from many old versions grow without bound on the server and only cover the versions
-  chosen: Windows dropped exactly that (express updates) for one package valid from any
-  baseline; Android installs an incremental only on its exact source build; Debian caps pdiff
-  chains and falls back to the whole file.
-- Content-addressed delivery (casync/desync, Riot's patcher, Steam's chunks) needs no chains and
-  degrades gracefully with age (desync: 110 MB from a 2-day-old 3.2 GB image, 168 MB from a
-  1-year-old one). Riot moved to it: downloads 22% larger than their old deltas, but updates
-  fell from over 8 min to under 40 s and failures from 2.2% to 0.3%. No production system
-  fetches tiny objects one by one: they pack them, and lay files out so a client's need is a
-  few large ranges.
-- GitHub Releases (our host) serves single HTTP ranges, not multi-range requests (measured: 501),
-  allows assets under 2 GiB, and parallel ranges over HTTP/2 are fast (40 ranges: 1.5 s).
-
-Our vectors are content-addressed already (the key is a hash of the text), so a device knows
-exactly what it lacks. The layout makes that need one contiguous range:
-
-- **Per release r, the server publishes** (one GitHub Release):
-  - `manifest-r`: the recipe, model and quantizer identity; where the current base is; for
-    each release j in the window, the offset, length and count of j's block in the tail; a
-    SHA-256 per 8 MiB chunk of every file (content keys hash the text, not the vector bytes).
-  - `tail-r`: every vector alive at r that was introduced since the last rebase, ordered by the
-    release that introduced it: key, IVF list id (so a phone never computes nearest centroids)
-    and codes. A device at version v needs exactly the suffix from `offset[v+1]`.
-  - `keys-r`: the key file, its per-book blocks ordered by the release that last changed each
-    book (S2), so the changed books are also one suffix; and a small book table.
-  - At a rebase (every 16 releases or so, keeping the tail well under the 2 GiB asset limit):
-    a full base. At a retrain: the new centroids and a list id per key (S5).
-- **The device** reads the manifest; if the recipe, model or quantizer changed, or it is older
-  than the window, it takes the base. Otherwise it fetches the tail's suffix and the key file's
-  suffix as parallel 8 MiB single ranges, checks every chunk, skips keys it already holds,
-  finds removals by merging the old and new sorted key lists, writes a new delta segment through
-  the existing install path, and flips `CURRENT`. Resume is per verified chunk; a crash or a
-  lost connection leaves the old data in use. No binary patching: the device's work is hashing,
-  merging sorted lists and one bounded bucket sort.
-- **Estimates** (to be measured on real releases; about 1% churn per release): 1 version
-  behind about 35–40 MB in about 8 requests; 5 behind about 0.17 GB; 30 behind about 1 GB
-  (about 30% of a base). Server storage: one tail plus the current and previous base, instead
-  of a growing fan of deltas.
-- **Alternative**, if regenerating the tail every release is unwanted: immutable per-release
-  packs plus roll-ups every 4 and 16 releases (cacheable forever, a few more requests, some
-  vectors that died later are downloaded). Decided after measuring how many introduced vectors
-  die later.
-- **To measure first:** real churn and that dead fraction per release (the key file's
-  changed books and their bytes for v42 to v44 are in S2), GitHub behaviour under many parallel ranges, apply cost and peak memory
-  on the weak laptop and a low-end phone.
+Background research on how other systems deliver updates:
+[`UPDATE_DELIVERY_RESEARCH.md`](UPDATE_DELIVERY_RESEARCH.md).
 
 ## S3. Resolution on the device (built)
 
