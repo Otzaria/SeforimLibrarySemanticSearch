@@ -1,6 +1,4 @@
-# To do
-
-## Explore an optional reranker
+# An optional reranker
 
 **Status: assessed on 2026-12-20 and set aside for now, because it is too slow on devices.**
 
