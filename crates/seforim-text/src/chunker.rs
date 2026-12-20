@@ -34,7 +34,11 @@ pub fn windows(lines: &[Line<'_>], i: usize) -> Vec<(u8, String)> {
         return out;
     }
     let chars: Vec<char> = text.chars().collect();
-    for (ordinal, (start, end)) in complete_window_spans(&chars, CAP, WINDOW, OVERLAP, MAX_WINDOWS).into_iter().enumerate().skip(1) {
+    for (ordinal, (start, end)) in complete_window_spans(&chars, CAP, WINDOW, OVERLAP, MAX_WINDOWS)
+        .into_iter()
+        .enumerate()
+        .skip(1)
+    {
         let piece: String = chars[start..end].iter().collect();
         let normalized = clean(&piece);
         if normalized.trim().is_empty() || out.iter().any(|(_, t)| *t == normalized) {
@@ -51,7 +55,11 @@ fn anchored_text(lines: &[Line<'_>], i: usize) -> Option<String> {
     if char_count < MIN_EMBEDDABLE {
         return None;
     }
-    let embedding_text = if char_count < MIN_MEANINGFUL { context_text(lines, i) } else { text.to_owned() };
+    let embedding_text = if char_count < MIN_MEANINGFUL {
+        context_text(lines, i)
+    } else {
+        text.to_owned()
+    };
     let chars: Vec<char> = embedding_text.trim().chars().collect();
     let truncated: String = chars[..word_prefix_end(&chars, CAP)].iter().collect();
     let normalized = clean(&truncated);

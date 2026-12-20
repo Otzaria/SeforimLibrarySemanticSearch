@@ -7,6 +7,8 @@ licensed under the MIT License below:
 - `src/inline_notes.rs`, from `rust/src/inline_notes.rs`
 - `src/source.rs`, from `rust/src/line_source.rs`
 
+So is `spikes/recipe_identity/src/host.rs`, the reading half of `rust/src/line_source.rs`.
+
 ```
 MIT License
 

@@ -774,7 +774,9 @@ version = "0.0.0"
 dependencies = [
  "libc",
  "rayon",
+ "rusqlite",
  "seforim-text",
+ "zstd",
 ]
 
 [[package]]
@@ -838,10 +840,8 @@ version = "0.1.0"
 dependencies = [
  "once_cell",
  "regex",
- "rusqlite",
  "sha2",
  "unicode-normalization",
- "zstd",
 ]
 
 [[package]]
