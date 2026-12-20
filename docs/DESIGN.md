@@ -133,12 +133,20 @@ after the key file's; arrivals planning on either side.
 
 ## S4. Host interface: a C ABI with C# and Dart bindings
 
-One `cdylib` with opaque handles, owned buffers and an ABI version, in the shape both hosts
-already use (pcinfogmach's `seforim_search_native`, Kitvei HaKodesh's `[LibraryImport]`
-libraries; Otzaria may link the crate directly). The host passes its library version, the
-`(book.id, contentHash)` list, queries and book filters as `book.id` lists, and update
-packages to install; the engine returns `(book.id, lineIndex, window, score)`. The host reads
-the text it shows and merges with its lexical results through `(book.id, lineIndex)` (R8).
+`crates/ffi`, library `seforim_semantic`, in the shape of pcinfogmach's `seforim_search_native`:
+opaque handles, UTF-8 `(ptr, len)` requests, owned result buffers freed by one function, a
+thread-local last error, an ABI version, and its JSON / MessagePack switch. The host passes
+nothing per book: `sem_open` takes the set directory and the query model, and
+`sem_library_version` reports which library version the engine's data is for; the host compares it
+with its own `seforim.db` and pauses or filters results. `sem_check_for_updates` runs S2a on a
+native thread (poll `sem_update_progress`, `sem_update_cancel`, `sem_update_wait`): the release
+index, the smallest download that reaches the latest version, resumable downloads into
+`incoming/` (HTTP ranges, `ureq` over rustls), SHA-256 checks, then the existing install path. A search takes the query
+and optional `book.id` filters and returns `(book.id, lineIndex, window, score)`; the host reads the
+text it shows and merges with its lexical results through `(book.id, lineIndex)` (R8). One call per
+capability Otzaria uses (search with paging and book filters, find similar to a line, embed, query
+token counts, updates, compaction, verification, retiring the fallback). Proved from Rust and C;
+the C# and Dart bindings wait for the user's call on how Otzaria binds it.
 
 ## S5. Kept as it is
 
@@ -172,7 +180,7 @@ computation, the semantic modules, and copy the three borrowed helpers into it.
 | `spikes/keymap` | key-map variants on the real windows: size, build, lookup, RSS |
 | `spikes/keys`, `spikes/key_overlap` | the withdrawn fresh recipe, kept for the record |
 | `spikes/faiss_native`, `spikes/embed_cost` | earlier measurements, outside the separation |
-| `spikes/host_abi` | an early C ABI check from C# and Dart; it reads `seforim.db` inside library code and is to be redone with S4 |
+| `crates/ffi` | the host interface (S4), its Rust tests and a C smoke program (`tests/c`) |
 
 **Data.**
 - `seforim.db` v44, 5.09 GB, Mac;

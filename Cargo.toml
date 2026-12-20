@@ -1,7 +1,7 @@
 [workspace]
 resolver = "2"
-members = ["crates/seforim-text", "crates/engine", "tools/host-sim", "tools/build-plan", "spikes/recipe_identity", "spikes/keymap"]
-exclude = ["spikes/keys", "spikes/host_abi/rust"]
+members = ["crates/seforim-text", "crates/engine", "crates/ffi", "tools/host-sim", "tools/build-plan", "spikes/recipe_identity", "spikes/keymap"]
+exclude = ["spikes/keys"]
 
 [profile.release]
 lto = "thin"
