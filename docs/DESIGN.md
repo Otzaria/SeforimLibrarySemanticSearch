@@ -90,15 +90,34 @@ does or does not record.
   size for v42 to v44 is **to be measured** under the kept recipe.
 - **Applied** by one streaming pass: the old file and the delta are merged into the next
   generation's file, checked against the SHA-256 in the package manifest, then the usual
-  `CURRENT` flip. Memory stays bounded (R9). A device that skips library versions applies the
-  deltas in order, or takes a fresh base when the chain is long, as with vectors.
-- **In step with the host's library (R7).** Updates go by library version only: the device
-  knows the version its key file is for and fetches the deltas up to the latest from the
-  server. The engine reports that version; the host compares it with its own `seforim.db`
+  `CURRENT` flip. Memory stays bounded (R9). How a device several versions behind catches up
+  is S2a.
+- **In step with the host's library (R7).** Updates go by library version only: the engine
+  knows the version its data is for and fetches what it needs itself (S2a). The engine reports that version; the host compares it with its own `seforim.db`
   version and, while they differ, decides what to do (wait, or filter the results). The engine
   takes nothing per book from the host.
 - **Stored** in the existing set directory, as one more immutable file per generation; the
   generation and `CURRENT` mechanism is unchanged.
+
+## S2a. Updates: the engine fetches its own
+
+- **The app only asks.** The app calls "check for updates". The engine reads the server's
+  release index, compares the version its data is for with the latest published one, and
+  downloads and installs what it needs: vector deltas and key deltas, in the same packages.
+- **The release index** (published by the server, small, fetched each check): the latest
+  version, and every package the server offers with its `from` and `to` versions, size and
+  SHA-256, plus the current base.
+- **No long chains.** Besides the delta from the previous version, the server keeps a direct
+  delta to the latest from each older version it supports, and drops one once it would be
+  larger than the base. A direct delta carries only what still differs: a text added and later
+  removed is never downloaded. The engine picks the smallest download that reaches the latest
+  version (one direct delta, a short chain, or the base) from the sizes in the index. This is
+  how phone system updates and Debian's merged package diffs avoid long chains. The working
+  engine's release builder already assembles a delta against any earlier release's ledger.
+- **Download.** Into the set's `incoming/` directory, resumable (HTTP ranges), each file
+  checked against its SHA-256 before the existing install path takes it; then the usual
+  generation flip, so a crash or a lost connection leaves the old data in use.
+- **Reports** progress and the outcome to the app; the app may cancel.
 
 ## S3. Resolution on the device
 
@@ -136,9 +155,10 @@ after the key file's; arrivals planning on either side.
 
 One `cdylib` with opaque handles, owned buffers and an ABI version, in the shape both hosts
 already use (pcinfogmach's `seforim_search_native`, Kitvei HaKodesh's `[LibraryImport]`
-libraries; Otzaria may link the crate directly). The host opens a set directory and passes
-queries, book filters as `book.id` lists, and update packages to install; the engine returns
-`(book.id, lineIndex, window, score)` and reports the library version its data is for. The host reads
+libraries; Otzaria may link the crate directly). The host opens a set directory, passes
+queries and book filters as `book.id` lists, and asks the engine to check for updates (S2a);
+the engine returns `(book.id, lineIndex, window, score)` and reports the library version its
+data is for. The host reads
 the text it shows and merges with its lexical results through `(book.id, lineIndex)` (R8).
 
 ## S5. Kept as it is
