@@ -7,7 +7,8 @@ licensed under the MIT License below:
 - `src/inline_notes.rs`, from `rust/src/inline_notes.rs`
 - `src/source.rs`, from `rust/src/line_source.rs`
 
-So is `tools/host-sim/src/lib.rs`, the reading half of `rust/src/line_source.rs`.
+So is `tools/host-sim/src/lib.rs`, the reading half of `rust/src/line_source.rs`, and the clause
+rules in `crates/api/src/highlight.rs`, from `rust/src/semantic_highlight.rs`.
 
 ```
 MIT License
