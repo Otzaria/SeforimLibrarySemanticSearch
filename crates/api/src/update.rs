@@ -1,12 +1,18 @@
 //! Updates the engine fetches itself (S2a): read the server's release index, pick the
 //! smallest download that reaches the latest library version, download each file into the
 //! set's `incoming/` (resumable), check its SHA-256, and install it through the engine's
-//! install path. A crash or a lost connection leaves the old generation in use.
+//! install path. A crash or a lost connection leaves the old generation in use. Unless the
+//! host names its own, the query model the vectors need comes the same way, into
+//! [`crate::model`], verified against the vectors' identity before they are installed.
 
-use crate::engine::{install, InstallFiles, LINE_TEXT_VERSION};
+use crate::catalog::{self, CatalogProfile};
+use crate::engine::{explicit_model, install, InstallFiles, ModelSpec, LINE_TEXT_VERSION};
 use crate::error::{Error, Result};
+use crate::model::{self, Installed};
 use otzaria_semantic_search::cancellation::CancellationToken;
-use otzaria_semantic_search::semantic::segment_set;
+use otzaria_semantic_search::semantic::recipe::EmbeddingTextRecipe;
+use otzaria_semantic_search::semantic::segment_set::{self, ReleaseManifest};
+use otzaria_semantic_search::semantic::versioning::{ModelIdentity, ModelPackage};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -26,6 +32,38 @@ pub struct ReleaseIndex {
     pub format_version: u32,
     pub latest: u32,
     pub packages: Vec<IndexPackage>,
+    /// The query models the packages' vectors accept.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub models: Vec<IndexModel>,
+}
+
+/// A model directory as published: its files by name, and the packages among them, each a
+/// graph of the family (`otzaria-onnx-package-v1` checksum, precision).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct IndexModel {
+    pub family_id: String,
+    pub tokenizer_checksum: String,
+    pub packages: Vec<IndexModelPackage>,
+    pub files: BTreeMap<String, IndexFile>,
+    /// The files holding the model's licence and notices.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub license: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IndexModelPackage {
+    pub checksum: String,
+    pub quantization: String,
+    pub graph: String,
+}
+
+impl IndexModelPackage {
+    pub fn package(&self) -> ModelPackage {
+        ModelPackage {
+            checksum: self.checksum.clone(),
+            quantization: self.quantization.clone(),
+        }
+    }
 }
 
 /// One package: a base (`from` absent) or a delta from `from`, both reaching `to`.
@@ -34,6 +72,10 @@ pub struct IndexPackage {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub from: Option<u32>,
     pub to: u32,
+    /// The vectors' identity digest (the manifest's `identity_digest`): a delta applies only
+    /// to a set of the same identity.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identity: Option<String>,
     /// The release manifest; its SHA-256 is the published manifest digest.
     pub manifest: IndexFile,
     pub segment: IndexFile,
@@ -89,13 +131,40 @@ impl IndexPackage {
 #[derive(Debug, Clone, Deserialize)]
 pub struct UpdateRequest {
     pub vectors_dir: PathBuf,
-    pub model_path: PathBuf,
+    /// A query model the host keeps itself; `None` (the default) has the engine download the
+    /// model the vectors need into `vectors_dir`.
+    #[serde(default)]
+    pub model_path: Option<PathBuf>,
     #[serde(default)]
     pub model_json: Option<String>,
+    /// The model precision to install, `"int8"` (`None`) or `"fp32"`; int8 when the one asked
+    /// is not published.
+    #[serde(default)]
+    pub precision: Option<String>,
     #[serde(default)]
     pub line_text_version: Option<u32>,
-    /// `https://`, `http://` or `file://`.
+    /// `https://`, `http://` or `file://`: the release index, unless the catalogue's current
+    /// profile names its own.
     pub index_url: String,
+    /// Otzaria's model catalogue ([`crate::catalog`]), which says which model is current;
+    /// `None` keeps the installed vectors' model family.
+    #[serde(default)]
+    pub catalog_url: Option<String>,
+}
+
+impl UpdateRequest {
+    /// Updates `vectors_dir` from the release index at `index_url`, the model included.
+    pub fn new(vectors_dir: impl Into<PathBuf>, index_url: impl Into<String>) -> Self {
+        Self {
+            vectors_dir: vectors_dir.into(),
+            model_path: None,
+            model_json: None,
+            precision: None,
+            line_text_version: None,
+            index_url: index_url.into(),
+            catalog_url: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -145,6 +214,19 @@ pub struct UpdateOutcome {
     pub to: Option<u32>,
     pub packages: Vec<PlannedPackage>,
     pub downloaded_bytes: u64,
+    /// The model the installed vectors are now used with; `None` when the host keeps its own.
+    pub model: Option<ModelOutcome>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ModelOutcome {
+    /// The catalogue profile's name for it, to show the user.
+    pub label: Option<String>,
+    pub family_id: String,
+    pub quantization: String,
+    pub checksum: String,
+    /// Downloaded by this check: an open engine opens again to use it.
+    pub downloaded: bool,
 }
 
 /// The longest chain of deltas taken instead of a base, and its largest share of the base's
@@ -180,6 +262,38 @@ pub fn plan(index: &ReleaseIndex, current: Option<u32>) -> Option<Vec<IndexPacka
         (None, None) => return None,
     };
     Some(path.iter().map(|&i| index.packages[i].clone()).collect())
+}
+
+/// [`plan`] for a set at `current`, of identity digest `identity`: only the packages of the
+/// newest base's identity count, and a set of another identity starts again from that base.
+pub fn plan_for_set(
+    index: &ReleaseIndex,
+    current: Option<(u32, &str)>,
+) -> Option<Vec<IndexPackage>> {
+    let target = index
+        .packages
+        .iter()
+        .filter(|p| p.from.is_none())
+        .max_by_key(|p| p.to)
+        .and_then(|p| p.identity.as_deref());
+    let Some(target) = target else {
+        return plan(index, current.map(|(version, _)| version));
+    };
+    let packages: Vec<IndexPackage> = index
+        .packages
+        .iter()
+        .filter(|p| p.identity.as_deref().is_none_or(|i| i == target))
+        .cloned()
+        .collect();
+    let same = ReleaseIndex {
+        latest: packages.iter().map(|p| p.to).max().unwrap_or(index.latest),
+        packages,
+        ..index.clone()
+    };
+    let current = current
+        .filter(|(_, identity)| *identity == target)
+        .map(|(version, _)| version);
+    plan(&same, current)
 }
 
 /// The cheapest chain of at most `max_steps` deltas from `from` to `latest`: its bytes and
@@ -581,8 +695,138 @@ fn prune_keys(vectors_dir: &Path, keep: &[Option<u32>]) {
     }
 }
 
-/// One whole check: index, plan, downloads, installs. Progress and cancel are shared with
-/// the caller.
+/// The release index at `url`.
+fn read_index(url: &str) -> Result<ReleaseIndex> {
+    let index: ReleaseIndex = serde_json::from_slice(&fetch_small(url)?).map_err(|e| {
+        upd(format!(
+            "the release index is not one this build reads: {e}"
+        ))
+    })?;
+    if index.format != INDEX_FORMAT || index.format_version != INDEX_FORMAT_VERSION {
+        return Err(upd(format!(
+            "the release index is {} version {}; this build reads {INDEX_FORMAT} version {INDEX_FORMAT_VERSION}",
+            index.format, index.format_version
+        )));
+    }
+    Ok(index)
+}
+
+fn read_manifest(path: &Path) -> Result<ReleaseManifest> {
+    let text = fs::read_to_string(path)
+        .map_err(|e| upd(format!("cannot read {}: {e}", path.display())))?;
+    serde_json::from_str(&text)
+        .map_err(|e| upd(format!("{} is not a release manifest: {e}", path.display())))
+}
+
+/// The model of `family` to use, downloaded and installed when no installed one will do:
+/// the precision asked (int8 by default) when installed or published, else int8 or any
+/// other the family accepts. The second value says whether it was downloaded.
+fn ensure_model(
+    request: &UpdateRequest,
+    index_url: &str,
+    models: &[IndexModel],
+    family: &ModelIdentity,
+    incoming: &Path,
+    progress: &Mutex<Progress>,
+    cancel: &CancellationToken,
+) -> Result<(Installed, bool)> {
+    let installed = model::installed(&request.vectors_dir);
+    let want = request
+        .precision
+        .as_deref()
+        .unwrap_or(model::DEFAULT_PRECISION);
+    if let Some(found) = model::choose(&installed, family, Some(want)) {
+        return Ok((found.clone(), false));
+    }
+    let published: Vec<(&IndexModel, &IndexModelPackage)> = models
+        .iter()
+        .filter(|m| {
+            m.family_id == family.family_id && m.tokenizer_checksum == family.tokenizer_checksum
+        })
+        .flat_map(|m| m.packages.iter().map(move |p| (m, p)))
+        .filter(|(_, p)| family.query_packages.contains(&p.package()))
+        .collect();
+    let of = |precision: &str| {
+        published
+            .iter()
+            .find(|(_, p)| p.quantization == precision)
+            .copied()
+    };
+    let pick = match of(want) {
+        Some(pick) => Some(pick),
+        None => {
+            if let Some(found) = model::choose(&installed, family, None) {
+                return Ok((found.clone(), false));
+            }
+            of(model::DEFAULT_PRECISION).or_else(|| published.first().copied())
+        }
+    };
+    let (entry, package) = pick.ok_or_else(|| {
+        upd(format!(
+            "the release index publishes no model the vectors accept (family {}), and none is \
+             installed",
+            family.family_id
+        ))
+    })?;
+    if !model::safe_name(&package.graph) || !entry.files.contains_key(&package.graph) {
+        return Err(upd(format!(
+            "the release index names the graph {:?}, which is not one of the model's files",
+            package.graph
+        )));
+    }
+    if let Some(name) = entry.files.keys().find(|name| !model::safe_name(name)) {
+        return Err(upd(format!(
+            "the release index names a model file {name:?}"
+        )));
+    }
+    // The other precisions' graphs stay behind, but for a family whose passages need their
+    // own FP32 graph beside the query's.
+    let separate_passage = family.query_max_tokens.is_some()
+        && EmbeddingTextRecipe::from_version(family.embedding_text_version).ok()
+            != Some(EmbeddingTextRecipe::PardesLineOrNeighbourContext);
+    let others: Vec<&str> = entry
+        .packages
+        .iter()
+        .filter(|p| p.checksum != package.checksum)
+        .filter(|p| !(separate_passage && p.quantization == "fp32"))
+        .map(|p| p.graph.as_str())
+        .collect();
+    let files: Vec<(&String, &IndexFile)> = entry
+        .files
+        .iter()
+        .filter(|(name, _)| !others.contains(&name.as_str()))
+        .collect();
+    progress
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .bytes_total += files.iter().map(|(_, f)| f.size).sum::<u64>();
+    let staging = model::staging(&request.vectors_dir, &package.checksum)?;
+    for (name, file) in files {
+        let path = download(index_url, file, incoming, progress, cancel)?;
+        fs::rename(&path, staging.join(name)).map_err(upd)?;
+    }
+    if cancel.is_cancelled() {
+        return Err(Error::Cancelled);
+    }
+    let license: Vec<String> = entry
+        .license
+        .iter()
+        .filter(|name| entry.files.contains_key(*name))
+        .cloned()
+        .collect();
+    let installed = model::install(
+        &request.vectors_dir,
+        &staging,
+        family,
+        &package.package(),
+        &package.graph,
+        &license,
+    )?;
+    Ok((installed, true))
+}
+
+/// One whole check: index, plan, model, downloads, installs. Progress and cancel are shared
+/// with the caller.
 pub fn check_for_updates(
     request: &UpdateRequest,
     progress: &Mutex<Progress>,
@@ -591,20 +835,36 @@ pub fn check_for_updates(
     let set =
         |f: &dyn Fn(&mut Progress)| f(&mut progress.lock().unwrap_or_else(|e| e.into_inner()));
     set(&|p| p.phase = UpdatePhase::Index);
-    let current = segment_set::info(&request.vectors_dir)?.map(|info| info.library_version);
-    let index: ReleaseIndex =
-        serde_json::from_slice(&fetch_small(&request.index_url)?).map_err(|e| {
-            upd(format!(
-                "the release index is not one this build reads: {e}"
-            ))
-        })?;
-    if index.format != INDEX_FORMAT || index.format_version != INDEX_FORMAT_VERSION {
-        return Err(upd(format!(
-            "the release index is {} version {}; this build reads {INDEX_FORMAT} version {INDEX_FORMAT_VERSION}",
-            index.format, index.format_version
-        )));
-    }
-    let packages = plan(&index, current).ok_or_else(|| {
+    let set_info = segment_set::info(&request.vectors_dir)?;
+    let current = set_info.as_ref().map(|info| info.library_version);
+    let installed_family = set_info
+        .as_ref()
+        .map(|info| info.identity.model.family_id.as_str());
+    let profile: Option<CatalogProfile> = match &request.catalog_url {
+        Some(url) => Some(
+            catalog::load(&request.vectors_dir, url, fetch_small)?
+                .current(installed_family)
+                .cloned()
+                .ok_or_else(|| upd("the model catalogue names no current model"))?,
+        ),
+        None => None,
+    };
+    let index_url = match (&profile, &request.catalog_url) {
+        (
+            Some(CatalogProfile {
+                vectors_index: Some(index),
+                ..
+            }),
+            Some(catalog_url),
+        ) => resolve_url(catalog_url, index)?,
+        _ => request.index_url.clone(),
+    };
+    let index_url = index_url.as_str();
+    let index = read_index(index_url)?;
+    let installed = set_info
+        .as_ref()
+        .map(|info| (info.library_version, info.identity_digest.as_str()));
+    let packages = plan_for_set(&index, installed).ok_or_else(|| {
         upd(format!(
             "no package in the index leads from {current:?} to library version {}",
             index.latest
@@ -619,11 +879,72 @@ pub fn check_for_updates(
     let incoming = segment_set::incoming_dir(&request.vectors_dir);
     fs::create_dir_all(&incoming)
         .map_err(|e| upd(format!("cannot create {}: {e}", incoming.display())))?;
+    let (spec, model) = match &request.model_path {
+        Some(_) if packages.is_empty() => (None, None),
+        Some(path) => (
+            Some(explicit_model(path, request.model_json.as_deref())?),
+            None,
+        ),
+        None => {
+            // The model is held to the identity of the vectors it will serve: the first
+            // package's manifest (every package of a plan shares it), or the installed set's.
+            let family = match packages.first() {
+                Some(first) => {
+                    let quiet = Mutex::default();
+                    let manifest = download(index_url, &first.manifest, &incoming, &quiet, cancel)?;
+                    read_manifest(&manifest)?.identity.model
+                }
+                None => set_info
+                    .as_ref()
+                    .map(|info| info.identity.model.clone())
+                    .ok_or_else(|| upd("nothing is installed and nothing is planned"))?,
+            };
+            if let Some(profile) = &profile {
+                let current = &profile.identity;
+                let int8 = current
+                    .query_packages
+                    .iter()
+                    .find(|p| p.quantization == "int8");
+                if family.family_id != current.family_id
+                    || family.tokenizer_checksum != current.tokenizer_checksum
+                    || int8.is_none_or(|p| !family.query_packages.contains(p))
+                {
+                    return Err(upd(format!(
+                        "the release index offers vectors of model family {}, and the \
+                         catalogue's current model is {} ({})",
+                        family.family_id, current.family_id, profile.id
+                    )));
+                }
+            }
+            set(&|p| p.phase = UpdatePhase::Download);
+            let models: Vec<IndexModel> = profile
+                .iter()
+                .map(CatalogProfile::model)
+                .chain(index.models.iter().cloned())
+                .collect();
+            let (installed, downloaded) = ensure_model(
+                request, index_url, &models, &family, &incoming, progress, cancel,
+            )?;
+            let outcome = ModelOutcome {
+                label: profile.as_ref().map(|p| p.label.clone()),
+                family_id: family.family_id.clone(),
+                quantization: installed.record.quantization.clone(),
+                checksum: installed.record.checksum.clone(),
+                downloaded,
+            };
+            let spec = ModelSpec {
+                graph: installed.graph(),
+                package: installed.package(),
+                family,
+            };
+            (Some(spec), Some(outcome))
+        }
+    };
     let mut version = current;
     for package in &packages {
+        let spec = spec.as_ref().expect("a model for every planned package");
         set(&|p| p.phase = UpdatePhase::Download);
-        let mut get =
-            |file: &IndexFile| download(&request.index_url, file, &incoming, progress, cancel);
+        let mut get = |file: &IndexFile| download(index_url, file, &incoming, progress, cancel);
         let manifest = get(&package.manifest)?;
         let segment = get(&package.segment)?;
         let ivf_index = package.ivf_index.as_ref().map(&mut get).transpose()?;
@@ -641,8 +962,7 @@ pub fn check_for_updates(
             .transpose()?;
         let installed = install(&InstallFiles {
             vectors_dir: &request.vectors_dir,
-            model_path: &request.model_path,
-            model_json: request.model_json.as_deref(),
+            model: spec,
             line_text_version: request.line_text_version.unwrap_or(LINE_TEXT_VERSION),
             manifest: &manifest,
             segment: &segment,
@@ -675,6 +995,10 @@ pub fn check_for_updates(
             p.current_version = version;
         });
     }
+    // Only now that the vectors use it are other models removed.
+    if let Some(model) = &model {
+        model::prune(&request.vectors_dir, &[model.checksum.as_str()]);
+    }
     Ok(UpdateOutcome {
         updated: !packages.is_empty(),
         from: current,
@@ -691,6 +1015,7 @@ pub fn check_for_updates(
                 bytes: p.bytes(),
             })
             .collect(),
+        model,
     })
 }
 

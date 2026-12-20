@@ -6,15 +6,25 @@
 //! perhaps split) or else `segment.oxv`; the IVF files the manifest names (`*.ivf.faiss`,
 //! `*.ivf.rot`); and the key file (a base) or key delta (a delta) `key-delta pack` put there.
 //! Every file is hashed (streamed) and checked against the manifest.
+//!
+//! A model directory holds `model.json` (the family's identity) and no release manifest: its
+//! graphs, each checked to be one of the family's query packages, `tokenizer.json`, any
+//! external data, and the licence and notice files. Every package must accept one of them.
 
 use crate::error::{Error, Result};
+use crate::model::{is_license_name, safe_name};
 use crate::update::{
-    delta_chain, IndexFile, IndexPackage, IndexPart, ReleaseIndex, INDEX_FORMAT,
-    INDEX_FORMAT_VERSION,
+    delta_chain, IndexFile, IndexModel, IndexModelPackage, IndexPackage, IndexPart, ReleaseIndex,
+    INDEX_FORMAT, INDEX_FORMAT_VERSION,
 };
 use otzaria_semantic_search::distribution::package::PackageKind;
+use otzaria_semantic_search::semantic::model_package::{
+    names_an_onnx_graph, validate_model, ONNX_TOKENIZER_FILE,
+};
 use otzaria_semantic_search::semantic::segment_set::{ReleaseManifest, ReleaseSegment};
+use otzaria_semantic_search::semantic::versioning::ModelIdentity;
 use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -195,20 +205,27 @@ fn delta_versions(path: &Path) -> Result<(u32, u32)> {
     Ok((word(12), word(16)))
 }
 
-/// The package in `dir`, its files' URLs `prefix` followed by their names; `None` when `dir`
-/// holds no release manifest.
-pub fn package(dir: &Path, prefix: &str) -> Result<Option<IndexPackage>> {
+fn read_manifest(dir: &Path) -> Result<Option<(PathBuf, ReleaseManifest)>> {
     let Some(manifest_path) = manifest_path(dir)? else {
         return Ok(None);
     };
     let text = fs::read_to_string(&manifest_path)
         .map_err(|e| bad(format!("{}: {e}", manifest_path.display())))?;
-    let manifest: ReleaseManifest = serde_json::from_str(&text).map_err(|e| {
+    let manifest = serde_json::from_str(&text).map_err(|e| {
         bad(format!(
             "{} is not a release manifest: {e}",
             manifest_path.display()
         ))
     })?;
+    Ok(Some((manifest_path, manifest)))
+}
+
+/// The package in `dir`, its files' URLs `prefix` followed by their names; `None` when `dir`
+/// holds no release manifest.
+pub fn package(dir: &Path, prefix: &str) -> Result<Option<IndexPackage>> {
+    let Some((manifest_path, manifest)) = read_manifest(dir)? else {
+        return Ok(None);
+    };
     let to = manifest.to_library_version;
     let from = match manifest.kind {
         PackageKind::Base => None,
@@ -264,6 +281,7 @@ pub fn package(dir: &Path, prefix: &str) -> Result<Option<IndexPackage>> {
     Ok(Some(IndexPackage {
         from,
         to,
+        identity: Some(manifest.identity_digest.clone()),
         manifest: index_file(&manifest_path, format!("{prefix}{}", name(&manifest_path)))?,
         segment: segment(dir, prefix, &manifest)?,
         ivf_index: sidecar(dir, prefix, ".ivf.faiss", ivf.map(|i| &i.index))?,
@@ -314,6 +332,7 @@ pub fn index(packages: Vec<IndexPackage>) -> Result<ReleaseIndex> {
         format_version: INDEX_FORMAT_VERSION,
         latest,
         packages,
+        models: Vec::new(),
     };
     index.packages.sort_by_key(|p| (p.to, p.from));
     let named = |p: &IndexPackage| match p.from {
@@ -353,14 +372,132 @@ pub fn index(packages: Vec<IndexPackage>) -> Result<ReleaseIndex> {
     Ok(index)
 }
 
+/// The model in `dir`, its files' URLs `prefix` followed by their names; `None` when `dir`
+/// holds no `model.json` or is a package.
+pub fn model(dir: &Path, prefix: &str) -> Result<Option<IndexModel>> {
+    let identity = dir.join("model.json");
+    if !identity.is_file() || manifest_path(dir)?.is_some() {
+        return Ok(None);
+    }
+    let family: ModelIdentity = fs::read(&identity)
+        .map_err(bad)
+        .and_then(|bytes| serde_json::from_slice(&bytes).map_err(bad))
+        .map_err(|e| {
+            bad(format!(
+                "{} is not a model identity: {e}",
+                identity.display()
+            ))
+        })?;
+    let mut files = BTreeMap::new();
+    let mut packages = Vec::new();
+    for path in ending(dir, "")? {
+        let name = name(&path);
+        if name.starts_with('.') || name.ends_with(".lock") || name.ends_with(".part") {
+            continue;
+        }
+        if !safe_name(&name) {
+            return Err(bad(format!(
+                "{}: {name:?} is not a plain file name",
+                dir.display()
+            )));
+        }
+        if names_an_onnx_graph(&path) {
+            let validated = validate_model(&path).map_err(bad)?;
+            let package = family
+                .query_packages
+                .iter()
+                .find(|p| p.checksum == validated.checksum())
+                .ok_or_else(|| {
+                    bad(format!(
+                        "{} (package {}) is none of the family's query packages",
+                        path.display(),
+                        validated.checksum()
+                    ))
+                })?;
+            let tokenizer = validated
+                .files()
+                .iter()
+                .find(|f| f.relpath == ONNX_TOKENIZER_FILE);
+            if tokenizer.is_none_or(|t| t.sha256 != family.tokenizer_checksum) {
+                return Err(bad(format!(
+                    "{}: tokenizer.json is not the family's",
+                    dir.display()
+                )));
+            }
+            packages.push(IndexModelPackage {
+                checksum: package.checksum.clone(),
+                quantization: package.quantization.clone(),
+                graph: name.clone(),
+            });
+        }
+        files.insert(name.clone(), index_file(&path, format!("{prefix}{name}"))?);
+    }
+    if packages.is_empty() {
+        return Err(bad(format!("{} holds no graph", dir.display())));
+    }
+    Ok(Some(IndexModel {
+        family_id: family.family_id,
+        tokenizer_checksum: family.tokenizer_checksum,
+        license: files
+            .keys()
+            .filter(|n| is_license_name(n))
+            .cloned()
+            .collect(),
+        packages,
+        files,
+    }))
+}
+
+/// `models` added to `index`, refused unless every package's vectors accept one of them and
+/// no package is published twice; `families` are the packages' model families, by
+/// `(from, to)`.
+pub fn with_models(
+    mut index: ReleaseIndex,
+    models: Vec<IndexModel>,
+    families: &[((Option<u32>, u32), ModelIdentity)],
+) -> Result<ReleaseIndex> {
+    let mut seen = std::collections::BTreeSet::new();
+    for package in models.iter().flat_map(|m| &m.packages) {
+        if !seen.insert(&package.checksum) {
+            return Err(bad(format!(
+                "the model package {} is there twice",
+                package.checksum
+            )));
+        }
+    }
+    for p in &index.packages {
+        let Some((_, family)) = families.iter().find(|(key, _)| *key == (p.from, p.to)) else {
+            continue;
+        };
+        let accepted = models.iter().any(|m| {
+            m.family_id == family.family_id
+                && m.tokenizer_checksum == family.tokenizer_checksum
+                && m.packages
+                    .iter()
+                    .any(|q| family.query_packages.contains(&q.package()))
+        });
+        if !accepted {
+            return Err(bad(format!(
+                "the package reaching {} accepts none of the index's models (family {})",
+                p.to, family.family_id
+            )));
+        }
+    }
+    index.models = models;
+    Ok(index)
+}
+
 /// The index of every package directory under `root`, its files' URLs `base_url` followed by
-/// `<directory>/<file>`; pruned when asked, the dropped packages returned second.
+/// `<directory>/<file>`, with the model directories beside them; pruned when asked, the
+/// dropped packages returned second.
 pub fn from_dir(
     root: &Path,
     base_url: &str,
     pruned: bool,
 ) -> Result<(ReleaseIndex, Vec<IndexPackage>)> {
     let mut packages = Vec::new();
+    let mut models = Vec::new();
+    let mut families = Vec::new();
     let mut dirs: Vec<PathBuf> = fs::read_dir(root)
         .map_err(|e| bad(format!("{}: {e}", root.display())))?
         .flatten()
@@ -369,8 +506,14 @@ pub fn from_dir(
         .collect();
     dirs.sort();
     for dir in dirs {
-        if let Some(p) = package(&dir, &format!("{base_url}{}/", name(&dir)))? {
+        let prefix = format!("{base_url}{}/", name(&dir));
+        if let Some(p) = package(&dir, &prefix)? {
+            if let Some((_, manifest)) = read_manifest(&dir)? {
+                families.push(((p.from, p.to), manifest.identity.model));
+            }
             packages.push(p);
+        } else if let Some(m) = model(&dir, &prefix)? {
+            models.push(m);
         }
     }
     let (kept, dropped) = if pruned {
@@ -378,7 +521,13 @@ pub fn from_dir(
     } else {
         (packages, Vec::new())
     };
-    Ok((index(kept)?, dropped))
+    let index = index(kept)?;
+    let index = if models.is_empty() {
+        index
+    } else {
+        with_models(index, models, &families)?
+    };
+    Ok((index, dropped))
 }
 
 /// Writes `index` to `path` (through a temporary file beside it).

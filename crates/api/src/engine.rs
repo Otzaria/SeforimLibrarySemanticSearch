@@ -3,6 +3,7 @@
 
 use crate::error::{Error, Result};
 use crate::highlight::{self, Highlight, HighlightRequest, QuickHighlights};
+use crate::model::{self, LicenseText};
 use crate::resolver::{book_id_of, book_key, live_keys_for, resolver_for, RecordingResolver};
 use crate::update::{Update, UpdateRequest};
 use otzaria_semantic_search::cancellation::CancellationToken;
@@ -33,14 +34,20 @@ pub const MAX_K: usize = 10_000;
 /// Hits a search returns when the request does not say.
 pub const DEFAULT_K: usize = 20;
 
-/// What to open: the set and the query model; nothing about the host's library.
+/// What to open: the set directory, and where the ONNX Runtime library is; nothing about the
+/// host's library.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OpenRequest {
     pub vectors_dir: PathBuf,
-    /// The query model's ONNX graph; `tokenizer.json` beside it.
-    pub model_path: PathBuf,
-    /// The family's `model.json` text; `None` reads the one beside the graph.
+    /// A query model the host keeps itself (its ONNX graph, `tokenizer.json` beside it);
+    /// `None` opens the model [`Engine::check_for_updates`] installed for the set.
+    pub model_path: Option<PathBuf>,
+    /// With `model_path`: the family's `model.json` text; `None` reads the one beside it.
     pub model_json: Option<String>,
+    /// The installed model's precision, `"int8"` or `"fp32"`; `None` takes int8 when it is
+    /// installed, else whichever is.
+    #[serde(default)]
+    pub precision: Option<String>,
     pub onnx_runtime: Option<PathBuf>,
     /// `None` is [`LINE_TEXT_VERSION`].
     pub line_text_version: Option<u32>,
@@ -48,14 +55,24 @@ pub struct OpenRequest {
 }
 
 impl OpenRequest {
-    pub fn new(vectors_dir: impl Into<PathBuf>, model_path: impl Into<PathBuf>) -> Self {
+    /// The set at `vectors_dir` with the model installed for it.
+    pub fn installed(vectors_dir: impl Into<PathBuf>) -> Self {
         Self {
             vectors_dir: vectors_dir.into(),
-            model_path: model_path.into(),
+            model_path: None,
             model_json: None,
+            precision: None,
             onnx_runtime: None,
             line_text_version: None,
             scan_threads: None,
+        }
+    }
+
+    /// The set at `vectors_dir` with the host's own model at `model_path`.
+    pub fn new(vectors_dir: impl Into<PathBuf>, model_path: impl Into<PathBuf>) -> Self {
+        Self {
+            model_path: Some(model_path.into()),
+            ..Self::installed(vectors_dir)
         }
     }
 }
@@ -163,6 +180,25 @@ pub struct VectorsInfo {
     pub bytes_on_disk: u64,
     pub needs_compaction: bool,
     pub model_family: String,
+    /// The precisions of the installed models the set accepts; empty when it needs a model
+    /// downloaded.
+    pub models_installed: Vec<String>,
+}
+
+/// The query model an engine opened.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ModelInfo {
+    pub family_id: String,
+    pub tokenizer_checksum: String,
+    /// The package checksum (`otzaria-onnx-package-v1`).
+    pub checksum: String,
+    pub quantization: String,
+    pub embedding_dim: u32,
+    pub graph: PathBuf,
+    /// Installed by the engine, not named by the host.
+    pub managed: bool,
+    /// The model's licence and notices, to show the user.
+    pub license: Vec<LicenseText>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -255,7 +291,14 @@ pub struct Engine {
     resolver: RwLock<Arc<dyn CandidateResolver>>,
     /// The query model, for the highlight cache's keys.
     model_key: String,
+    model: OpenedModel,
     highlights: highlight::Cache,
+}
+
+struct OpenedModel {
+    spec: ModelSpec,
+    managed: bool,
+    license: Vec<String>,
 }
 
 fn check_id(id: u64) -> Result<u64> {
@@ -279,11 +322,66 @@ fn book_keys(ids: &[u64]) -> Result<Vec<String>> {
     ids.iter().map(|&id| check_id(id).map(book_key)).collect()
 }
 
+/// A query model: its graph, the family it belongs to, and which of the family's packages it
+/// is.
+#[derive(Debug, Clone)]
+pub(crate) struct ModelSpec {
+    pub graph: PathBuf,
+    pub family: ModelIdentity,
+    pub package: ModelPackage,
+}
+
+impl ModelSpec {
+    fn local(&self) -> LocalModel {
+        LocalModel::of_family(self.graph.clone(), &self.family, &self.package.quantization)
+    }
+}
+
+/// The installed model the set at `vectors_dir` accepts, of `precision` when asked; refused
+/// with what the set needs and what is there.
+fn installed_model(vectors_dir: &Path, precision: Option<&str>) -> Result<model::Installed> {
+    let info = segment_set::info(vectors_dir)?.ok_or_else(|| {
+        Error::NotFound(format!(
+            "no vector set is installed at {}; check for updates first",
+            vectors_dir.display()
+        ))
+    })?;
+    let family = info.identity.model;
+    let installed = model::installed(vectors_dir);
+    if let Some(found) = model::choose(&installed, &family, precision) {
+        return Ok(found.clone());
+    }
+    let list = |packages: Vec<String>| match packages.is_empty() {
+        true => "none".to_string(),
+        false => packages.join(", "),
+    };
+    Err(Error::Invalid(format!(
+        "the vectors at {} need a model of family {} ({}{}), and the installed models are {}; \
+         check for updates to download it",
+        vectors_dir.display(),
+        family.family_id,
+        list(
+            family
+                .query_packages
+                .iter()
+                .map(|p| format!("{} {}", p.quantization, p.checksum))
+                .collect()
+        ),
+        precision.map_or(String::new(), |p| format!("; {p} asked")),
+        list(
+            installed
+                .iter()
+                .map(|m| format!(
+                    "{} {} {}",
+                    m.record.family_id, m.record.quantization, m.record.checksum
+                ))
+                .collect()
+        ),
+    )))
+}
+
 /// The family `model_json` declares, and the package at `model_path` as one of its members.
-fn local_model(
-    model_path: &Path,
-    model_json: Option<&str>,
-) -> Result<(LocalModel, ModelIdentity, ModelPackage)> {
+pub(crate) fn explicit_model(model_path: &Path, model_json: Option<&str>) -> Result<ModelSpec> {
     let text = match model_json {
         Some(text) => text.to_string(),
         None => {
@@ -309,14 +407,39 @@ fn local_model(
                 model_path.display()
             ))
         })?;
-    let local = LocalModel::of_family(model_path.to_path_buf(), &family, &package.quantization);
-    Ok((local, family, package))
+    Ok(ModelSpec {
+        graph: model_path.to_path_buf(),
+        family,
+        package,
+    })
 }
 
 impl Engine {
     pub fn open(request: OpenRequest) -> Result<Self> {
-        let (model, family, package) =
-            local_model(&request.model_path, request.model_json.as_deref())?;
+        let opened = match &request.model_path {
+            Some(path) => OpenedModel {
+                spec: explicit_model(path, request.model_json.as_deref())?,
+                managed: false,
+                license: model::license_names(&model_package_dir(path)),
+            },
+            None => {
+                let found = installed_model(&request.vectors_dir, request.precision.as_deref())?;
+                let family = segment_set::info(&request.vectors_dir)?
+                    .map(|info| info.identity.model)
+                    .ok_or_else(|| Error::NotFound("the vector set is gone".into()))?;
+                OpenedModel {
+                    spec: ModelSpec {
+                        graph: found.graph(),
+                        package: found.package(),
+                        family,
+                    },
+                    managed: true,
+                    license: found.record.license,
+                }
+            }
+        };
+        let (family, package) = (&opened.spec.family, &opened.spec.package);
+        let model = opened.spec.local();
         let model_key = format!("{}/{}", family.family_id, package.checksum);
         let index = OfficialSemanticIndex::open(OfficialIndexConfig {
             vectors_dir: request.vectors_dir.clone(),
@@ -343,6 +466,7 @@ impl Engine {
             vectors_dir: request.vectors_dir,
             resolver: RwLock::new(resolver),
             model_key,
+            model: opened,
             highlights: Default::default(),
         })
     }
@@ -356,6 +480,7 @@ impl Engine {
     /// What `vectors_dir` holds, without opening it; `None` when nothing is installed.
     pub fn vectors_info(vectors_dir: &Path) -> Result<Option<VectorsInfo>> {
         Ok(segment_set::info(vectors_dir)?.map(|info| VectorsInfo {
+            models_installed: model::precisions(vectors_dir, &info.identity.model),
             generation: info.generation,
             library_version: info.library_version,
             library_release_tag: info.library_release_tag,
@@ -415,8 +540,38 @@ impl Engine {
         })
     }
 
-    /// Opens the generation `CURRENT` names now, after an update or a compaction.
+    /// The query model this engine opened, with its licence.
+    pub fn model_info(&self) -> ModelInfo {
+        let spec = &self.model.spec;
+        ModelInfo {
+            family_id: spec.family.family_id.clone(),
+            tokenizer_checksum: spec.family.tokenizer_checksum.clone(),
+            checksum: spec.package.checksum.clone(),
+            quantization: spec.package.quantization.clone(),
+            embedding_dim: spec.family.embedding_dim,
+            graph: spec.graph.clone(),
+            managed: self.model.managed,
+            license: model::license_texts(&model_package_dir(&spec.graph), &self.model.license),
+        }
+    }
+
+    /// Opens the generation `CURRENT` names now, after an update or a compaction. Vectors
+    /// that need another model are refused: open the engine again.
     pub fn reload(&self) -> Result<ReloadResult> {
+        if let Some(info) = segment_set::info(&self.vectors_dir)? {
+            if !info
+                .identity
+                .model
+                .query_packages
+                .contains(&self.model.spec.package)
+            {
+                return Err(Error::Invalid(format!(
+                    "the installed vectors need another model than the open one ({} {}); open \
+                     the engine again",
+                    self.model.spec.package.quantization, self.model.spec.package.checksum
+                )));
+            }
+        }
         let outcome = self.coordinator.reload_semantic_vectors()?;
         let reloaded = matches!(outcome, Some(ReloadOutcome::Reloaded { .. }));
         if reloaded {
@@ -754,11 +909,14 @@ impl Engine {
     }
 }
 
+fn model_package_dir(graph: &Path) -> PathBuf {
+    otzaria_semantic_search::semantic::model_package::onnx_package_root(graph)
+}
+
 /// The release files to install, all already verified.
 pub(crate) struct InstallFiles<'a> {
     pub vectors_dir: &'a Path,
-    pub model_path: &'a Path,
-    pub model_json: Option<&'a str>,
+    pub model: &'a ModelSpec,
     pub line_text_version: u32,
     pub manifest: &'a Path,
     pub segment: &'a Path,
@@ -777,13 +935,12 @@ pub(crate) fn install(files: &InstallFiles<'_>) -> Result<InstallReport> {
             files.manifest.display()
         ))
     })?;
-    let (_, family, package) = local_model(files.model_path, files.model_json)?;
     let expect = InstallExpectation {
         identity: IndexVersion {
             text: TextIdentity::with_line_text_version(files.line_text_version),
             model: ModelIdentity {
-                query_packages: vec![package],
-                ..family
+                query_packages: vec![files.model.package.clone()],
+                ..files.model.family.clone()
             },
             store: readable_store_for(&manifest.identity.store),
         },
