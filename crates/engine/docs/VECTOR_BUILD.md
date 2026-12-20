@@ -343,52 +343,45 @@ The uncompressed values are the whole segment's, also for one part of a split fi
 command prints the SHA-256 of the manifest it wrote: that is the value published outside
 it, which an install checks. `files` is not part of the package digest.
 
-**The IVF index.** Optional, and outside the package: a client without it scans exactly.
-Built on the server from the warehouse's original vectors, then named in the release
-manifest's `ivf` before `release-files` lists the downloads:
+**The IVF index.** What a device downloads and searches, outside the package. Built on the
+server from the warehouse's original vectors, its ids the slots' keys, then named in the
+release manifest's `ivf` before `release-files` lists its downloads:
 
 ```sh
-python3 tools/ivf/build_ivf.py --segment $R/segment.oxv --warehouse $W                  # a base
+python3 tools/ivf/build_ivf.py --segment $R/segment.oxv --warehouse $W --no-residual    # a base
 python3 tools/ivf/build_ivf.py --segment $D/segment.oxv --warehouse $W \
     --base-index $R/segment.ivf.faiss                                                   # a delta
 otzaria-semantic-search release-ivf --release $R/release.json --index $R/segment.ivf.faiss
+otzaria-semantic-search release-files --release $R/release.json --files <compressed parts…>
 ```
 
-`release-ivf` checks that the index holds the segment's slots, each once, at its width (it
-builds the runs table to know), and records the index's SHA-256, size and `nlist` — and,
-with `--rotation`, the `.ivf.rot` of an index built with `--rotate`; for a delta, the base
-whose quantizer it reused, from the build's `.ivf.json`. A delta should reuse the published
-base's quantizer (`--base-index`): its codes are then the ones that base would hold, and it
-is not clustered on its own few vectors; it takes the base's encoding too, residual or
-(`--no-residual`) not. Publish `<id>.ivf.faiss` (and `.ivf.rot`) beside
-the segment's files; the runs table is not published. A client installs the segment and the
-downloaded index together with `install_package_with_ivf`: the index is checked against the
-manifest and the segment, its runs table is built there (about 0.1 s for the 11.5M-slot
-base), and the files are placed beside the segment before the new generation is published.
-A vectorless segment installs only this way. `install_ivf` adds an index to a full segment
-already installed.
+`release-ivf` checks that the index holds one 8-bit code per slot of the segment, its id the
+slot's key, each key once, at the segment's width, and records the index's SHA-256, size and
+`nlist` — and, with `--rotation`, the `.ivf.rot` of an index built with `--rotate`; for a
+delta, the base whose quantizer it reused, from the build's `.ivf.json`. A delta reuses the
+published base's quantizer (`--base-index`): its codes are then the ones that base would hold,
+it takes the base's encoding and rotation, and a device installs it only on that quantizer.
+`release-files` lists the files the index is downloaded as (compressed, split by the asset
+limit), each with the index's own digest. `key-ivf` rewrites an index whose ids are slots with
+the slots' keys. The segment itself is not published: it stays on the server for the exact
+builds and gates. A device installs the index with `keyed_set::install`, beside the key file and
+key extras the package carries (`key-delta pack`), and builds the key directory of the new
+generation (`docs/DESIGN.md` S3).
 
-A segment a device compacts is never published, so no index is published for it. When
-every segment compacted has an index, all on one quantizer — a base's and deltas built with
-`--base-index` on it — the compaction carries them over: each new slot's code is copied
-from where it was, under its new id, with no training and no vectors, and its runs table
-is built. Otherwise (a delta trained alone, or without an index) the compacted
-segment is scanned exactly until the next base. So deltas should always be built on the
-published base's quantizer.
+A device compacts its indexes into one, each live code copied with its key, all on the base's
+quantizer.
 
 Fixed centroids keep recall but let the lists grow unbalanced as the library grows or
 drifts. After each delta, run `tools/ivf/retrain_ivf.py check` on the set's indexes; when it
 asks for a retrain, `retrain_ivf.py release --segments <base> <deltas…> --index <current
-quantizer> --warehouse <dir>` trains new centroids, keeps the SQ8 ranges, and writes the
-retrain release (`docs/ARTIFACT_CONTRACT.md` §3.9) and `<id>.quantizer.ivf.faiss` — the
-`--base-index` of every delta built after it. Devices install it with `install_ivf_retrain`,
-which relists each segment's index on its own in bounded memory — no compaction — and
+quantizer> --keys <key file> --extras <key extras> --warehouse <dir>` trains new centroids,
+keeps the SQ8 ranges, and writes the retrain release (`docs/ARTIFACT_CONTRACT.md` §3.9) and
+`<id>.quantizer.ivf.faiss` — the `--base-index` of every delta built after it. Devices install
+it with `keyed_set::install_retrain`, which relists each index on its own in bounded memory and
 publishes the new indexes with a new generation in one flip.
 
-A removed book's records go when their keys go. A record of a removed book whose key
-lives on in another book stays in the device's set, and a resolver drops it as stale. A
-compaction keeps it too, because a `LiveKeySource` that does not know a book keeps that
-book's records. It goes with the next base.
+A removed book's codes go dead on a device when no line of the new key file holds their keys,
+and a compaction or retrain leaves them out.
 
 ## 6. Gates
 

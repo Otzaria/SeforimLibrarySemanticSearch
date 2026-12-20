@@ -13,7 +13,10 @@ its own beside any host (R8, R10).
 
 The server builds everything: the vectors, as today, and now also the **key file** that ties
 vectors to lines. A device only downloads, as small incremental updates riding in the same
-release packages (R2). A device computes nothing from text and never opens `seforim.db`.
+release packages (R2). A device computes nothing from text and never opens `seforim.db`: it
+keeps the IVF indexes, each vector filed under its text's key, the key file and its extras, and
+derives from them, per generation, the key directory that ties keys to lines and lines to
+vectors (S3).
 
 ## What is tangled today (from the code)
 
@@ -63,9 +66,10 @@ win-pc's two CPUs, under 210 MB.
 
 Designed for small incremental updates from the start; it depends on nothing a published set
 does or does not record. Code: `crates/line-keys` (format, writer, reader, publishing, the
-key delta and its applier, resolver; no SQLite), written by `tools/build-plan`, with the server's chores
-and checks in `tools/key-delta`. A crate of its own beside `crates/engine`, which stays as it
-is; it uses the engine only for the resolver ports and the set it plans against.
+key delta and its applier, the key extras, the key directory and the resolver; no SQLite),
+written by `tools/build-plan`, with the server's chores and checks in `tools/key-delta`. A
+crate of its own beside `crates/engine`; it uses the engine for the resolver and catalog ports
+and the IVF layout it reads ids from.
 
 - **What.** Per library version, every window's key: books by `book.id`, lines by `lineIndex`,
   windows by ordinal. Little-endian, written in one forward pass:
@@ -121,6 +125,13 @@ is; it uses the engine only for the resolver ports and the set it plans against.
   byte-identical (measured with an earlier build of this crate). Shipping the changed and added
   books whole would be 28,977,832 B raw, 22,713,454 B with zstd -19: keys are hashes and barely
   compress, so eight times more.
+- **Key extras** (`keys/v<N>.oka`, `line_keys::extras`): what the device cannot work out from
+  the key file: the alias pairs (a short line's window-0 key and the key of the neighbour's
+  vector it uses; 534,940 on the published v43 set) and each book's `textHash` (8,394). Header,
+  pairs and hashes sorted, SHA-256 trailer: 8.69 MB, 8.54 MB with zstd -19 (hashes do not
+  compress). Taken from the server's segment set (`key-delta extras`); a base package carries the
+  file (`keys.oka`), a delta package the pairs and hashes removed and added (`keys.okadelta`, with
+  the SHA-256 of both files), and the device keeps the result only when it is the server's file.
 - **In step with the host's library (R7).** Updates go by library version only: the engine
   knows the version its data is for and fetches what it needs itself (S2a). The engine reports
   that version (`KeyFileResolver::library_version`); the host compares it with its own
@@ -130,17 +141,17 @@ is; it uses the engine only for the resolver ports and the set it plans against.
   (`keys/v<N>.olk`), written by the update before the engine's install and pruned after it to
   the new version's and the previous one's. Not inside a generation's directory: the engine's
   install creates and flips that directory itself, and a compaction makes a new generation of
-  the same version, which keeps resolving through the same file. The API's seam
-  (`resolver_for`, `live_keys_for`) opens the file of the version a generation is for (its
-  `set.json`).
+  the same version, which keeps resolving through the same file. The key directory of each
+  generation (S3) is built over the file of the version that generation is for.
 
 ## S2a. Updates: simple, incremental, cheap for the server and the user
 
 - **The app only asks.** The app calls "check for updates". The engine reads the server's
   small release index, compares the library version its data is for with the latest, and
   downloads and installs what it needs on its own.
-- **Today's release packages, unchanged:** one delta package per library version (vectors
-  and, now, the key delta of S2), and a full base re-published from time to time. Only the
+- **Release packages:** one delta package per library version (the IVF index of its new
+  vectors, the key delta and the key extras delta of S2), and a full base re-published from time
+  to time. Only the
   packages that exist are kept on the server: no fan of deltas from older versions.
 - **The engine picks the cheapest path:** the chain of deltas from its version, or the full base
   when that is smaller (sizes from the index). This is how Otzaria's own `seforim.db` updater
@@ -148,14 +159,17 @@ is; it uses the engine only for the resolver ports and the set it plans against.
   chain longer than 8 deltas or above half the base's bytes gives way to the base.
 - **The release index** (`index.json`, written by `tools/release-index` from the package
   directories; writer and reader share `crates/api`'s types): `latest` and, per package, `from`
-  (absent for a base), `to`, and its files (`manifest`, `segment`, optional `ivf_index`,
-  `ivf_rotation`, `keys`), each `{url | parts: [{url, size, sha256}], size, sha256,
+  (absent for a base), `to`, and its files (`manifest`, `ivf_index`, optional `ivf_rotation`,
+  `keys`, `key_extras`), each `{url | parts: [{url, size, sha256}], size, sha256,
   compression?}`: size and SHA-256 of what is downloaded, before `zstd` is undone; `parts` for
-  a file split by GitHub's 2 GiB asset limit, joined in order. URLs are absolute or relative to
+  a file split by GitHub's 2 GiB asset limit, joined in order. The IVF index is published as the
+  files its manifest lists (`release-files`: compressed, split), or else as the `.ivf.faiss`
+  `release-ivf` named; the server's `.oxv` segment is not published. URLs are absolute or relative to
   the index, and `../` steps up, so an index published as an asset of its own release names the
   packages' assets as `../<tag>/<asset>`: one plain `releases/download` URL (not the rate-limited
   API), and the same tree works from a mirror folder through `file://`. The writer checks every
-  file against its release manifest, refuses a key file or key delta of another version, and
+  file against its release manifest, refuses a key file, key delta or key extras of another
+  version, and
   refuses an index in which a package's version leads by no deltas to the latest; `--prune`
   keeps the newest base, the one before it and the deltas since that one.
 - **Download** into the set's `incoming/` directory, resumable (HTTP ranges), each file checked
@@ -210,71 +224,74 @@ is; it uses the engine only for the resolver ports and the set it plans against.
 Background research on how other systems deliver updates:
 [`UPDATE_DELIVERY_RESEARCH.md`](UPDATE_DELIVERY_RESEARCH.md).
 
-## S3. Resolution on the device (built)
+## S3. The device's set and the key directory (built)
 
-`line_keys::KeyFileResolver` implements `CandidateResolver` and `LiveKeySource` over the mapped
-key file, with today's algorithm (the plugin's `LiveResolver`): each record at its hint (the
-line holds the hit's key in any window; an alias record, its anchor in window 0); else the
-nearest line of that book that holds it; under a filter's plan, the admitted books the text
-arrived in; then each book's other lines of the text, nearest first, while `MAX_LINES_PER_HIT`
-(32) lasts; for hits still unresolved, one pass over the whole file (every window, in
-parallel), kept per value; then today's `finish_resolved_lines`: aliases beside their owners
-left out, lines ordered by occurrence-adjusted score, a line two hits share kept once for the
-better. No text is read and no key is recomputed. The API's `resolver_for` gives it for a
-generation with a key file, and `Engine::similar` finds a line's vector by its key there.
+A device holds no `.oxv` segment. Its set (`semantic::keyed_set`) is the IVF indexes the
+releases name: a base (or one compacted or relisted on the device) and the deltas after it, on
+one quantizer and rotation, each code filed under its text's key (`ChunkKey::column_value`, the
+8 bytes a format-3 segment stores; the build refuses `u64::MAX`, FAISS's empty id, and two keys
+sharing 8 bytes). Generations, `CURRENT` / `PREVIOUS`, the lock, recovery and collection are the
+segment set's. A **position** numbers every code of a generation: segments in order, lists in
+order, codes in list order.
 
-- **Filters.** Admitted books are `book.id` lists: a filter's `book_paths` (`id:<n>`), or the
-  host's own mapping (`with_admission`); facets without one are refused. `plan` (made before a
-  filtered search, as today) finds the texts the admitted books hold that the set records in
-  none of them (`SegmentSet::book_occurrences`), their live slots (one pass over the set) and
-  the unreached ones; a planned search takes no whole-file pass.
+- **The key directory** (`line_keys::directory`, `gen-N/keys.okd`): built on the device after
+  every install, compaction or retrain, and when missing at open, from the key file, the key
+  extras and the generation's indexes' ids. Windows are numbered by their ordinal in the key file
+  (books in table order). Sections: 2^20 bucket offsets (4 MB); one entry per window sorted by
+  key, bits 12–43 of the key above the ordinal (8 B each, 102 MB): an entry matches by 52 bits
+  and the key file's own key at its ordinal settles it, which a resolution reads anyway to name
+  the line; each window's code position (`u32`, 51 MB; a short line's alias owner's, flagged;
+  the newest code of a key a later delta shipped again); a bit per position no line uses
+  (1.4 MB); and the short lines that borrow each owner's code, sorted by owner (6 MB). Bound to
+  its inputs by a SHA-256 of the key file's and the extras' SHA-256 and every index's id and
+  count. Built in passes over the key file (read, not mapped) and the indexes' ids, each holding
+  32 MB of keys: on the real library (v43 set, 11,532,847 codes; v44 key file, 12,725,971
+  windows) 164 MB, 2.1–2.4 s, 155 MB peak RSS on the M4.
+- **Catalog.** The directory is the set's `KeyCatalog`: a key's role (its lines' smallest window,
+  `ALIAS_WINDOW` when only short lines use it, none when no line does), the codes a filter's books
+  use with their roles (sorted pairs for few books, a per-position table for many; kept for the
+  last eight filters), whether a position is live, and each position's first window (worked out a
+  million positions at a time from the file).
+- **Search.** Unfiltered, each index's 64 nearest lists give `max(4k, k + 64)` candidates
+  (FAISS); the best raw score first, each key's role is asked until `k` hits outscore the next
+  candidate, and a key no line holds is passed over. Filtered, the books' codes become runs per
+  list (once per filter): all scored up to 20,000 a segment, past that those in the 64 lists
+  nearest the query among the lists that hold any; each with the role its admitted lines give it.
+- **Resolution** (`line_keys::KeyFileResolver`, a `CandidateResolver`): a hit's lines are the
+  windows that hold its key and the short lines that borrow it, in the admitted books; a line of
+  each book first, then the books' other lines, up to `MAX_LINES_PER_HIT` (32); then aliases
+  beside their owners left out, lines ordered by occurrence-adjusted score, a line two hits share
+  kept once for the better.
+- **Similar.** A line's code is its first window's that has one, read through the directory and
+  decoded from the index.
+- **Compaction** merges the indexes into one, copying each live code with its key and leaving
+  the dead out, each list in the key file's order of its codes' first windows. **Retrain** relists
+  each index under the release's centroids: every live code to the list the release gives its
+  first window (`retrain_ivf.py` writes one `u16` per window of the key file of the release's
+  library version), in the same order, dead codes left out; on the real library 15.7 s at 113 MB
+  peak RSS, then the directory is built again.
 - **What a line carries.** `file_path = "id:<book.id>"`, `segment = lineIndex`,
   `line_id = book.id << 32 | lineIndex`, `line_hash` = the line's window-0 key (0 without one),
   the window; section, facets, title and reference empty, for the host.
-- **Compaction.** `book_keys` gives every line's window-0 key; `resolve_record` every line of the
-  book that holds a record's text, nearest first, its window-0 key as the (narrow) anchor.
-- **Not mirrored.** Arrivals for unfiltered searches (today's library plan); arrivals of short
-  lines through their alias with no slot of their own; today's caps and budgets that bound
-  recomputing keys from text; line ranges (`selected_slots` keeps the trait's refusal).
-- **Measured on the Mac** (v44 key file, published set v43, the 119 queries' top 100 through
-  the engine's own scan; resolve time only; a hit counts as resolved when a returned line holds
-  its text, since a line two hits share is returned once):
+- **Measured on the Mac** (M4, the real v43 index keyed by text, its directory over the v44 key
+  file, the 119 queries, k = 80, one thread, warm): unfiltered search 4.84 ms p50 / 5.87 ms p95
+  (FAISS alone over the same lists 4.72 / 5.78); resolution of a query's 80 hits 0.049 ms p50 /
+  0.060 ms p95; filters:
 
-  | | Lines | Hits with no line | Resolve: first, then p50 / p95 / max | Plan |
-  |---|---|---|---|---|
-  | Unfiltered | 12,709 | 45 (texts gone since v43) | 4.6 ms, then 2.2 / 9.3 / 18.6 ms | none |
-  | Talmud Bavli (1,966 books) | 13,115 | 172, none held by an admitted book | 0.5 ms, then 1.1 / 2.5 / 3.3 ms | 929 ms once: 263 arrived texts, 0 unreached |
-  | One Mishna Berura book | 11,395 | 0 | 0.8 ms, then 0.8 / 1.0 / 1.0 ms | 20 ms |
+  | Filter | Codes | Search p50 / p95 | Preparation (once per filter) |
+  |---|---|---|---|
+  | 1 book | 300 | 0.026 / 0.028 ms | 0.0 ms + 0.6 ms first search |
+  | 1 book | 1,500 | 0.081 / 0.082 ms | 0.0 ms + 2.9 ms |
+  | 1 book | 6,001 | 0.163 / 0.198 ms | 0.1 ms + 2.0 ms |
+  | 1 book | 18,097 | 0.617 / 0.937 ms | 0.2 ms + 18.4 ms |
+  | 3 books | 4,499 | 0.234 / 0.239 ms | 0.1 ms + 4.1 ms |
+  | 3 books | 17,999 | 0.556 / 0.576 ms | 0.2 ms + 8.5 ms |
+  | 2,000 consecutive books | 1,595,804 | 0.942 / 1.306 ms | 6.8 ms + 5.2 ms |
+  | 2,000 random books | 2,765,242 | 2.144 / 2.460 ms | 10.4 ms + 11.9 ms |
 
-  The first whole-file pass after opening, which also checks every block, took 136-177 ms.
-  Every resolved line of the first 20 queries (2,034 unfiltered, 2,058 Talmud, 1,901 Mishna
-  Berura) was checked against the text through the recipe: the window it names holds the hit's
-  key (or the alias's anchor), in every case. The resolver's own peak RSS was not separated
-  from the scan's mapped 3.5 GB segment.
-
-**Measured against today, by an earlier prototype** (win-pc, 2 CPUs under `MemoryMax=4G`; library v42, with its own
-Tantivy index and key file; the same 119 queries' top-100 hits from the published set, handed
-to both sides). With the published Daas set, today's `LiveResolver` does not use the `chunkKey`
-column (it holds another recipe's keys): it reads the text near each hint from `seforim.db`,
-normalizes it and recomputes keys. That is where its time goes.
-
-| | Today | Key file |
-|---|---|---|
-| Unfiltered, cold: first query, then p50 / p95 | 148 ms, then 2,252 / 5,254 ms | 74 ms, then 14.2 / 29.9 ms |
-| Unfiltered, warm: p50 / p95 | 2,847 / 7,236 ms (machine loaded) | 13.8 / 30.2 ms |
-| Talmud Bavli filter (1,966 books), cold: p50 / p95 | 756 / 3,283 ms | 9.2 / 15.1 ms |
-| Mishna Berura filter (3 books), cold: p50 / p95 | 167 / 432 ms | 0.03 / 0.05 ms |
-| Startup before the first resolve, cold | 143 ms index open (the app opens it anyway) + 31 ms | 3.7 ms |
-| Peak RSS | 521 MB | 181 MB |
-
-On the Mac (v44): today 1,775 / 4,088 ms, the key file 5.8 / 15.2 ms (p50 / p95, unfiltered).
-Lines per hit: every line today returns, the key file returns too (one exception: an alias
-whose text a book holds twice; each side picks a valid copy). The key file also finds 358–752
-more lines per run, almost all further copies of a hit's text that today misses because it
-looks for copies by raw `lineHash`. Today's key, recomputed from text, equals the key file's on
-every sampled line (17,440 lines in 86 books on v42; 20,044 in 87 books on v44). Not measured:
-describing the lines (id, section, facets), which today's resolve includes and the host does
-after the key file's; arrivals planning on either side.
+  Every resolved line of the 119 queries' top 100 (12,757 unfiltered, 11,403 under a 1,966-book
+  filter) names a window that holds its hit's key, or a short line whose extras name the hit's
+  key as its owner; no hit is left without a line.
 
 ## S4. Host interface: a Rust API
 
@@ -295,10 +312,14 @@ results through `(book.id, lineIndex)` (R8). Also `highlights` (below), `embed`,
 release index, resumable downloads into `incoming/` (HTTP ranges, `ureq` over rustls with ring),
 SHA-256 checks, then the existing install path. It picks the cheapest chain of packages, or the
 base, from the release index (S2a), joins split files and undoes `zstd` as it downloads, and
-installs the model the vectors need first (S2a), unless the host keeps its own (`model_path`). A package's key file or key delta (S2) is written into `keys/v<N>.olk` before
-the install. Search resolves hits through one seam (`resolver::resolver_for`): the key-file
-resolver (S3) over the key file of the version a generation is for, else the engine's
-`NoResolver`.
+installs the model the vectors need first (S2a), unless the host keeps its own (`model_path`). A
+package's key file or key delta and key extras or their delta (S2) are written into
+`keys/v<N>.olk` and `keys/v<N>.oka` before the install, which takes the IVF index alone
+(`keyed_set::install`); then the new generation's key directory is built. The engine opens the
+set through a `line_keys::DirectorySource`, which gives every generation it opens its directory,
+and search resolves hits through one seam (`resolver::resolver_for`): the key-file resolver (S3)
+over that directory. `similar` reads a line's code through the same directory; `compact`,
+`verify` and `retire_previous` go to the keyed set.
 
 `Engine::highlights` takes the query (and, optionally, the query vector already in hand) and the
 texts of the lines the host shows, and returns for each text the span of its clause nearest the
@@ -321,12 +342,11 @@ its span is in the recipe's normalized text, not the host's.
 
 | Part | Status |
 |---|---|
-| Index: IVF4096 SQ8 non-residual beside the `oxv` segments | unchanged |
-| Set directory: generations, `CURRENT` / `PREVIOUS` flip, lock, Windows retries | unchanged; the key file is one more file per generation |
-| Install path for a new segment | unchanged; what is downloaded and how is S2a |
-| Bounded retrain install (R9): 165 MB weak laptop, 161 MB Android emulator | unchanged |
+| Index: IVF4096 SQ8 non-residual | on the device alone, its ids the texts' keys (S3); the server's `oxv` segments keep the vectors for exact builds |
+| Set directory: generations, `CURRENT` / `PREVIOUS` flip, lock, Windows retries | shared by the server's segment set and the device's keyed set; the key file and extras are files per library version, the key directory one per generation |
+| Install path | a release's IVF index (and rotation), checked against its manifest; what is downloaded and how is S2a |
+| Bounded retrain install (R9) | 113 MB peak RSS on the real library (M4), then the key directory at 155 MB |
 | Query model (ONNX Runtime + tokenizer) | unchanged |
-| Engine tests: 804 / 844 / 871 passed (none / mock-embedding / faiss-ivf), as at `ef49c28` | unchanged |
 
 ## S6. Later, with the user's approval only
 
@@ -342,8 +362,8 @@ computation, the semantic modules, and copy the three borrowed helpers into it.
 | Folder | What it does |
 |---|---|
 | `tools/build-plan` | the server's vector plan from `seforim.db` through the recipe (S1), and the key file (S2) |
-| `crates/line-keys` | the key file: format, writer, reader, publishing, the key delta and its applier, resolver (S2, S3) |
-| `tools/key-delta` | the server's key file chores (digests, subsets, merges, publish, the key file or key delta into a package, delta, apply) and a resolve check over a vector set |
+| `crates/line-keys` | the key file: format, writer, reader, publishing, the key delta and its applier, the key extras, the key directory, resolver (S2, S3) |
+| `tools/key-delta` | the server's key file chores (digests, subsets, merges, publish, the key file and key extras or their deltas into a package, delta, apply, key extras from the server's set) and, over a keyed set, install, directory, retrain and a resolve check |
 | `tools/release-index` | the release index (S2a) from the package directories: hashed, checked, pruned |
 | `tools/host-sim` | the stand-in host that reads `seforim.db` for the tools and spikes |
 | `spikes/recipe_identity` | every window of the library through the recipe; `compare.py` against the old plan |
@@ -356,7 +376,8 @@ computation, the semantic modules, and copy the three borrowed helpers into it.
 **Data.**
 - `seforim.db` v44, 5.09 GB, Mac;
 - `seforim.db` v42 on win-pc;
-- the published Daas-P256 set v43 (one 3.5 GB segment, format 3);
+- the published Daas-P256 set v43 (one 3.5 GB segment, format 3), and its non-residual IVF
+  index keyed by text (`key-ivf`, 3.05 GB);
 - the Daas-P256 model from Otzaria's catalogue.
 
 **Machines.**
