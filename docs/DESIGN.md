@@ -61,25 +61,36 @@ win-pc's two CPUs, under 210 MB.
 
 ## S2. The key file: built by the server, downloaded incrementally
 
-- **What.** Per library version, every line's key, in `(book.id, lineIndex)` order: a book
-  table (book.id, `contentHash`, first line, line count) and a flat array of the lines'
-  first-window keys (`u64`: the 64 bits a published set stores of each key). Window records are
-  checked through their `anchor` (the parent line's first-window key) where the set records
-  one; whether the published set records an anchor for every window record is still to be
-  checked (if not, the file also carries the other windows' keys).
-- **Built** in the same server pass that plans the vectors (S1), so it agrees with the vectors
-  by construction.
-- **Size.** 8,068,680 × 8 B ≈ 65 MB plus a 0.3 MB book table, downloaded once with a base
-  (the base vector set is 3.5 GB). Keys are hashes, so they do not compress.
-- **Incremental updates.** A library update ships a key delta inside the same release package
-  as that library version's vector delta (packages already carry `from` and `to` library
-  versions): for each changed book, an edit script against its previous key list (runs copied
-  from the old list, plus the new keys); removed and added books. An unchanged book costs
-  nothing; inside a changed book, an unchanged line costs only its share of a copied run. Its
+Designed for small incremental updates from the start; it depends on nothing a published set
+does or does not record.
+
+- **What.** Per library version, every window's key, in reading order: books by `book.id`,
+  lines by `lineIndex`, windows by ordinal. Three parts:
+  - a book table: `book.id`, `contentHash`, first line, line count;
+  - one `u8` per line: its window count;
+  - one `u64` per window: the 64 bits a published set stores of each key.
+
+  A hit's record `(book, hint, window)` is checked by reading one entry, so no text and no
+  `anchor` are needed on the device.
+- **Built** in the same server pass that plans the vectors (S1), so it agrees with them by
+  construction.
+- **Size.** 12,725,971 × 8 B + 8,068,680 × 1 B + about 0.4 MB ≈ 110 MB, downloaded once with
+  a base (the base vector set is 3.5 GB). Keys are hashes and do not compress.
+- **Incremental updates.** Each library update ships a small key delta inside the same release
+  package as that library version's vector delta (packages already carry `from` and `to`
+  library versions):
+  - removed books, by id;
+  - for each added or changed book, its new `contentHash` and an edit script against its
+    previous key list: runs copied from the old list `(old line, count)`, and the new lines
+    with their window counts and keys.
+
+  An unchanged book costs nothing. Inside a changed book, unchanged lines cost only their
+  share of a copied run, however far they moved; only new or edited lines carry keys. The
   size for v42 to v44 is **to be measured** under the kept recipe.
-- **Applied** by a streaming merge of the old file and the delta into the next generation's
-  file, verified against the SHA-256 in the package manifest, then the usual `CURRENT` flip.
-  Memory stays bounded (R9).
+- **Applied** by one streaming pass: the old file and the delta are merged into the next
+  generation's file, checked against the SHA-256 in the package manifest, then the usual
+  `CURRENT` flip. Memory stays bounded (R9). A device that skips library versions applies the
+  deltas in order, or takes a fresh base when the chain is long, as with vectors.
 - **In step with the host's library (R7).** At open the host passes its library version and
   every book's `(book.id, contentHash)`. A book whose hash differs from the key file's is not
   resolved until the key delta for that library version is installed, so a result never names a
@@ -123,8 +134,6 @@ computation, the semantic modules, and copy the three borrowed helpers into it.
 
 ## Decisions that need the user's call
 
-- **Key file windows:** first-window keys only (65 MB) if every window record carries an
-  anchor; otherwise every window's key (about 102 MB plus a 32 MB line index).
 - **How Otzaria binds it:** link the crate, or the C ABI like Kitvei HaKodesh.
 - **ABI wire format:** MessagePack or JSON.
 
