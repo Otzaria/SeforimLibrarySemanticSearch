@@ -218,9 +218,8 @@ results through `(book.id, lineIndex)` (R8). Also `embed`, `query_tokens`, `info
 `vectors_info`, `reload`, `compact`, `verify`, `retire_previous` and `debug_scan`.
 `Engine::check_for_updates` runs S2a on its own thread (poll `progress`, `cancel`, `wait`): the
 release index, resumable downloads into `incoming/` (HTTP ranges, `ureq` over rustls with ring),
-SHA-256 checks, then the existing install path. Its first version picks the smallest set of whole
-packages from a provisional release index; it moves to S2a's suffix layout when the server
-publishes it. Search resolves hits through one seam (`resolver::resolver_for`): the key-file resolver (S3)
+SHA-256 checks, then the existing install path. It picks the cheapest chain of packages, or the
+base, from the release index (its format is provisional until the server publishes one). Search resolves hits through one seam (`resolver::resolver_for`): the key-file resolver (S3)
 for a generation with a key file, else the engine's `NoResolver`.
 
 ## S5. Kept as it is
