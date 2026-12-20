@@ -26,7 +26,11 @@ Created by pcinfogmach for use with the Otzaria and Kitvei HaKodesh programs.
    span of the clause closest to the query, which the app marks.
 8. **Updates**: each library version adds a delta (new vectors plus a key file delta), with a
    full base now and then. The release index lists them, and the engine picks the cheapest
-   path.
+   path. The engine also downloads the model the vectors need (int8 unless fp32 is asked for
+   and published), checks it against the vectors, and keeps it beside them, so opening needs
+   only the directory. Otzaria's model catalogue says which model is current; when it moves to
+   a new model, the engine downloads the new model and a full new base while search keeps
+   using the old ones, then swaps both in at once.
 
 ## Roadmap
 
@@ -41,8 +45,8 @@ Created by pcinfogmach for use with the Otzaria and Kitvei HaKodesh programs.
 - ✅ End-to-end test with the real model and vector set
 - ⬜ Vector build in SeforimLibrary running from this repository, with IVF, key file, key delta and release index: dry run end to end
 - ⬜ IVF ids as text keys, with no `.oxv` on the device
-- ⬜ The engine downloads the embedding model that matches its index
-- ⬜ Switching to a new model family: new model and full new base, swapped in together
+- ✅ The engine downloads the embedding model that matches its index
+- ✅ Switching to a new model family: new model and full new base, swapped in together
 - ⬜ Retrain in the vector build
 - ⬜ Instant highlights for the visible window on weak devices
 - ⬜ The engine ships its own ONNX runtime (reduced official build or an existing Rust runner, by measurement)

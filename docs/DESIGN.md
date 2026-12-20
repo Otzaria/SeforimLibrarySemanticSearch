@@ -161,6 +161,49 @@ is; it uses the engine only for the resolver ports and the set it plans against.
 - **Download** into the set's `incoming/` directory, resumable (HTTP ranges), each file checked
   against its SHA-256, then the existing install path and the usual generation flip, so a crash
   or a lost connection leaves the old data in use. Progress is reported; the app may cancel.
+- **The model comes with the vectors.** The index lists `models`: each a model directory the
+  server publishes (`family_id`, `tokenizer_checksum`, `packages: [{checksum, quantization,
+  graph}]`, `files: {<name>: <file>}`, `license: [<name>]`), and each package carries its
+  vectors' `identity` digest (the manifest's). The writer reads every directory holding a
+  `model.json` and no release manifest, checks every graph against the family's query packages
+  and the tokenizer against its checksum, and refuses an index in which a package accepts none
+  of the models. The updater installs the model before the vectors, into
+  `<set>/models/<package checksum>/`: assembled under a staging name, its package checksum
+  computed from the files and held to the identity of the vectors it will serve (the first
+  planned package's manifest, or the installed set's), and renamed into place whole. Int8 by
+  default; fp32 when asked and published (other precisions' graphs are not downloaded, except
+  the fp32 passage graph a role-capped family needs). Models the new vectors do not use are
+  removed only after the install. `Engine::open` reads which packages the set accepts from the
+  set itself and opens the installed one, or refuses, naming what the set needs and what is
+  installed.
+- **Which model is current: Otzaria's catalogue**, ported from the app
+  (`semantic_model_catalog.dart`, `semantic_catalog_store.dart`) into `crates/api/src/catalog.rs`.
+  The host passes its location (`catalog_url`), as it passes the index's; today the app reads it
+  at `raw.githubusercontent.com/Otzaria/otzaria/<build commit>/assets/semantic/catalog.json`,
+  else the copy it bundles. Same format and checks: schema 1, a revision, up to 16 profiles with
+  one family each, each profile's files (`graph`, `tokenizer`, `identity`, `license`, `notice`)
+  pinned by size and SHA-256 and agreeing with its `identityJson` (package checksum, tokenizer,
+  `model.json` bytes), its model at the official releases (or, for a catalogue read from a local
+  folder, there), the app's bundled families refused. The current model is the `recommended`
+  profile; with none, the installed family's. A catalogue older than the last one read from the
+  same location, or the same revision with other content, is refused; one that cannot be
+  fetched leaves the last one read (`<set>/catalog.json`). The model files come from the
+  profile, as in the app. One addition: a profile may name its family's release index
+  (`vectorsIndex`), which replaces the app's release-name lookup (`vectorReleasePrefix` and the
+  GitHub API); without it the host's `index_url` is used. Where the app's contract check names
+  its own literals (known chunking identities, 512/128 tokens), the engine asks its own recipes
+  (text and normalization versions it implements, pooling it implements).
+- **A new model family** comes as a full base of a new identity: a delta applies only to a set
+  of the same identity, so the planner takes only the packages of the newest base's identity,
+  and a set of another identity starts again from that base. The new model is installed beside
+  the old one, the base into a new generation; search keeps using the open generation and its
+  model throughout, and the `CURRENT` flip switches vectors and model together, since the set
+  names the model it accepts. A cancel or a failure before the flip leaves the old pair in use
+  (the new model waits for the next try). After the flip the old model is removed (one still
+  held open stays until a later update), and an open engine's `reload` refuses, asking to open
+  again.
+- **Index location.** The host passes `index_url` (and `catalog_url`); built-in defaults per
+  family are on the roadmap.
 
 Background research on how other systems deliver updates:
 [`UPDATE_DELIVERY_RESEARCH.md`](UPDATE_DELIVERY_RESEARCH.md).
@@ -236,7 +279,10 @@ after the key file's; arrivals planning on either side.
 `crates/api`, package `seforim-semantic`: plain Rust, one method per capability Otzaria uses, with
 typed requests and results and one error type; no C layer yet (how Otzaria binds it is the
 user's call, and a binding wraps these one-liners). The host passes nothing per book:
-`Engine::open` takes the set directory and the query model, and `Engine::library_version` reports
+`Engine::open` takes the set directory (and the ONNX Runtime library the host ships;
+`OpenRequest::installed`) and opens the model the updater installed for the set, or a model the
+host names (`OpenRequest::new`); `Engine::model_info` gives the opened model's identity and
+licence text. `Engine::library_version` reports
 which library version the engine's data is for; the host compares it with its own `seforim.db` and
 pauses or filters results. `Engine::search` takes a query, paging and optional `book.id` filters
 and returns `(book.id, lineIndex, window, score)`; `Engine::similar` does the same from a line's
@@ -246,7 +292,8 @@ results through `(book.id, lineIndex)` (R8). Also `highlights` (below), `embed`,
 `Engine::check_for_updates` runs S2a on its own thread (poll `progress`, `cancel`, `wait`): the
 release index, resumable downloads into `incoming/` (HTTP ranges, `ureq` over rustls with ring),
 SHA-256 checks, then the existing install path. It picks the cheapest chain of packages, or the
-base, from the release index (S2a), joins split files and undoes `zstd` as it downloads. A package's key file or key delta (S2) is written into `keys/v<N>.olk` before
+base, from the release index (S2a), joins split files and undoes `zstd` as it downloads, and
+installs the model the vectors need first (S2a), unless the host keeps its own (`model_path`). A package's key file or key delta (S2) is written into `keys/v<N>.olk` before
 the install. Search resolves hits through one seam (`resolver::resolver_for`): the key-file
 resolver (S3) over the key file of the version a generation is for, else the engine's
 `NoResolver`.
