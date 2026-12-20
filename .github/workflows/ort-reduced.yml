@@ -49,6 +49,7 @@ jobs:
         with: { name: "config-${{ matrix.arch }}", path: "required_ops.${{ matrix.arch }}.config" }
 
   stock:
+    if: false
     runs-on: ubuntu-24.04
     steps:
       - name: Official 1.28.0 packages, library sizes
@@ -72,11 +73,11 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { name: linux-x64, os: ubuntu-22.04, arch: x64, dir: build/Linux/Release, args: "" }
+          # - { name: linux-x64, os: ubuntu-22.04, arch: x64, dir: build/Linux/Release, args: "" }
           - { name: windows-x64, os: windows-2022, arch: x64, dir: build/Windows/Release, args: "--cmake_generator \"Visual Studio 17 2022\"" }
-          - { name: macos-arm64, os: macos-15, arch: arm64, dir: build/MacOS/Release, args: "--osx_arch arm64 --apple_deploy_target 14.0" }
-          - { name: android-arm64, os: ubuntu-24.04, arch: arm64, dir: build/Android/Release, args: "--android --android_abi arm64-v8a --android_api 27 --android_sdk_path $ANDROID_HOME --android_ndk_path $ANDROID_NDK_LATEST_HOME" }
-          - { name: ios-arm64, os: macos-15, arch: arm64, dir: build/iOS/Release, args: "--ios --use_xcode --apple_sysroot iphoneos --osx_arch arm64 --apple_deploy_target 15.1" }
+          # - { name: macos-arm64, os: macos-15, arch: arm64, dir: build/MacOS/Release, args: "--osx_arch arm64 --apple_deploy_target 14.0" }
+          # - { name: android-arm64, os: ubuntu-24.04, arch: arm64, dir: build/Android/Release, args: "--android --android_abi arm64-v8a --android_api 27 --android_sdk_path $ANDROID_HOME --android_ndk_path $ANDROID_NDK_LATEST_HOME" }
+          # - { name: ios-arm64, os: macos-15, arch: arm64, dir: build/iOS/Release, args: "--ios --use_xcode --apple_sysroot iphoneos --osx_arch arm64 --apple_deploy_target 15.1" }
     runs-on: ${{ matrix.os }}
     timeout-minutes: 300
     steps:
@@ -139,6 +140,12 @@ jobs:
           cargo build -q --release --features dyn,tract-mt
           cp target/release/ort-reduced-bench$EXE "$GITHUB_WORKSPACE/out/bench-dyn-tract$EXE"
           cargo build -q --release --features dyn,candle && cp target/release/ort-reduced-bench$EXE "$GITHUB_WORKSPACE/out/bench-dyn-candle$EXE" || echo "candle build failed"
+          if [ "${{ matrix.name }}" = windows-x64 ]; then
+            # ort-sys looks for model_package.lib beside the other libraries; the Visual
+            # Studio layout puts it one directory down, so name it to the linker.
+            MP=$(find "$GITHUB_WORKSPACE/ort/${{ matrix.dir }}" -name model_package.lib | head -1); echo "model_package: $MP"
+            export RUSTFLAGS="-L native=$(cygpath -w "$(dirname "$MP")") -l static=model_package"
+          fi
           ORT_LIB_PATH="$GITHUB_WORKSPACE/ort/${{ matrix.dir }}" cargo build --release --features static -vv 2>&1 | grep -E "ort-sys|error|warning: ort" | tail -40
           cp target/release/ort-reduced-bench$EXE "$GITHUB_WORKSPACE/out/bench-static$EXE"
           ls -l "$GITHUB_WORKSPACE/out"
