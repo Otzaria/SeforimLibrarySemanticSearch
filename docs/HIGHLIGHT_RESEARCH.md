@@ -134,3 +134,33 @@ Nothing else is recommended.
 4. Win rate vs trivial baselines: a lexical-overlap-only pick and "first clause" — if the model pick does not beat them clearly on the labelled set, the inference is not earning its cost.
 5. Offset correctness: round-trip tests of returned offsets in Dart on lines with niqqud, cantillation, parentheses and dashes.
 6. (Optional, later) late chunking: if a model export with token outputs is ever produced, compare one pass per line vs ≤6 clause passes on quality and ms.
+
+### Measured (2026-12-20, Mac M4, Daas-P256 int8, set v43)
+
+Labelled set: `crates/api/tests/data/highlight_calibration.jsonl`, 175 items over 48 Hebrew queries (halacha,
+Talmud, Tanakh, machshava; short and long; two with niqqud). 141 are lines of 13+ words from the top results of
+a real search for the query (the first three such lines per query), labelled with the clauses that answer it;
+57 of them accept more than one clause. 34 pair a query with a line from an unrelated query's results, labelled
+"no answer". One labeller; one item too ambiguous to label was left out. The ignored test
+`highlight::tests::calibration_on_labelled_hebrew` recomputes the numbers below.
+
+| Pick | Right clause (141) | Abstains on "no answer" (34) | Right mark or right abstain (175) |
+|---|---|---|---|
+| Nearest clause, never abstaining | 93.6% | 0% | 75.4% |
+| Floor 0.2, margin 0.01 (the first guess) | 87.9% | 82.4% | 86.9% |
+| **Floor 0.45, margin 0 (adopted)** | **93.6%** | **100%** | **94.9%** |
+| Most shared query words (preselection's count, earlier on a tie) | 90.1% | 0% | 72.6% |
+| The same, abstaining when no word is shared | 86.5% | 91.2% | 87.4% |
+| First clause | 63.1% | 0% | 50.9% |
+
+- Q2, threshold: the best cosine was at most 0.37 on "no answer" items and at least 0.53 on labelled ones, so any
+  floor from 0.38 to 0.52 gives the same, best, result; 0.45 sits in the middle. Raising it further costs right
+  marks (0.60: 90.1%; 0.70: 83.7%). The margin only hurt: 0.005 dropped 3 right marks, 0.01 dropped 8, and none of
+  the 9 wrong marks until 0.02; near-ties are mostly two clauses that both answer.
+- Q4, baselines: the model beats word overlap by 3.5 points (5 on lines of 3+ clauses: 91.1% vs 88.1%; 100% vs
+  95% on two-clause lines) and the first clause by 30.
+- Q3, preselection: on the 37 lines with more than six clauses, the nearest of all clauses was outside the six
+  preselected three times; accuracy was the same either way (21 of 26 labelled).
+- Q1, cost: about 45 ms per clause on this Mac with other work running (load ~5 on 10 cores), batched or one at a
+  time alike (40 clauses: 1.7–2.0 s either way); a screen of 10 long lines (29–49 clauses) took 1.2–2.5 s. Not
+  measured on a phone.
