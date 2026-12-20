@@ -8,7 +8,6 @@ use otzaria_semantic_search::semantic::chunker::ChunkerConfig;
 use otzaria_semantic_search::semantic::embedding::mock;
 use otzaria_semantic_search::semantic::model_package::validate_model;
 use otzaria_semantic_search::semantic::versioning::{ModelIdentity, ModelPackage, TextIdentity};
-use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 
 pub const LIBRARY_VERSION: u32 = 30;
@@ -125,23 +124,10 @@ pub fn release(out: &Path, model_path: &Path, version: u32, lines: &[(u64, &str)
     package_dir
 }
 
-fn index_file(out: &Path, path: &Path) -> serde_json::Value {
-    let bytes = std::fs::read(path).unwrap();
-    let sha: String = Sha256::digest(&bytes)
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect();
-    serde_json::json!({
-        "url": path.strip_prefix(out).unwrap().to_str().unwrap(),
-        "size": bytes.len(),
-        "sha256": sha,
-    })
-}
-
 /// The server's key file for `out/release-v<version>`, built from its segment's records
 /// (`lines` as given to [`release`]) and published against `previous`'s, at
-/// `out/keys-v<version>.olk`; into the package goes the key file itself (no `previous`) or the
-/// key delta from `previous`.
+/// `out/keys-v<version>.olk`; into the package goes the key file itself (no `previous`), else
+/// the key delta from `previous` goes to `out/keys-v<version>.kdelta` (see [`index`]).
 pub fn keys(out: &Path, version: u32, lines: &[(u64, &str)], previous: Option<u32>) {
     use line_keys::{delta, KeyFile, KeyFileWriter};
     use otzaria_semantic_search::semantic::oxv::reader::Segment;
@@ -187,46 +173,35 @@ pub fn keys(out: &Path, version: u32, lines: &[(u64, &str)], previous: Option<u3
             let old = KeyFile::open(&out.join(format!("keys-v{previous}.olk"))).unwrap();
             delta::publish(Some(&old), &fresh_file, &published).unwrap();
             let new = KeyFile::open(&published).unwrap();
-            delta::build(&old, &new, &dir.join(line_keys::DELTA_FILE_NAME)).unwrap();
+            delta::build(&old, &new, &out.join(format!("keys-v{version}.kdelta"))).unwrap();
         }
     }
     std::fs::remove_file(fresh).unwrap();
 }
 
-/// `out/index.json`: each `(from, to)` names `out/release-v<to>`, with relative URLs, and its
-/// key file or key delta when [`keys`] put one there.
+/// `out/index.json` through the server's writer: each `(from, to)` names `out/release-v<to>`.
+/// The builder makes bases only, so a delta here is that base's vectors with the key delta
+/// [`keys`] left beside it; the engine installs a base's vectors alike.
 pub fn index(out: &Path, latest: u32, packages: &[(Option<u32>, u32)]) -> PathBuf {
-    let packages: Vec<_> = packages
+    use seforim_semantic::release_index;
+    let packages = packages
         .iter()
-        .map(|(from, to)| {
-            let dir = out.join(format!("release-v{to}"));
-            let mut package = serde_json::json!({
-                "from": from,
-                "to": to,
-                "manifest": index_file(out, &dir.join("release.json")),
-                "segment": index_file(out, &dir.join("segment.oxv")),
-            });
-            let keys = dir.join(match from {
-                None => line_keys::FILE_NAME,
-                Some(_) => line_keys::DELTA_FILE_NAME,
-            });
-            if keys.exists() {
-                package["keys"] = index_file(out, &keys);
+        .map(|&(from, to)| {
+            let dir = format!("release-v{to}");
+            let mut package = release_index::package(&out.join(&dir), &format!("{dir}/"))
+                .unwrap()
+                .unwrap();
+            if from.is_some() {
+                let delta = format!("keys-v{to}.kdelta");
+                package.from = from;
+                package.keys = Some(release_index::index_file(&out.join(&delta), delta).unwrap());
             }
             package
         })
         .collect();
+    let index = release_index::index(packages).unwrap();
+    assert_eq!(index.latest, latest);
     let path = out.join("index.json");
-    std::fs::write(
-        &path,
-        serde_json::to_vec_pretty(&serde_json::json!({
-            "format": "otzaria-vectors-index",
-            "format_version": 1,
-            "latest": latest,
-            "packages": packages,
-        }))
-        .unwrap(),
-    )
-    .unwrap();
+    release_index::write(&index, &path).unwrap();
     path
 }

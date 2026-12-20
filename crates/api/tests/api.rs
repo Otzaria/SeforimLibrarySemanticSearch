@@ -50,9 +50,8 @@ fn errors_name_the_problem() {
 
 fn package(from: Option<u32>, to: u32, size: u64) -> IndexPackage {
     let file = |size| IndexFile {
-        url: String::new(),
         size,
-        sha256: String::new(),
+        ..IndexFile::default()
     };
     IndexPackage {
         from,
@@ -303,7 +302,7 @@ mod with_a_set {
         // The server publishes v31; the open engine moves to it on reload.
         let out = fixture.index.parent().unwrap();
         fixture::release(out, &fixture.model_path, 31, &fixture::LINES[1..]);
-        fixture::index(out, 31, &[(None, 30), (None, 31)]);
+        fixture::index(out, 31, &[(None, 31)]);
         let newer = Engine::check_for_updates(check).wait().unwrap();
         assert_eq!((newer.from, newer.to), (Some(30), Some(31)));
         assert_eq!(engine.library_version().unwrap(), 30);
@@ -613,7 +612,7 @@ mod with_a_set {
         installs_nothing("SHA-256");
 
         // The index vouches for the file, but the key delta inside is damaged.
-        let path = out.join("release-v31").join(line_keys::DELTA_FILE_NAME);
+        let path = out.join("keys-v31.kdelta");
         let mut bytes = std::fs::read(&path).unwrap();
         let at = bytes.len() / 2;
         bytes[at] ^= 1;

@@ -144,7 +144,20 @@ is; it uses the engine only for the resolver ports and the set it plans against.
   packages that exist are kept on the server: no fan of deltas from older versions.
 - **The engine picks the cheapest path:** the chain of deltas from its version, or the full base
   when that is smaller (sizes from the index). This is how Otzaria's own `seforim.db` updater
-  chooses, and how Debian's apt falls back to the whole file.
+  chooses, and how Debian's apt falls back to the whole file. As in Otzaria's vector updater, a
+  chain longer than 8 deltas or above half the base's bytes gives way to the base.
+- **The release index** (`index.json`, written by `tools/release-index` from the package
+  directories; writer and reader share `crates/api`'s types): `latest` and, per package, `from`
+  (absent for a base), `to`, and its files (`manifest`, `segment`, optional `ivf_index`,
+  `ivf_rotation`, `keys`), each `{url | parts: [{url, size, sha256}], size, sha256,
+  compression?}`: size and SHA-256 of what is downloaded, before `zstd` is undone; `parts` for
+  a file split by GitHub's 2 GiB asset limit, joined in order. URLs are absolute or relative to
+  the index, and `../` steps up, so an index published as an asset of its own release names the
+  packages' assets as `../<tag>/<asset>`: one plain `releases/download` URL (not the rate-limited
+  API), and the same tree works from a mirror folder through `file://`. The writer checks every
+  file against its release manifest, refuses a key file or key delta of another version, and
+  refuses an index in which a package's version leads by no deltas to the latest; `--prune`
+  keeps the newest base, the one before it and the deltas since that one.
 - **Download** into the set's `incoming/` directory, resumable (HTTP ranges), each file checked
   against its SHA-256, then the existing install path and the usual generation flip, so a crash
   or a lost connection leaves the old data in use. Progress is reported; the app may cancel.
@@ -233,7 +246,7 @@ results through `(book.id, lineIndex)` (R8). Also `embed`, `query_tokens`, `info
 `Engine::check_for_updates` runs S2a on its own thread (poll `progress`, `cancel`, `wait`): the
 release index, resumable downloads into `incoming/` (HTTP ranges, `ureq` over rustls with ring),
 SHA-256 checks, then the existing install path. It picks the cheapest chain of packages, or the
-base, from the release index (its format is provisional until the server publishes one). A package's key file or key delta (S2) is written into `keys/v<N>.olk` before
+base, from the release index (S2a), joins split files and undoes `zstd` as it downloads. A package's key file or key delta (S2) is written into `keys/v<N>.olk` before
 the install. Search resolves hits through one seam (`resolver::resolver_for`): the key-file
 resolver (S3) over the key file of the version a generation is for, else the engine's
 `NoResolver`.
@@ -265,6 +278,7 @@ computation, the semantic modules, and copy the three borrowed helpers into it.
 | `tools/build-plan` | the server's vector plan from `seforim.db` through the recipe (S1), and the key file (S2) |
 | `crates/line-keys` | the key file: format, writer, reader, publishing, the key delta and its applier, resolver (S2, S3) |
 | `tools/key-delta` | the server's key file chores (digests, subsets, merges, publish, the key file or key delta into a package, delta, apply) and a resolve check over a vector set |
+| `tools/release-index` | the release index (S2a) from the package directories: hashed, checked, pruned |
 | `tools/host-sim` | the stand-in host that reads `seforim.db` for the tools and spikes |
 | `spikes/recipe_identity` | every window of the library through the recipe; `compare.py` against the old plan |
 | `spikes/recipe_closure` | the identifier closure of the old code from given roots |
