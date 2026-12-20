@@ -42,7 +42,9 @@ struct Rec {
 
 fn read_records(path: &str) -> Vec<Rec> {
     let raw = std::fs::read(path).unwrap();
-    raw.chunks_exact(45)
+    raw.as_chunks::<45>()
+        .0
+        .iter()
         .map(|r| Rec {
             key: u64::from_be_bytes(r[13..21].try_into().unwrap()),
             book: u32::from_le_bytes(r[0..4].try_into().unwrap()),
@@ -302,13 +304,17 @@ fn probe(variant: &str, dir: &str) {
     let dir = std::path::Path::new(dir);
     let probes: Vec<u64> = std::fs::read(dir.join("probes.bin"))
         .unwrap()
-        .chunks_exact(8)
-        .map(|c| u64::from_le_bytes(c.try_into().unwrap()))
+        .as_chunks::<8>()
+        .0
+        .iter()
+        .map(|c| u64::from_le_bytes(*c))
         .collect();
     let (present, absent) = probes.split_at(100_000);
     let table: Vec<(u32, u32)> = std::fs::read(dir.join("books.bin"))
         .unwrap()
-        .chunks_exact(8)
+        .as_chunks::<8>()
+        .0
+        .iter()
         .map(|c| {
             (
                 u32::from_le_bytes(c[..4].try_into().unwrap()),

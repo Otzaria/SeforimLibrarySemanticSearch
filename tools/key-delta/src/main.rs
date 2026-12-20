@@ -257,8 +257,10 @@ fn resolve(args: &[String]) -> Result<()> {
     let dim = set.codec().dim();
     let raw = std::fs::read(need("--queries")?).map_err(|e| e.to_string())?;
     let q: Vec<f32> = raw
-        .chunks_exact(4)
-        .map(|c| f32::from_le_bytes(c.try_into().expect("4")))
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|c| f32::from_le_bytes(*c))
         .collect();
     let k: usize = flag(args, "--k").map_or(100, |s| s.parse().unwrap_or(100));
     let cancel = CancellationToken::new();
