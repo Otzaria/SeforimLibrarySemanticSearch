@@ -34,6 +34,37 @@ Elsewhere it is generic too: nothing past the baseline (NEON on aarch64). The pr
 OpenMP runtime the target links), the headers, `FAISS_VERSION`, and `TARGET`, the triple
 it was built for.
 
+## Prebuilt prefixes
+
+`.github/workflows/faiss-prebuilt.yml` runs this script for every target below and
+publishes the prefixes as a prerelease (never the repository's latest release) tagged
+`faiss-<FAISS tag>-<first 12 hex of this script's SHA-256>`, so each version of the script
+has one release. It builds on `workflow_dispatch` and on a push to `main` that changes
+this directory, and skips a version already published. Before publishing it tests the
+crate against each prefix where the runner can run it (macOS, Linux, Windows) and links
+the test binaries elsewhere. The Linux prefixes are built in Debian bookworm, so the
+binary that links them must be built on glibc 2.36 or newer.
+
+A release holds `faiss-<target>.tar.zst` (`.tar.gz` where the runner has no zstd), each
+a single directory `faiss-<target>/` that is the prefix itself, plus `SHA256SUMS` and
+`manifest.json` (FAISS tag and commit, the script's SHA-256, the source commit, the
+targets). An app build uses one without compiling FAISS:
+
+```sh
+tag=faiss-v1.16.1-<hash>   # the release for the script version it builds against
+target=aarch64-linux-android
+base=https://github.com/Otzaria/SeforimLibrarySemanticSearch/releases/download/$tag
+curl -fsSLO "$base/faiss-$target.tar.zst" -O "$base/SHA256SUMS"
+grep " faiss-$target.tar.zst\$" SHA256SUMS | sha256sum -c -   # macOS: shasum -a 256 -c -
+mkdir -p faiss && zstd -dc "faiss-$target.tar.zst" | tar -xf - -C faiss
+export OTZARIA_FAISS_DIR="$PWD/faiss/faiss-$target"
+cargo build --target "$target" --features faiss-ivf
+```
+
+Take the tag from the `build_faiss.sh` of the engine revision the app builds
+(`faiss-v1.16.1-$(sha256sum build_faiss.sh | cut -c1-12)`), so the prefix matches that
+revision's link recipe. `build.rs` refuses a prefix whose `TARGET` is another target's.
+
 ## Targets
 
 The precompiled-binaries matrix of the plugin that ships the crate, plus where each was

@@ -1,0 +1,241 @@
+# The static FAISS prefixes that build_faiss.sh installs, one per target the engine ships
+# on, built and checked here and published as a prerelease whose tag names the script's
+# version: faiss-<FAISS tag>-<first 12 hex of the script's SHA-256>. App builds download
+# them instead of compiling FAISS; see crates/engine/tools/faiss/README.md.
+name: FAISS prebuilt
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main, sep-faiss]
+    paths:
+      - crates/engine/tools/faiss/**
+      - .github/workflows/faiss-prebuilt.yml
+
+permissions:
+  contents: read
+
+concurrency:
+  group: faiss-prebuilt-${{ github.ref }}
+
+env:
+  CARGO_TERM_COLOR: always
+  SCRIPT: crates/engine/tools/faiss/build_faiss.sh
+
+jobs:
+  plan:
+    name: Plan
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.plan.outputs.tag }}
+      faiss-tag: ${{ steps.plan.outputs.faiss-tag }}
+      faiss-commit: ${{ steps.plan.outputs.faiss-commit }}
+      script-sha256: ${{ steps.plan.outputs.script-sha256 }}
+      published: ${{ steps.plan.outputs.published }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          faiss_tag="$(sed -n 's/^FAISS_TAG=//p' "$SCRIPT")"
+          faiss_commit="$(sed -n 's/^FAISS_SHA=//p' "$SCRIPT")"
+          hash="$(sha256sum "$SCRIPT" | cut -d' ' -f1)"
+          tag="faiss-$faiss_tag-${hash:0:12}"
+          # SHA256SUMS is uploaded last, so a release that has it is complete.
+          published=false
+          assets="$(gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name' 2>/dev/null || true)"
+          if grep -qx SHA256SUMS <<<"$assets"; then published=true; fi
+          {
+            echo "tag=$tag"
+            echo "faiss-tag=$faiss_tag"
+            echo "faiss-commit=$faiss_commit"
+            echo "script-sha256=$hash"
+            echo "published=$published"
+          } >> "$GITHUB_OUTPUT"
+          echo "$tag: published=$published" >> "$GITHUB_STEP_SUMMARY"
+
+  build:
+    name: ${{ matrix.target }}
+    needs: plan
+    if: needs.plan.outputs.published != 'true'
+    runs-on: ${{ matrix.os }}
+    container: ${{ matrix.container }}
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        # The plugin's precompiled-binaries matrix. `run`: the runner can run the tests.
+        include:
+          - { os: macos-latest, target: aarch64-apple-darwin, run: true }
+          - { os: macos-latest, target: x86_64-apple-darwin, run: true } # under Rosetta
+          - { os: macos-latest, target: aarch64-apple-ios }
+          - { os: macos-latest, target: aarch64-apple-ios-sim }
+          - { os: macos-latest, target: x86_64-apple-ios }
+          - { os: ubuntu-latest, target: aarch64-linux-android }
+          - { os: ubuntu-latest, target: armv7-linux-androideabi }
+          - { os: ubuntu-latest, target: x86_64-linux-android }
+          # Debian bookworm, as the plugin builds its Linux binary: its glibc and newer.
+          - { os: ubuntu-24.04, container: "debian:bookworm", target: x86_64-unknown-linux-gnu, run: true }
+          - { os: ubuntu-24.04-arm, container: "debian:bookworm", target: aarch64-unknown-linux-gnu, run: true }
+          - { os: windows-2022, target: x86_64-pc-windows-msvc, run: true }
+          - { os: windows-11-arm, target: aarch64-pc-windows-msvc, run: true }
+    defaults:
+      run:
+        shell: bash
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "12.0"
+      IPHONEOS_DEPLOYMENT_TARGET: "15.0"
+      ANDROID_API: "24"
+      # Not `TARGET`: OpenBLAS's make reads that as a CPU name.
+      RUST_TARGET: ${{ matrix.target }}
+    steps:
+      - name: Install the container's build tools
+        if: matrix.container
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends build-essential ca-certificates cmake curl git zstd
+          git config --global --add safe.directory '*'
+
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4 # stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
+        with:
+          key: faiss-prebuilt-${{ matrix.target }}
+
+      - name: Locate the prefix and the toolchain
+        run: |
+          tmp="$RUNNER_TEMP"
+          if command -v cygpath >/dev/null; then tmp="$(cygpath -u "$tmp")"; fi
+          {
+            echo "FAISS_TMP=$tmp"
+            echo "FAISS_PREFIX=$tmp/faiss-$RUST_TARGET"
+            echo "FAISS_WORK=$tmp/faiss-work"
+            echo "OTZARIA_FAISS_DIR=$RUNNER_TEMP/faiss-$RUST_TARGET"
+          } >> "$GITHUB_ENV"
+          case "$RUST_TARGET" in
+            *-android*)
+              ndk="$ANDROID_NDK_LATEST_HOME"
+              echo "ANDROID_NDK_HOME=$ndk" >> "$GITHUB_ENV"
+              bin="$ndk/toolchains/llvm/prebuilt/linux-x86_64/bin"
+              clang="${RUST_TARGET/armv7-/armv7a-}$ANDROID_API-clang"
+              upper="$(echo "$RUST_TARGET" | tr 'a-z-' 'A-Z_')"
+              lower="${RUST_TARGET//-/_}"
+              {
+                echo "CARGO_TARGET_${upper}_LINKER=$bin/$clang"
+                echo "CC_${lower}=$bin/$clang"
+                echo "CXX_${lower}=$bin/$clang++"
+                echo "AR_${lower}=$bin/llvm-ar"
+              } >> "$GITHUB_ENV"
+              ;;
+          esac
+
+      # Not ci.yml's key: its Linux prefix is built on the runner, not in bookworm.
+      - name: Restore the FAISS prefix
+        id: faiss-cache
+        uses: actions/cache/restore@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        with:
+          path: ${{ runner.temp }}/faiss-${{ matrix.target }}
+          key: faiss-prebuilt-${{ matrix.target }}-${{ hashFiles('crates/engine/tools/faiss/build_faiss.sh') }}
+
+      - name: Build FAISS
+        if: steps.faiss-cache.outputs.cache-hit != 'true'
+        run: |
+          "$SCRIPT" --target "$RUST_TARGET" --prefix "$FAISS_PREFIX" --work "$FAISS_WORK"
+          echo "FAISS built in $((SECONDS / 60)) min $((SECONDS % 60)) s" >> "$GITHUB_STEP_SUMMARY"
+
+      # Saved before the checks, so a failing check does not cost the build.
+      - name: Save the FAISS prefix
+        if: steps.faiss-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        with:
+          path: ${{ runner.temp }}/faiss-${{ matrix.target }}
+          key: ${{ steps.faiss-cache.outputs.cache-primary-key }}
+
+      - name: Test the engine against the prefix
+        if: matrix.run
+        run: cargo test --locked -p otzaria-semantic-search --features faiss-ivf --target "$RUST_TARGET" --lib --tests
+
+      # No device here: linking the test binaries proves the prefix and build.rs's recipe.
+      - name: Link the engine's tests against the prefix
+        if: ${{ !matrix.run }}
+        run: cargo test --locked -p otzaria-semantic-search --features faiss-ivf --target "$RUST_TARGET" --lib --tests --no-run
+
+      - name: Pack the prefix
+        run: |
+          dist="$FAISS_TMP/dist"
+          mkdir -p "$dist"
+          name="faiss-$RUST_TARGET"
+          if command -v zstd >/dev/null; then
+            archive="$name.tar.zst"
+            tar -C "$FAISS_TMP" -cf - "$name" | zstd -19 -T0 -q -o "$dist/$archive"
+          else
+            archive="$name.tar.gz"
+            tar -C "$FAISS_TMP" -czf "$dist/$archive" "$name"
+          fi
+          cd "$dist"
+          if command -v sha256sum >/dev/null; then sha256sum "$archive"; else shasum -a 256 "$archive"; fi > "$archive.sha256"
+          cat "$archive.sha256"
+          ls -l "$archive"
+          echo "$archive: $(du -h "$archive" | cut -f1)" >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: faiss-${{ matrix.target }}
+          path: ${{ runner.temp }}/dist/
+          compression-level: 0
+          retention-days: 7
+          if-no-files-found: error
+
+  publish:
+    name: Publish
+    needs: [plan, build]
+    if: needs.plan.outputs.published != 'true' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/sep-faiss')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ needs.plan.outputs.tag }}
+      FAISS_TAG: ${{ needs.plan.outputs.faiss-tag }}
+      FAISS_COMMIT: ${{ needs.plan.outputs.faiss-commit }}
+      SCRIPT_SHA256: ${{ needs.plan.outputs.script-sha256 }}
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: faiss-*
+          path: dist
+          merge-multiple: true
+
+      - name: Write SHA256SUMS and the manifest
+        working-directory: dist
+        run: |
+          sha256sum -c ./*.sha256
+          cat ./*.sha256 | sort -k2 > SHA256SUMS
+          rm ./*.sha256
+          jq -n --arg tag "$TAG" --arg faiss "$FAISS_TAG" --arg commit "$FAISS_COMMIT" \
+            --arg script "$SCRIPT_SHA256" --arg source "$GITHUB_SHA" --rawfile sums SHA256SUMS '{
+              tag: $tag, faiss: $faiss, faiss_commit: $commit,
+              script: "crates/engine/tools/faiss/build_faiss.sh", script_sha256: $script,
+              source_commit: $source,
+              targets: [$sums | split("\n")[] | select(. != "") | split("  ") |
+                {target: (.[1] | sub("^faiss-"; "") | sub("\\.tar\\.(zst|gz)$"; "")), file: .[1], sha256: .[0]}]
+            }' > manifest.json
+          cat SHA256SUMS manifest.json
+          test "$(jq '.targets | length' manifest.json)" -eq 12
+
+      - name: Create or update the release
+        working-directory: dist
+        run: |
+          if ! gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+              --title "FAISS $FAISS_TAG static prefixes (${TAG##*-})" --prerelease --latest=false \
+              --notes "Static FAISS $FAISS_TAG prefixes built by build_faiss.sh (SHA-256 $SCRIPT_SHA256), one per target. Verify against SHA256SUMS, extract, and point OTZARIA_FAISS_DIR at the extracted faiss-<target> directory; see crates/engine/tools/faiss/README.md."
+          fi
+          gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" --clobber faiss-*.tar.* manifest.json
+          gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" --clobber SHA256SUMS
+          echo "https://github.com/$GITHUB_REPOSITORY/releases/tag/$TAG" >> "$GITHUB_STEP_SUMMARY"
