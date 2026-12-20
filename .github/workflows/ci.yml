@@ -21,6 +21,10 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest, macos-latest]
+        include:
+          # The measurement spikes read peak RSS with getrusage, which Windows lacks.
+          - os: windows-latest
+            exclude: --exclude recipe-identity --exclude keymap-spike
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4 # stable
@@ -30,10 +34,10 @@ jobs:
       - name: Format
         run: cargo fmt --all --check
       - name: Clippy (default features)
-        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+        run: cargo clippy --locked --workspace ${{ matrix.exclude }} --all-targets -- -D warnings
       # `--lib --tests`: the engine's benches set `test = false`; --all-targets would run them.
       - name: Test (default features)
-        run: cargo test --locked --workspace --lib --tests
+        run: cargo test --locked --workspace ${{ matrix.exclude }} --lib --tests
       - name: Clippy (mock embedding)
         run: cargo clippy --locked -p otzaria-semantic-search -p seforim-semantic --all-targets --features mock-embedding -- -D warnings
       - name: Test (mock embedding)
