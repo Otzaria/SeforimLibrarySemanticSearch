@@ -30,26 +30,26 @@ Created by pcinfogmach for use with the Otzaria and Kitvei HaKodesh programs.
 
 ## Roadmap
 
-- [x] Separate the semantic engine from the Tantivy engine, in its own repository
-- [x] Server plan built from the library through the text recipe, without the lexical index (identical to the old plan)
-- [x] Key file, built on the server, with small per-version deltas
-- [x] Rust API: search, book filters, similar lines, highlights, updates, compaction, verification
-- [x] Release index tool, and updates by library version (cheapest chain of deltas or a full base)
-- [x] Highlights calibrated on labelled Hebrew data, and 5× faster
-- [x] CI on Linux, Windows and macOS, with the FAISS IVF tests
-- [x] Prebuilt FAISS for every target, published as a release
-- [x] End-to-end test with the real model and vector set
-- [ ] Vector build in SeforimLibrary running from this repository, with IVF, key file, key delta and release index: dry run end to end
-- [ ] IVF ids as text keys, with no `.oxv` on the device
-- [ ] The engine downloads the embedding model that matches its index
-- [ ] Switching to a new model family: new model and full new base, swapped in together
-- [ ] Retrain in the vector build
-- [ ] Instant highlights for the visible window on weak devices
-- [ ] The engine ships its own ONNX runtime (reduced official build or an existing Rust runner, by measurement)
-- [ ] Publish test to a prerelease, installed end to end through the engine's update check
-- [ ] Built-in default index URLs per model family (overridable for a mirror); until then the host passes the URL
-- [ ] Plug the engine into Otzaria, including merging with word-search results
-- [ ] Optional reranker — assessed and set aside for now: too slow on devices ([notes](docs/RERANKER.md))
+- ✅ Separate the semantic engine from the Tantivy engine, in its own repository
+- ✅ Server plan built from the library through the text recipe, without the lexical index (identical to the old plan)
+- ✅ Key file, built on the server, with small per-version deltas
+- ✅ Rust API: search, book filters, similar lines, highlights, updates, compaction, verification
+- ✅ Release index tool, and updates by library version (cheapest chain of deltas or a full base)
+- ✅ Highlights calibrated on labelled Hebrew data, and 5× faster
+- ✅ CI on Linux, Windows and macOS, with the FAISS IVF tests
+- ✅ Prebuilt FAISS for every target, published as a release
+- ✅ End-to-end test with the real model and vector set
+- ⬜ Vector build in SeforimLibrary running from this repository, with IVF, key file, key delta and release index: dry run end to end
+- ⬜ IVF ids as text keys, with no `.oxv` on the device
+- ⬜ The engine downloads the embedding model that matches its index
+- ⬜ Switching to a new model family: new model and full new base, swapped in together
+- ⬜ Retrain in the vector build
+- ⬜ Instant highlights for the visible window on weak devices
+- ⬜ The engine ships its own ONNX runtime (reduced official build or an existing Rust runner, by measurement)
+- ⬜ Publish test to a prerelease, installed end to end through the engine's update check
+- ⬜ Built-in default index URLs per model family (overridable for a mirror); until then the host passes the URL
+- ⬜ Plug the engine into Otzaria, including merging with word-search results
+- ⬜ Optional reranker — assessed and set aside for now: too slow on devices ([notes](docs/RERANKER.md))
 
 - Requirements (binding): [docs/REQUIREMENTS.md](docs/REQUIREMENTS.md)
 - Design: [docs/DESIGN.md](docs/DESIGN.md)
