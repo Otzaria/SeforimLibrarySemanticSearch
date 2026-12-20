@@ -7,8 +7,10 @@ it does on the others.
 1. **A simple, tried-and-tested library.** FAISS's built-in features only: no custom
    rebalancing, no from-scratch index or search code. A small patch to the library only
    when truly needed.
-2. **Small incremental updates only.** Devices download small deltas (and the small
-   retrain update); they never download the whole index again.
+2. **Small incremental updates only.** With the same model, a new library version reaches
+   devices as small deltas (and the small retrain update), for every model family. A full
+   set is downloaded only when nothing is installed, when the model changes, or when no
+   usable chain of deltas exists.
 3. **No degradation over time.** Precision holds across deltas, deletes and drift; list
    imbalance is fixed by the server's retrain update, not left to grow.
 4. **About today's SQ8 size, with high precision.** Small clipping of the value ranges is
