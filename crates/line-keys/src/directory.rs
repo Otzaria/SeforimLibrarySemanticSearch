@@ -120,11 +120,8 @@ fn for_each_id(layout: &IvfLayout, mut f: impl FnMut(u32, u64)) -> Result<(), Er
             let take = (range.end - at).min(buffer.len());
             file.seek(SeekFrom::Start(at as u64))?;
             file.read_exact(&mut buffer[..take])?;
-            for chunk in buffer[..take].chunks_exact(8) {
-                f(
-                    position,
-                    u64::from_le_bytes(chunk.try_into().expect("8 bytes")),
-                );
+            for chunk in buffer[..take].as_chunks::<8>().0 {
+                f(position, u64::from_le_bytes(*chunk));
                 position += 1;
             }
             at += take;
@@ -263,8 +260,8 @@ pub fn build(
             block.resize(8 * entry.windows as usize, 0);
             key_file.seek(SeekFrom::Start(entry.offset))?;
             key_file.read_exact(&mut block)?;
-            for (j, chunk) in block.chunks_exact(8).enumerate() {
-                let key = u64::from_le_bytes(chunk.try_into().expect("8 bytes"));
+            for (j, chunk) in block.as_chunks::<8>().0.iter().enumerate() {
+                let key = u64::from_le_bytes(*chunk);
                 if group_of(key) == group {
                     wins.push((key, base + j as u32));
                 }
@@ -712,8 +709,8 @@ impl KeyDirectory {
             while (ordinal as usize) < self.windows {
                 let n = (self.windows - ordinal as usize).min(buffer.len() / 4);
                 file.read_exact(&mut buffer[..4 * n]).ok()?;
-                for chunk in buffer[..4 * n].chunks_exact(4) {
-                    let code = u32::from_le_bytes(chunk.try_into().expect("4 bytes"));
+                for chunk in buffer[..4 * n].as_chunks::<4>().0 {
+                    let code = u32::from_le_bytes(*chunk);
                     take(&mut first, ordinal, code);
                     ordinal += 1;
                 }
