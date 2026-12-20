@@ -48,9 +48,16 @@ pub fn key_file_for(vectors_dir: &Path, generation: u64) -> crate::Result<Option
     if !path.exists() {
         return Ok(None);
     }
-    KeyFile::open(&path)
-        .map(|file| Some(Arc::new(file)))
-        .map_err(|e| crate::Error::Invalid(format!("{}: {e}", path.display())))
+    let file = KeyFile::open(&path)
+        .map_err(|e| crate::Error::Invalid(format!("{}: {e}", path.display())))?;
+    if file.library_version() != version {
+        return Err(crate::Error::Invalid(format!(
+            "{} holds library version {}, not {version}",
+            path.display(),
+            file.library_version()
+        )));
+    }
+    Ok(Some(Arc::new(file)))
 }
 
 /// The resolver searches of `generation` of the set at `vectors_dir` use. It reads only the
@@ -208,6 +215,27 @@ mod tests {
             (lines[0].file_path.as_str(), lines[0].segment),
             ("id:12", 2)
         );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_key_file_for_another_version_is_refused() {
+        let dir =
+            std::env::temp_dir().join(format!("api-resolver-misplaced-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("gen-000003")).unwrap();
+        std::fs::create_dir_all(keys_dir(&dir)).unwrap();
+        std::fs::write(
+            dir.join("gen-000003/set.json"),
+            r#"{"generation": 3, "library_version": 43}"#,
+        )
+        .unwrap();
+        let mut w = line_keys::KeyFileWriter::create(&key_file_path(&dir, 43), 44).unwrap();
+        w.add_book(12, 44, &[1], &[7], &[0]).unwrap();
+        w.finish().unwrap();
+
+        assert!(key_file_for(&dir, 3).is_err());
+        assert!(resolver_for(&dir, 3).is_err());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }
