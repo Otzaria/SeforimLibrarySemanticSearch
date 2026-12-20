@@ -304,11 +304,20 @@ kept from the old code (`otzaria-semantic-search`, branch `ivf-nonresidual`) and
     transaction swaps the files.
 - **Practice.** External merge or distribution sort, the textbook bounded-memory
   reorganisation; FAISS k-means.
-- **Evidence.** The old implementation peaked at about 150 MB RSS installing the real
-  library's retrain (R9).
+- **Evidence.** Today's retrain install (old code at `c4701f9`, the real library's release,
+  cold cache) **does not meet R9**:
+  - peak VmHWM 3.7 GB on the weak laptop (WSL cgroup `MemoryMax=4G`, 2 CPUs; it hit the cap
+    and was reclaimed 49k times);
+  - 2.8 GB on the Android arm64 emulator (4 GB, 2 cores).
+
+  Two anonymous buffers of about 1.2 GB each, plus about 2–3 GB of index pages mapped
+  resident, make up the peak. The bounded-memory rewrite (external sort in a fixed budget)
+  is still being built on `ivf-nonresidual`: its memory is **pending measurement**.
 - **From the old code.** The algorithm and thresholds (`tools/ivf/retrain_ivf.py`,
-  `install_ivf_retrain`), re-targeted from `oxv` slots to FAISS inverted lists. Kept because
-  it is measured and meets R9. An alternative needs no download of assignments: the device
+  `install_ivf_retrain`), re-targeted from `oxv` slots to FAISS inverted lists. The
+  server side and the thresholds are kept because they are measured. The device side is kept
+  as an algorithm (external sort in a fixed budget), the textbook way to meet R9; whether
+  it does is pending the rewrite's measurement. An alternative needs no download of assignments: the device
   decodes its own codes and assigns them to the new centroids. It was rejected for now:
   about 12M × 4096 × 256 multiply-adds is too heavy for weak devices.
 
@@ -346,7 +355,7 @@ kept from the old code (`otzaria-semantic-search`, branch `ivf-nonresidual`) and
 | FAISS build script for every target | yes, as-is | upstream FAISS unchanged; already proven on the five platforms (R6) |
 | Deltas encoded on the base quantizer | yes, as a principle | codes equal the base's own; now through `sa_encode` / `add_sa_codes` |
 | Merge by code copy | yes, as a principle | now FAISS `merge_from` / `merge_from_multiple`; no custom compaction |
-| Bounded-memory retrain (server k-means, device external sort) | yes, algorithm and thresholds | measured about 150 MB peak (R9); re-targeted to FAISS lists |
+| Bounded-memory retrain (server k-means, device external sort) | yes, algorithm and thresholds | today's install peaks at 3.7 GB (weak laptop) / 2.8 GB (Android emulator), over R9; the bounded rewrite is pending measurement; re-targeted to FAISS lists |
 | IVF install | no | replaced by immutable segments plus a SQLite commit (D7) |
 | `oxv` segments, slot keys, hints, extras, foreign, occurrences, `rot192-i8i4` | no | FAISS files hold codes and ids (D2) |
 | Tantivy coupling (`chunkKey` column, resolver, line-text normalizer) | no | R8 |
