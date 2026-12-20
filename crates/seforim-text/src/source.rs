@@ -34,6 +34,31 @@ pub(crate) struct BookLines {
     pub heading: Vec<bool>,
     /// For each line, the 0-based position of its row in `(lineIndex, id)` order.
     pub row_of_line: Vec<u32>,
+    /// FNV-1a of the book's joined text, as the old index's `textHash` (never 0).
+    pub text_hash: u64,
+}
+
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
+
+/// The text's FNV-1a whole, and without its first [`BOM`]-length bytes: plugin
+/// `indexing_buffers.rs` `TextBuffer` in fingerprint mode.
+struct TextHash {
+    whole: u64,
+    past_bom: u64,
+    len: usize,
+}
+
+impl TextHash {
+    fn feed(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.whole = (self.whole ^ u64::from(b)).wrapping_mul(FNV_PRIME);
+            if self.len >= BOM.len() {
+                self.past_bom = (self.past_bom ^ u64::from(b)).wrapping_mul(FNV_PRIME);
+            }
+            self.len += 1;
+        }
+    }
 }
 
 /// The book's lines, read row by row, or `None` when it has no rows or its text is empty
@@ -77,6 +102,12 @@ pub(crate) fn book_lines<R: AsRef<[u8]>>(
         lines: Vec::new(),
         heading: Vec::new(),
         row_of_line: Vec::new(),
+        text_hash: 0,
+    };
+    let mut hash = TextHash {
+        whole: FNV_OFFSET,
+        past_bom: FNV_OFFSET,
+        len: 0,
     };
     // The first line is mapped last: a BOM at the start of the book is dropped only when
     // some later row turns out to hold `data:` (the app then decodes the book as one string).
@@ -118,6 +149,10 @@ pub(crate) fn book_lines<R: AsRef<[u8]>>(
         }
         first_row_bom |= row_index == 0 && bytes.starts_with(BOM);
         let prepared = prepare_row(&bytes);
+        if row_index > 0 {
+            hash.feed(b"\n");
+        }
+        hash.feed(prepared.as_bytes());
         for line in prepared.split('\n') {
             if first_line.is_none() && out.lines.is_empty() {
                 first_line = Some(line.to_owned());
@@ -134,9 +169,11 @@ pub(crate) fn book_lines<R: AsRef<[u8]>>(
         return Ok(None);
     }
     let mut first = first_line.expect("a row gives a line");
-    if first_row_bom && has_data_uri {
+    let skip_bom = first_row_bom && has_data_uri;
+    if skip_bom {
         first.drain(..BOM.len());
     }
+    out.text_hash = if skip_bom { hash.past_bom } else { hash.whole }.max(1);
     if out.lines.len() == 1 && first.is_empty() {
         return Ok(None);
     }

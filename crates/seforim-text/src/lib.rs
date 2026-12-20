@@ -22,8 +22,18 @@ pub struct Window {
     /// The 0-based row (in `(lineIndex, id)` order) the line came from.
     pub row: u32,
     pub window: u8,
+    /// A first window that takes its neighbours' context (the plan's `short` record).
+    pub short: bool,
     /// The exact string given to the model.
     pub text: String,
+}
+
+/// What the old index recorded of a book that has text.
+pub struct Book {
+    /// Its lines: the old index's documents.
+    pub lines: u32,
+    /// The old index's `textHash`: FNV-1a of the book's joined text, never 0.
+    pub text_hash: u64,
 }
 
 /// Calls `f` with every window of one book, in line and window order (nothing for a book
@@ -34,11 +44,21 @@ pub struct Window {
 pub fn for_each_window<R: AsRef<[u8]>>(
     rows: impl IntoIterator<Item = R>,
     notes: impl IntoIterator<Item = Note>,
-    mut f: impl FnMut(Window),
+    f: impl FnMut(Window),
 ) -> Result<(), Error> {
+    book_windows(rows, notes, f).map(|_| ())
+}
+
+/// [`for_each_window`], returning the [`Book`], or `None` for a book with no text (which
+/// the old index did not hold).
+pub fn book_windows<R: AsRef<[u8]>>(
+    rows: impl IntoIterator<Item = R>,
+    notes: impl IntoIterator<Item = Note>,
+    mut f: impl FnMut(Window),
+) -> Result<Option<Book>, Error> {
     let Some(book) = source::book_lines(rows, notes, normalize::normalize_text_for_indexing)?
     else {
-        return Ok(());
+        return Ok(None);
     };
     let mut section = 0u32;
     let sections: Vec<u32> = book
@@ -59,16 +79,21 @@ pub fn for_each_window<R: AsRef<[u8]>>(
         })
         .collect();
     for i in 0..lines.len() {
+        let short = chunker::borrows_context(lines[i].text);
         for (window, text) in chunker::windows(&lines, i) {
             f(Window {
                 ordinal: i as u32,
                 row: book.row_of_line[i],
                 window,
+                short: short && window == 0,
                 text,
             });
         }
     }
-    Ok(())
+    Ok(Some(Book {
+        lines: lines.len() as u32,
+        text_hash: book.text_hash,
+    }))
 }
 
 /// The key of an embedded text: the first 8 bytes of its SHA-256 (the published sets' key),

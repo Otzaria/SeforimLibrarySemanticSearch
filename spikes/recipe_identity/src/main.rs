@@ -1,11 +1,10 @@
-//! Every window of a seforim.db through `seforim-text`, read by a stand-in host (`host.rs`),
+//! Every window of a seforim.db through `seforim-text`, read by the stand-in host (`tools/host-sim`),
 //! timed, written as records `{book u32, ordinal u32, window u8, row u32, sha256 [32]}`
 //! (45 bytes) sorted by (book, ordinal, window), for `compare.py` to hold against the old build's plan.
 //!
 //! usage: recipe-identity <seforim.db> [--out records.bin] [--threads N]
 
-mod host;
-
+use host_sim as host;
 use rayon::prelude::*;
 use std::cell::RefCell;
 use std::io::Write;

@@ -1,10 +1,11 @@
-//! Plays the host: reads `seforim.db` as the app does to show text (row order, the zstd
-//! dictionaries, `line_note`) and passes the decoded rows and notes to `seforim-text`. The
-//! reading half of otzaria_search_engine `rust/src/line_source.rs` (7.6.2).
+//! A stand-in host for the tools and spikes: reads `seforim.db` as the app does to show
+//! text (row order, the zstd dictionaries, `line_note`) and passes the decoded rows and
+//! notes to `seforim-text`. The reading half of otzaria_search_engine
+//! `rust/src/line_source.rs` (7.6.2).
 
 use rusqlite::types::ValueRef;
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
-use seforim_text::{Note, Window};
+use seforim_text::{Book, Note, Window};
 use std::collections::HashMap;
 
 /// A row larger than this is refused, as the old reader refuses it.
@@ -83,8 +84,13 @@ impl Library {
         Ok(ids)
     }
 
-    /// The book's windows: its notes read whole, its rows streamed into the engine.
-    pub fn for_each_window(&mut self, book_id: i64, f: impl FnMut(Window)) -> Result<(), Error> {
+    /// The book's windows: its notes read whole, its rows streamed into the recipe. `None`
+    /// for a book with no text.
+    pub fn for_each_window(
+        &mut self,
+        book_id: i64,
+        f: impl FnMut(Window),
+    ) -> Result<Option<Book>, Error> {
         let notes = self.notes(book_id)?;
         let sql = if self.split {
             "SELECT lc.content FROM line l LEFT JOIN line_content lc ON lc.id = l.id \
@@ -115,7 +121,7 @@ impl Library {
             };
             bytes.map_err(|e| failed = Some(e)).ok()
         });
-        let windows = seforim_text::for_each_window(rows, notes, f);
+        let windows = seforim_text::book_windows(rows, notes, f);
         if let Some(e) = failed {
             return Err(e);
         }

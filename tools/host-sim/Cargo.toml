@@ -1,0 +1,11 @@
+[package]
+name = "host-sim"
+version = "0.0.0"
+edition = "2021"
+publish = false
+description = "A stand-in host: reads seforim.db and passes its decoded rows and notes to seforim-text."
+
+[dependencies]
+seforim-text = { path = "../../crates/seforim-text" }
+rusqlite = { version = "0.37", features = ["bundled"] }
+zstd = { version = "0.13", default-features = false }

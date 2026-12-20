@@ -90,6 +90,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "build-plan"
+version = "0.0.0"
+dependencies = [
+ "host-sim",
+ "otzaria-semantic-search",
+ "rayon",
+ "seforim-text",
+ "serde_json",
+]
+
+[[package]]
 name = "castaway"
 version = "0.2.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -377,6 +388,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7382cf6263419f2d8df38c55d7da83da5c18aef87fc7a7fc1fb1e344edfe14c1"
 dependencies = [
  "hashbrown",
+]
+
+[[package]]
+name = "host-sim"
+version = "0.0.0"
+dependencies = [
+ "rusqlite",
+ "seforim-text",
+ "zstd",
 ]
 
 [[package]]
@@ -772,11 +792,10 @@ dependencies = [
 name = "recipe-identity"
 version = "0.0.0"
 dependencies = [
+ "host-sim",
  "libc",
  "rayon",
- "rusqlite",
  "seforim-text",
- "zstd",
 ]
 
 [[package]]

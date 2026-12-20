@@ -49,6 +49,12 @@ pub fn windows(lines: &[Line<'_>], i: usize) -> Vec<(u8, String)> {
     out
 }
 
+/// A line too short to stand alone: its first window takes its neighbours' context.
+pub(crate) fn borrows_context(text: &str) -> bool {
+    let n = text.trim().chars().count();
+    (MIN_EMBEDDABLE..MIN_MEANINGFUL).contains(&n)
+}
+
 fn anchored_text(lines: &[Line<'_>], i: usize) -> Option<String> {
     let text = lines[i].text;
     let char_count = text.trim().chars().count();

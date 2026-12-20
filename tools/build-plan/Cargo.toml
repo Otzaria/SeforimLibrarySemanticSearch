@@ -1,0 +1,13 @@
+[package]
+name = "build-plan"
+version = "0.0.0"
+edition = "2021"
+publish = false
+description = "The plan of a vector build from seforim.db, through the kept text recipe and the engine's plan writers: no lexical index."
+
+[dependencies]
+otzaria-semantic-search = { path = "../../crates/engine" }
+seforim-text = { path = "../../crates/seforim-text" }
+host-sim = { path = "../host-sim" }
+rayon = "1.10"
+serde_json = "1.0"
