@@ -70,6 +70,17 @@ pub fn write(out: &Path) -> Fixture {
 
 /// A base release of `lines` for `version`, at `out/release-v<version>`.
 pub fn release(out: &Path, model_path: &Path, version: u32, lines: &[(u64, &str)]) -> PathBuf {
+    release_as(out, model_path, model_identity(model_path), version, lines)
+}
+
+/// [`release`], its vectors declaring the family `model`.
+pub fn release_as(
+    out: &Path,
+    model_path: &Path,
+    model: ModelIdentity,
+    version: u32,
+    lines: &[(u64, &str)],
+) -> PathBuf {
     let identity_path = out.join(format!("corpus-identity-{version}.json"));
     let identity = CorpusIdentity {
         text: TextIdentity::with_line_text_version(4),
@@ -111,7 +122,7 @@ pub fn release(out: &Path, model_path: &Path, version: u32, lines: &[(u64, &str)
         BuildRequest {
             output_path: package_dir.clone(),
             model_path: model_path.to_path_buf(),
-            model: model_identity(model_path),
+            model,
             chunking: ChunkerConfig::default(),
             created_at: "2026-12-01T00:00:00Z".to_string(),
             batch_size: 2,

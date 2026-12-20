@@ -11,6 +11,7 @@ fn package(from: Option<u32>, to: u32, size: u64, keys: bool) -> IndexPackage {
     IndexPackage {
         from,
         to,
+        identity: None,
         manifest: file(0),
         segment: file(size),
         ivf_index: None,
@@ -96,6 +97,7 @@ fn deltas_give_way_to_the_base_past_eight_steps_or_half_its_bytes() {
         format: String::new(),
         format_version: 1,
         latest: 30 + steps,
+        models: Vec::new(),
         packages: std::iter::once(package(None, 30 + steps, base, false))
             .chain((0..steps).map(|i| package(Some(30 + i), 31 + i, each, false)))
             .collect(),
@@ -165,8 +167,10 @@ mod with_packages {
     fn install(vectors: &Path, fixture: &fixture::Fixture, index: &Path) {
         let request = UpdateRequest {
             vectors_dir: vectors.to_path_buf(),
-            model_path: fixture.model_path.clone(),
+            model_path: Some(fixture.model_path.clone()),
             model_json: None,
+            precision: None,
+            catalog_url: None,
             line_text_version: None,
             index_url: url::Url::from_file_path(index).unwrap().to_string(),
         };

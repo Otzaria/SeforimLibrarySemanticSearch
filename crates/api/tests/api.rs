@@ -31,11 +31,11 @@ fn errors_name_the_problem() {
     );
 
     let update = Engine::check_for_updates(UpdateRequest {
-        vectors_dir: std::env::temp_dir().join("sem-api-no-index"),
-        model_path: "/nonexistent/model.onnx".into(),
-        model_json: None,
-        line_text_version: None,
-        index_url: "file:///nonexistent/index.json".into(),
+        model_path: Some("/nonexistent/model.onnx".into()),
+        ..UpdateRequest::new(
+            std::env::temp_dir().join("sem-api-no-index"),
+            "file:///nonexistent/index.json",
+        )
     });
     let error = update.wait().unwrap_err();
     assert!(
@@ -56,6 +56,7 @@ fn package(from: Option<u32>, to: u32, size: u64) -> IndexPackage {
     IndexPackage {
         from,
         to,
+        identity: None,
         manifest: file(0),
         segment: file(size),
         ivf_index: None,
@@ -74,6 +75,7 @@ fn the_smallest_download_that_reaches_the_latest() {
         format: String::new(),
         format_version: 1,
         latest: 44,
+        models: Vec::new(),
         packages: vec![
             package(None, 44, 1000),
             package(Some(42), 43, 30),
@@ -187,8 +189,10 @@ mod with_a_set {
     ) -> UpdateRequest {
         UpdateRequest {
             vectors_dir: vectors.to_path_buf(),
-            model_path: fixture.model_path.clone(),
+            model_path: Some(fixture.model_path.clone()),
             model_json: None,
+            precision: None,
+            catalog_url: None,
             line_text_version: None,
             index_url,
         }
