@@ -287,6 +287,9 @@ case "$family" in
     blas="$prefix/lib/libopenblas.a"
     [ -f "$blas" ] || openblas_make DYNAMIC_ARCH=1
     cmake_args+=(-DBLAS_LIBRARIES="$blas" -DLAPACK_LIBRARIES="$blas")
+    # FAISS 1.16.1's OptimalKMeans.h uses size_t without <cstddef>, which GCC 12's
+    # libstdc++ (Debian bookworm) does not bring in on its own.
+    export CXXFLAGS="-include cstddef ${CXXFLAGS:-}"
     ;;
   windows)
     blas="$prefix/lib/openblas.lib"
