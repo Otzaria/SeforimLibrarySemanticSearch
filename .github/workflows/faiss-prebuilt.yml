@@ -7,7 +7,7 @@ name: FAISS prebuilt
 on:
   workflow_dispatch:
   push:
-    branches: [main, sep-faiss]
+    branches: [main]
     paths:
       - crates/engine/tools/faiss/**
       - .github/workflows/faiss-prebuilt.yml
@@ -191,7 +191,7 @@ jobs:
   publish:
     name: Publish
     needs: [plan, build]
-    if: needs.plan.outputs.published != 'true' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/sep-faiss')
+    if: needs.plan.outputs.published != 'true' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     permissions:
       contents: write
