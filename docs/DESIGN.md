@@ -175,23 +175,24 @@ every sampled line (17,440 lines in 86 books on v42; 20,044 in 87 books on v44).
 describing the lines (id, section, facets), which today's resolve includes and the host does
 after the key file's; arrivals planning on either side.
 
-## S4. Host interface: a C ABI with C# and Dart bindings
+## S4. Host interface: a Rust API
 
-`crates/ffi`, library `seforim_semantic`, in the shape of pcinfogmach's `seforim_search_native`:
-opaque handles, UTF-8 `(ptr, len)` requests, owned result buffers freed by one function, a
-thread-local last error, an ABI version, and its JSON / MessagePack switch. The host passes
-nothing per book: `sem_open` takes the set directory and the query model, and
-`sem_library_version` reports which library version the engine's data is for; the host compares it
-with its own `seforim.db` and pauses or filters results. `sem_check_for_updates` runs S2a on a
-native thread (poll `sem_update_progress`, `sem_update_cancel`, `sem_update_wait`): the release
-index, resumable downloads into `incoming/` (HTTP ranges, `ureq` over rustls), SHA-256 checks,
-then the existing install path. Its first version picks the smallest set of whole packages from a
-provisional release index; it moves to S2a's suffix layout when the server publishes it. A search takes the query
-and optional `book.id` filters and returns `(book.id, lineIndex, window, score)`; the host reads the
-text it shows and merges with its lexical results through `(book.id, lineIndex)` (R8). One call per
-capability Otzaria uses (search with paging and book filters, find similar to a line, embed, query
-token counts, updates, compaction, verification, retiring the fallback). Proved from Rust and C;
-the C# and Dart bindings wait for the user's call on how Otzaria binds it.
+`crates/api`, package `seforim-semantic`: plain Rust, one method per capability Otzaria uses, with
+typed requests and results and one error type; no C layer yet (how Otzaria binds it is the
+user's call, and a binding wraps these one-liners). The host passes nothing per book:
+`Engine::open` takes the set directory and the query model, and `Engine::library_version` reports
+which library version the engine's data is for; the host compares it with its own `seforim.db` and
+pauses or filters results. `Engine::search` takes a query, paging and optional `book.id` filters
+and returns `(book.id, lineIndex, window, score)`; `Engine::similar` does the same from a line's
+stored vector, so no text crosses. The host reads the text it shows and merges with its lexical
+results through `(book.id, lineIndex)` (R8). Also `embed`, `query_tokens`, `info`,
+`vectors_info`, `reload`, `compact`, `verify`, `retire_previous` and `debug_scan`.
+`Engine::check_for_updates` runs S2a on its own thread (poll `progress`, `cancel`, `wait`): the
+release index, resumable downloads into `incoming/` (HTTP ranges, `ureq` over rustls with ring),
+SHA-256 checks, then the existing install path. Its first version picks the smallest set of whole
+packages from a provisional release index; it moves to S2a's suffix layout when the server
+publishes it. Search resolves hits through one seam (`resolver::resolver_for`, today the engine's
+`NoResolver`) where the key-file resolver (S3) plugs in.
 
 ## S5. Kept as it is
 
@@ -199,7 +200,7 @@ the C# and Dart bindings wait for the user's call on how Otzaria binds it.
 |---|---|
 | Index: IVF4096 SQ8 non-residual beside the `oxv` segments | unchanged |
 | Set directory: generations, `CURRENT` / `PREVIOUS` flip, lock, Windows retries | unchanged; the key file is one more file per generation |
-| Release packages and deltas | unchanged; a key delta rides in the same package |
+| Install path for a new segment | unchanged; what is downloaded and how is S2a |
 | Bounded retrain install (R9): 165 MB weak laptop, 161 MB Android emulator | unchanged |
 | Query model (ONNX Runtime + tokenizer) | unchanged |
 | Engine tests: 804 / 844 / 871 passed (none / mock-embedding / faiss-ivf), as at `ef49c28` | unchanged |
@@ -211,8 +212,7 @@ computation, the semantic modules, and copy the three borrowed helpers into it.
 
 ## Decisions that need the user's call
 
-- **How Otzaria binds it:** link the crate, or the C ABI like Kitvei HaKodesh.
-- **ABI wire format:** MessagePack or JSON.
+- **How Otzaria binds it:** the user will say; the Rust API (S4) is what any binding wraps.
 
 ## Spikes and tools
 
@@ -225,7 +225,7 @@ computation, the semantic modules, and copy the three borrowed helpers into it.
 | `spikes/keymap` | key-map variants on the real windows: size, build, lookup, RSS |
 | `spikes/keys`, `spikes/key_overlap` | the withdrawn fresh recipe, kept for the record |
 | `spikes/faiss_native`, `spikes/embed_cost` | earlier measurements, outside the separation |
-| `crates/ffi` | the host interface (S4), its Rust tests and a C smoke program (`tests/c`) |
+| `crates/api` | the host interface (S4) and its tests |
 
 **Data.**
 - `seforim.db` v44, 5.09 GB, Mac;

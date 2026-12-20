@@ -1,33 +1,28 @@
 [package]
-name = "seforim-semantic-ffi"
+name = "seforim-semantic"
 version = "0.1.0"
 edition = "2021"
-description = "C ABI over the semantic engine: the native library the C# and Dart bindings load."
+description = "The semantic engine's host API: open an installed set, search, find similar lines, fetch updates."
 license-file = "../../LICENSE"
 publish = false
 
 [lib]
 name = "seforim_semantic"
-crate-type = ["cdylib", "rlib"]
 
 [features]
 default = []
 faiss-ivf = ["otzaria-semantic-search/faiss-ivf"]
 onnx-backend = ["otzaria-semantic-search/onnx-backend"]
-# Test builds only: the hash stand-in, so the smoke tests run without ONNX Runtime.
+# Test builds only: the hash stand-in, so tests run without ONNX Runtime.
 mock-embedding = ["otzaria-semantic-search/mock-embedding"]
 
 [dependencies]
 otzaria-semantic-search = { path = "../engine" }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
-rmp-serde = "1"
+thiserror = "2.0"
 sha2 = "0.10"
-# HTTP over rustls with ring: built into this library, no system TLS and no C toolchain
-# beyond ring's own assembly.
+# HTTP over rustls with ring: built in, no system TLS and no C toolchain beyond ring's own
+# assembly.
 ureq = { version = "3", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
-
-[[example]]
-name = "make_fixture"
-required-features = ["mock-embedding"]

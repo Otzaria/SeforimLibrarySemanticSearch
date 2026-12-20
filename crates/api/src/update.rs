@@ -3,7 +3,8 @@
 //! set's `incoming/` (resumable), check its SHA-256, and install it through the engine's
 //! install path. A crash or a lost connection leaves the old generation in use.
 
-use crate::engine::{install, InstallRequest};
+use crate::engine::{install, InstallFiles, LINE_TEXT_VERSION};
+use crate::error::{Error, Result};
 use otzaria_semantic_search::cancellation::CancellationToken;
 use otzaria_semantic_search::semantic::segment_set;
 use serde::{Deserialize, Serialize};
@@ -78,12 +79,30 @@ pub struct UpdateRequest {
     pub index_url: String,
 }
 
-#[derive(Debug, Clone, Default, Serialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum UpdateState {
+    #[default]
+    Running,
+    Done,
+    Failed,
+    Cancelled,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum UpdatePhase {
+    #[default]
+    Index,
+    Download,
+    Install,
+    Finished,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Progress {
-    /// `running`, `done`, `failed` or `cancelled`.
-    pub state: &'static str,
-    /// `index`, `download`, `install` or `finished`.
-    pub phase: &'static str,
+    pub state: UpdateState,
+    pub phase: UpdatePhase,
     pub current_version: Option<u32>,
     pub latest_version: Option<u32>,
     pub packages_total: usize,
@@ -174,19 +193,19 @@ fn http_get(url: &str) -> ureq::RequestBuilder<ureq::typestate::WithoutBody> {
     ureq::get(url)
 }
 
-fn fetch_small(url: &str) -> Result<Vec<u8>, String> {
+fn fetch_small(url: &str) -> Result<Vec<u8>> {
     if let Some(path) = file_path(url) {
-        return fs::read(&path).map_err(|e| format!("cannot read {}: {e}", path.display()));
+        return fs::read(&path).map_err(|e| upd(format!("cannot read {}: {e}", path.display())));
     }
     let mut response = http_get(url)
         .call()
-        .map_err(|e| format!("GET {url}: {e}"))?;
+        .map_err(|e| upd(format!("GET {url}: {e}")))?;
     response
         .body_mut()
         .with_config()
         .limit(16 << 20)
         .read_to_vec()
-        .map_err(|e| format!("GET {url}: {e}"))
+        .map_err(|e| upd(format!("GET {url}: {e}")))
 }
 
 /// Appends `url`'s bytes from `part`'s current length on (HTTP range or a seek).
@@ -195,20 +214,19 @@ fn fetch_into(
     part: &Path,
     on_bytes: &mut dyn FnMut(u64),
     cancel: &CancellationToken,
-) -> Result<(), String> {
+) -> Result<()> {
     let mut offset = fs::metadata(part).map(|m| m.len()).unwrap_or(0);
     let mut reader: Box<dyn Read> = if let Some(path) = file_path(url) {
         let mut file =
-            File::open(&path).map_err(|e| format!("cannot open {}: {e}", path.display()))?;
-        file.seek(SeekFrom::Start(offset))
-            .map_err(|e| e.to_string())?;
+            File::open(&path).map_err(|e| upd(format!("cannot open {}: {e}", path.display())))?;
+        file.seek(SeekFrom::Start(offset)).map_err(upd)?;
         Box::new(file)
     } else {
         let mut request = http_get(url);
         if offset > 0 {
             request = request.header("Range", format!("bytes={offset}-"));
         }
-        let response = request.call().map_err(|e| format!("GET {url}: {e}"))?;
+        let response = request.call().map_err(|e| upd(format!("GET {url}: {e}")))?;
         if offset > 0 && response.status() != 206 {
             offset = 0; // the server sent the whole file
         }
@@ -219,33 +237,36 @@ fn fetch_into(
         .write(true)
         .truncate(false)
         .open(part)
-        .map_err(|e| format!("cannot write {}: {e}", part.display()))?;
-    out.set_len(offset).map_err(|e| e.to_string())?;
-    out.seek(SeekFrom::Start(offset))
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| upd(format!("cannot write {}: {e}", part.display())))?;
+    out.set_len(offset).map_err(upd)?;
+    out.seek(SeekFrom::Start(offset)).map_err(upd)?;
     let mut buf = vec![0u8; 1 << 20];
     loop {
         if cancel.is_cancelled() {
-            return Err("cancelled".into());
+            return Err(Error::Cancelled);
         }
         let n = reader
             .read(&mut buf)
-            .map_err(|e| format!("reading {url}: {e}"))?;
+            .map_err(|e| upd(format!("reading {url}: {e}")))?;
         if n == 0 {
             break;
         }
-        out.write_all(&buf[..n]).map_err(|e| e.to_string())?;
+        out.write_all(&buf[..n]).map_err(upd)?;
         on_bytes(n as u64);
     }
-    out.sync_all().map_err(|e| e.to_string())
+    out.sync_all().map_err(upd)
 }
 
-fn sha256_of(path: &Path) -> Result<String, String> {
-    let mut file = File::open(path).map_err(|e| e.to_string())?;
+fn upd(e: impl std::fmt::Display) -> Error {
+    Error::Update(e.to_string())
+}
+
+fn sha256_of(path: &Path) -> Result<String> {
+    let mut file = File::open(path).map_err(upd)?;
     let mut hasher = Sha256::new();
     let mut buf = vec![0u8; 1 << 20];
     loop {
-        let n = file.read(&mut buf).map_err(|e| e.to_string())?;
+        let n = file.read(&mut buf).map_err(upd)?;
         if n == 0 {
             break;
         }
@@ -265,10 +286,10 @@ fn download(
     incoming: &Path,
     progress: &Mutex<Progress>,
     cancel: &CancellationToken,
-) -> Result<PathBuf, String> {
+) -> Result<PathBuf> {
     let sha = file.sha256.to_ascii_lowercase();
     if sha.len() != 64 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Err(format!("the index gives {} a bad SHA-256", file.url));
+        return Err(upd(format!("the index gives {} a bad SHA-256", file.url)));
     }
     let done = incoming.join(format!("dl-{sha}"));
     let part = incoming.join(format!("dl-{sha}.part"));
@@ -290,9 +311,11 @@ fn download(
     let actual = sha256_of(&part)?;
     if actual != sha {
         let _ = fs::remove_file(&part);
-        return Err(format!("{url}: SHA-256 is {actual}, the index says {sha}"));
+        return Err(upd(format!(
+            "{url}: SHA-256 is {actual}, the index says {sha}"
+        )));
     }
-    fs::rename(&part, &done).map_err(|e| e.to_string())?;
+    fs::rename(&part, &done).map_err(upd)?;
     Ok(done)
 }
 
@@ -302,26 +325,28 @@ pub fn check_for_updates(
     request: &UpdateRequest,
     progress: &Mutex<Progress>,
     cancel: &CancellationToken,
-) -> Result<UpdateOutcome, String> {
+) -> Result<UpdateOutcome> {
     let set =
         |f: &dyn Fn(&mut Progress)| f(&mut progress.lock().unwrap_or_else(|e| e.into_inner()));
-    set(&|p| p.phase = "index");
-    let current = segment_set::info(&request.vectors_dir)
-        .map_err(|e| e.to_string())?
-        .map(|info| info.library_version);
-    let index: ReleaseIndex = serde_json::from_slice(&fetch_small(&request.index_url)?)
-        .map_err(|e| format!("the release index is not one this build reads: {e}"))?;
+    set(&|p| p.phase = UpdatePhase::Index);
+    let current = segment_set::info(&request.vectors_dir)?.map(|info| info.library_version);
+    let index: ReleaseIndex =
+        serde_json::from_slice(&fetch_small(&request.index_url)?).map_err(|e| {
+            upd(format!(
+                "the release index is not one this build reads: {e}"
+            ))
+        })?;
     if index.format != INDEX_FORMAT || index.format_version != INDEX_FORMAT_VERSION {
-        return Err(format!(
+        return Err(upd(format!(
             "the release index is {} version {}; this build reads {INDEX_FORMAT} version {INDEX_FORMAT_VERSION}",
             index.format, index.format_version
-        ));
+        )));
     }
     let packages = plan(&index, current).ok_or_else(|| {
-        format!(
+        upd(format!(
             "no package in the index leads from {current:?} to library version {}",
             index.latest
-        )
+        ))
     })?;
     set(&|p| {
         p.current_version = current;
@@ -331,10 +356,10 @@ pub fn check_for_updates(
     });
     let incoming = segment_set::incoming_dir(&request.vectors_dir);
     fs::create_dir_all(&incoming)
-        .map_err(|e| format!("cannot create {}: {e}", incoming.display()))?;
+        .map_err(|e| upd(format!("cannot create {}: {e}", incoming.display())))?;
     let mut version = current;
     for package in &packages {
-        set(&|p| p.phase = "download");
+        set(&|p| p.phase = UpdatePhase::Download);
         let mut get =
             |file: &IndexFile| download(&request.index_url, file, &incoming, progress, cancel);
         let manifest = get(&package.manifest)?;
@@ -342,22 +367,19 @@ pub fn check_for_updates(
         let ivf_index = package.ivf_index.as_ref().map(&mut get).transpose()?;
         let ivf_rotation = package.ivf_rotation.as_ref().map(&mut get).transpose()?;
         if cancel.is_cancelled() {
-            return Err("cancelled".into());
+            return Err(Error::Cancelled);
         }
-        set(&|p| p.phase = "install");
-        let report = install(InstallRequest {
-            vectors_dir: request.vectors_dir.clone(),
-            model_path: request.model_path.clone(),
-            model_json: request.model_json.clone(),
-            line_text_version: request
-                .line_text_version
-                .unwrap_or(crate::engine::LINE_TEXT_VERSION),
-            package_dir: None,
-            segment: Some(segment),
-            manifest: Some(manifest.clone()),
+        set(&|p| p.phase = UpdatePhase::Install);
+        let report = install(&InstallFiles {
+            vectors_dir: &request.vectors_dir,
+            model_path: &request.model_path,
+            model_json: request.model_json.as_deref(),
+            line_text_version: request.line_text_version.unwrap_or(LINE_TEXT_VERSION),
+            manifest: &manifest,
+            segment: &segment,
             published_sha256: Some(package.manifest.sha256.to_ascii_lowercase()),
-            ivf_index: ivf_index.clone(),
-            ivf_rotation: ivf_rotation.clone(),
+            ivf_index: ivf_index.as_deref(),
+            ivf_rotation: ivf_rotation.as_deref(),
         })?;
         // The install took the segment (and the IVF files); the rest is ours to remove.
         for leftover in [Some(manifest), ivf_index, ivf_rotation]
@@ -366,7 +388,7 @@ pub fn check_for_updates(
         {
             let _ = fs::remove_file(leftover);
         }
-        version = report["library_version"].as_u64().map(|v| v as u32);
+        version = Some(report.library_version);
         set(&|p| {
             p.packages_done += 1;
             p.current_version = version;
@@ -391,20 +413,17 @@ pub fn check_for_updates(
     })
 }
 
-/// A check running on its own thread, as the ABI hands it out.
+/// A check running on its own thread: poll [`Self::progress`], [`Self::cancel`], then
+/// [`Self::wait`]. Dropping it cancels and waits.
 pub struct Update {
     progress: Arc<Mutex<Progress>>,
     cancel: CancellationToken,
-    thread: Mutex<Option<std::thread::JoinHandle<Result<UpdateOutcome, String>>>>,
+    thread: Mutex<Option<std::thread::JoinHandle<Result<UpdateOutcome>>>>,
 }
 
 impl Update {
     pub fn start(request: UpdateRequest) -> Self {
-        let progress = Arc::new(Mutex::new(Progress {
-            state: "running",
-            phase: "index",
-            ..Default::default()
-        }));
+        let progress = Arc::new(Mutex::new(Progress::default()));
         let cancel = CancellationToken::new();
         let thread = {
             let (progress, cancel) = (progress.clone(), cancel.clone());
@@ -412,15 +431,15 @@ impl Update {
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     check_for_updates(&request, &progress, &cancel)
                 }))
-                .unwrap_or_else(|_| Err("internal panic in the updater".into()));
+                .unwrap_or_else(|_| Err(upd("internal panic in the updater")));
                 let mut p = progress.lock().unwrap_or_else(|e| e.into_inner());
-                p.phase = "finished";
+                p.phase = UpdatePhase::Finished;
                 match &result {
-                    Ok(_) => p.state = "done",
-                    Err(_) if cancel.is_cancelled() => p.state = "cancelled",
+                    Ok(_) => p.state = UpdateState::Done,
+                    Err(_) if cancel.is_cancelled() => p.state = UpdateState::Cancelled,
                     Err(e) => {
-                        p.state = "failed";
-                        p.error = Some(e.clone());
+                        p.state = UpdateState::Failed;
+                        p.error = Some(e.to_string());
                     }
                 }
                 result
@@ -445,16 +464,16 @@ impl Update {
     }
 
     /// Blocks until the check ends; its outcome, once.
-    pub fn wait(&self) -> Result<UpdateOutcome, String> {
+    pub fn wait(&self) -> Result<UpdateOutcome> {
         let thread = self
             .thread
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .take()
-            .ok_or("this update was already waited for")?;
+            .ok_or_else(|| Error::Invalid("this update was already waited for".into()))?;
         thread
             .join()
-            .unwrap_or_else(|_| Err("the updater thread panicked".into()))
+            .unwrap_or_else(|_| Err(upd("the updater thread panicked")))
     }
 }
 
@@ -475,6 +494,6 @@ mod tests {
         let address = listener.local_addr().unwrap();
         std::thread::spawn(move || drop(listener.accept()));
         let error = super::fetch_small(&format!("https://{address}/index.json")).unwrap_err();
-        assert!(error.starts_with("GET https://"), "{error}");
+        assert!(error.to_string().starts_with("GET https://"), "{error}");
     }
 }

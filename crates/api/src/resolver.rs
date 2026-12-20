@@ -23,12 +23,12 @@ use std::sync::{Arc, Mutex};
 pub fn resolver_for(
     _vectors_dir: &Path,
     _generation: u64,
-) -> Result<Arc<dyn CandidateResolver>, String> {
+) -> crate::Result<Arc<dyn CandidateResolver>> {
     Ok(Arc::new(NoResolver))
 }
 
 /// The live keys a compaction re-anchors records on; `None` keeps them as they are.
-pub fn live_keys_for(_vectors_dir: &Path) -> Result<Option<Box<dyn LiveKeySource>>, String> {
+pub fn live_keys_for(_vectors_dir: &Path) -> crate::Result<Option<Box<dyn LiveKeySource>>> {
     Ok(None)
 }
 

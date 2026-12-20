@@ -34,7 +34,7 @@ pub struct Fixture {
 
 pub fn model_identity(model_path: &Path) -> ModelIdentity {
     ModelIdentity {
-        family_id: "ffi-test-family".to_string(),
+        family_id: "api-test-family".to_string(),
         tokenizer_checksum: mock::stub_tokenizer_checksum(),
         query_packages: vec![ModelPackage {
             checksum: validate_model(model_path).unwrap().checksum().to_string(),
