@@ -1,0 +1,8 @@
+# From the engine's former repository.
+*.gguf
+seforim-embed-round2-fp32.onnx
+seforim-embed-round2-int8.onnx
+/onnx-model/
+semantic_db/
+__pycache__/
+*.pyc
