@@ -670,6 +670,87 @@ mod with_fixture {
         assert!(engine.reload().unwrap().reloaded);
     }
 
+    /// The base's download URLs `fixture` served since its log was cleared, its manifest
+    /// (read to locate the release) left out.
+    fn base_downloads(fixture: &fixture::Fixture, version: u32) -> Vec<String> {
+        let base = format!("/releases/download/{}/", fixture::release_tag(version));
+        fixture
+            .github
+            .log()
+            .into_iter()
+            .filter(|l| l.contains(&base) && !l.ends_with(".manifest.json"))
+            .collect()
+    }
+
+    /// `_ensureDiskSpace`: a plan that does not fit is refused before anything is fetched,
+    /// a fresh install's as a delta's, and a delta refused so gives no base.
+    #[cfg(feature = "test-support")]
+    #[test]
+    fn a_plan_that_does_not_fit_downloads_nothing() {
+        let scratch = Scratch::new("no-space");
+        let fixture = fixture::write(&scratch.0.join("fixture"));
+        let vectors = scratch.0.join("vectors");
+        update::set_free_space_for_tests(Some(1));
+        let error = run(&request(&vectors, &fixture, 30)).unwrap_err();
+        update::set_free_space_for_tests(None);
+        assert!(
+            error.to_string().contains("Not enough free space"),
+            "{error}"
+        );
+        assert!(Engine::vectors_info(&vectors).unwrap().is_none());
+
+        run(&request(&vectors, &fixture, 30)).unwrap();
+        fixture.publish_base(31);
+        fixture.publish_delta(30, 31);
+        fixture.github.clear_log();
+        update::set_free_space_for_tests(Some(1));
+        let error = run(&request(&vectors, &fixture, 31)).unwrap_err();
+        update::set_free_space_for_tests(None);
+        assert!(
+            error.to_string().contains("Not enough free space"),
+            "{error}"
+        );
+        assert!(base_downloads(&fixture, 31).is_empty());
+        let delta = format!("/releases/download/{}/", fixture::delta_tag(31));
+        assert!(!fixture
+            .github
+            .log()
+            .iter()
+            .any(|l| l.contains(&delta) && !l.ends_with(".manifest.json")));
+        assert_eq!(
+            Engine::vectors_info(&vectors)
+                .unwrap()
+                .unwrap()
+                .library_version,
+            30
+        );
+    }
+
+    /// A delta that a file of this device stops (here the key directory refuses its write) is
+    /// not broken: the check fails, and the base is not downloaded (`FileSystemException`).
+    #[cfg(unix)]
+    #[test]
+    fn a_local_write_failure_does_not_send_a_delta_to_the_base() {
+        use std::os::unix::fs::PermissionsExt;
+        let (_scratch, fixture, vectors, _engine) = installed("local-io");
+        fixture.publish_base(31);
+        fixture.publish_delta(30, 31);
+        let keys = vectors.join("keys");
+        std::fs::set_permissions(&keys, std::fs::Permissions::from_mode(0o555)).unwrap();
+        if std::fs::write(keys.join("probe"), b"").is_ok() {
+            // Permissions do not bind this user (root): nothing to test.
+            std::fs::set_permissions(&keys, std::fs::Permissions::from_mode(0o755)).unwrap();
+            return;
+        }
+        fixture.github.clear_log();
+        let error = run(&request(&vectors, &fixture, 31)).unwrap_err();
+        std::fs::set_permissions(&keys, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(matches!(error, Error::Io(_)), "{error}");
+        assert!(base_downloads(&fixture, 31).is_empty());
+        let outcome = run(&request(&vectors, &fixture, 31)).unwrap();
+        assert_eq!(outcome.packages[0].release_tag, fixture::delta_tag(31));
+    }
+
     #[test]
     fn over_http_resuming_a_partial_download() {
         let scratch = Scratch::new("resume");

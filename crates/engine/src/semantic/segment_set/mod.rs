@@ -36,7 +36,7 @@ mod compact;
 pub(crate) mod files;
 pub(crate) mod install;
 pub(crate) mod retry;
-pub(crate) mod space;
+pub mod space;
 #[cfg(test)]
 mod tests;
 

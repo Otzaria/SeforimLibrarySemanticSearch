@@ -35,8 +35,25 @@ pub(crate) const FOOTER: usize = 32;
 pub(crate) const TRAILER: usize = 32;
 pub(crate) const LINES_PER_MARK: usize = 64;
 
+/// The message, and the kind of the I/O error behind it when the file system raised it.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Error(pub String);
+pub struct Error(pub String, Option<std::io::ErrorKind>);
+
+impl Error {
+    pub fn new(message: impl Into<String>) -> Self {
+        Self(message.into(), None)
+    }
+
+    /// The kind of the I/O error behind this one, when the file system raised it.
+    pub fn io_kind(&self) -> Option<std::io::ErrorKind> {
+        self.1
+    }
+
+    /// This error, its message after `context`.
+    pub fn context(self, context: impl std::fmt::Display) -> Self {
+        Self(format!("{context}: {}", self.0), self.1)
+    }
+}
 
 impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -48,12 +65,12 @@ impl std::error::Error for Error {}
 
 impl From<std::io::Error> for Error {
     fn from(e: std::io::Error) -> Self {
-        Error(e.to_string())
+        Error(e.to_string(), Some(e.kind()))
     }
 }
 
 pub(crate) fn bad(what: impl std::fmt::Display) -> Error {
-    Error(format!("not a valid key file: {what}"))
+    Error::new(format!("not a valid key file: {what}"))
 }
 
 /// One book of the table.
@@ -435,17 +452,19 @@ impl KeyFileWriter {
 
     fn entry(&mut self, id: i64, release: u32, lines: usize, windows: usize) -> Result<(), Error> {
         if release > self.library_version {
-            return Err(Error(format!("book {id} is from a later release")));
+            return Err(Error::new(format!("book {id} is from a later release")));
         }
         if self
             .books
             .last()
             .is_some_and(|b| (b.release, b.id) >= (release, id))
         {
-            return Err(Error(format!("book {id} is not after the book before it")));
+            return Err(Error::new(format!(
+                "book {id} is not after the book before it"
+            )));
         }
         let (Ok(lines), Ok(windows)) = (u32::try_from(lines), u32::try_from(windows)) else {
-            return Err(Error(format!("book {id} is too large")));
+            return Err(Error::new(format!("book {id} is too large")));
         };
         self.books.push(BookEntry {
             id,
@@ -471,7 +490,7 @@ impl KeyFileWriter {
     ) -> Result<(), Error> {
         let windows: usize = counts.iter().map(|&c| c as usize).sum();
         if windows != keys.len() || windows != ordinals.len() {
-            return Err(Error(format!(
+            return Err(Error::new(format!(
                 "book {id}: {windows} windows counted, {} keys, {} ordinals",
                 keys.len(),
                 ordinals.len()
@@ -505,7 +524,7 @@ impl KeyFileWriter {
         block: &[u8],
     ) -> Result<(), Error> {
         if block.len() as u64 != block_len(entry.lines, entry.windows) {
-            return Err(Error(format!(
+            return Err(Error::new(format!(
                 "book {}: a block of the wrong size",
                 entry.id
             )));
@@ -536,7 +555,7 @@ impl KeyFileWriter {
         books.sort_unstable_by_key(|b| b.id);
         if books.windows(2).any(|p| p[0].id == p[1].id) {
             self.abandon_tmp();
-            return Err(Error("a book was written twice".into()));
+            return Err(Error::new("a book was written twice"));
         }
         for b in &books {
             let mut e = [0u8; ENTRY];
@@ -556,7 +575,10 @@ impl KeyFileWriter {
         self.write(&footer)?;
         let sha256: [u8; 32] = self.hasher.clone().finalize().into();
         self.out.write_all(&sha256)?;
-        let file = self.out.into_inner().map_err(|e| Error(e.to_string()))?;
+        let file = self
+            .out
+            .into_inner()
+            .map_err(|e| Error::from(e.into_error()))?;
         file.sync_all()?;
         drop(file);
         std::fs::rename(&self.tmp, &self.path)?;

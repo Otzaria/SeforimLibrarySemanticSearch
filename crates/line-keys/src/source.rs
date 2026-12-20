@@ -44,12 +44,9 @@ impl DirectorySource {
         }
         let version = set.library_version();
         let keys_path = key_file_path(set.dir(), version);
-        let keys = Arc::new(
-            KeyFile::open(&keys_path)
-                .map_err(|e| Error(format!("{}: {}", keys_path.display(), e.0)))?,
-        );
+        let keys = Arc::new(KeyFile::open(&keys_path).map_err(|e| e.context(keys_path.display()))?);
         if keys.library_version() != version {
-            return Err(Error(format!(
+            return Err(Error::new(format!(
                 "{} holds library version {}, not {version}",
                 keys_path.display(),
                 keys.library_version()
@@ -57,8 +54,7 @@ impl DirectorySource {
         }
         let extras_file = extras_path(set.dir(), version);
         let extras = if extras_file.exists() {
-            Extras::read(&extras_file)
-                .map_err(|e| Error(format!("{}: {}", extras_file.display(), e.0)))?
+            Extras::read(&extras_file).map_err(|e| e.context(extras_file.display()))?
         } else {
             log::warn!(
                 "{} is missing: short lines resolve to no vector",

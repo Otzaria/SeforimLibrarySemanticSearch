@@ -15,6 +15,9 @@ pub enum Error {
     /// The update could not be checked or installed: the catalogue, the release, a digest.
     #[error("{0}")]
     Update(String),
+    /// A file of this device could not be read or written: the disk, not the data.
+    #[error("{0}")]
+    Io(String),
     /// A server could not be reached, or did not answer in time.
     #[error("{0}")]
     Network(String),

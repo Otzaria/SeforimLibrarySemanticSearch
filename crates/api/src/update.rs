@@ -144,6 +144,23 @@ pub struct ModelOutcome {
     pub downloaded: bool,
 }
 
+/// A file of this device that could not be read or written: the disk's, not the release's.
+fn local(e: impl std::fmt::Display) -> Error {
+    Error::Io(e.to_string())
+}
+
+/// A key file's or extras' error: the disk's when the file system raised it, else the
+/// release's. A file that ends early or does not decode is the release's.
+fn keys_error(what: &str, e: line_keys::Error) -> Error {
+    let message = format!("{what}: {e}");
+    match e.io_kind() {
+        Some(std::io::ErrorKind::UnexpectedEof | std::io::ErrorKind::InvalidData) | None => {
+            upd(message)
+        }
+        Some(_) => Error::Io(message),
+    }
+}
+
 fn net(e: impl std::fmt::Display) -> Error {
     Error::Network(e.to_string())
 }
@@ -181,9 +198,9 @@ fn fetch_into(
         .write(true)
         .truncate(false)
         .open(part)
-        .map_err(|e| upd(format!("cannot write {}: {e}", part.display())))?;
-    out.set_len(offset).map_err(upd)?;
-    out.seek(SeekFrom::Start(offset)).map_err(upd)?;
+        .map_err(|e| local(format!("cannot write {}: {e}", part.display())))?;
+    out.set_len(offset).map_err(local)?;
+    out.seek(SeekFrom::Start(offset)).map_err(local)?;
     let mut buf = vec![0u8; 1 << 20];
     loop {
         if cancel.is_cancelled() {
@@ -195,18 +212,18 @@ fn fetch_into(
         if n == 0 {
             break;
         }
-        out.write_all(&buf[..n]).map_err(upd)?;
+        out.write_all(&buf[..n]).map_err(local)?;
         on_bytes(n as u64);
     }
-    out.sync_all().map_err(upd)
+    out.sync_all().map_err(local)
 }
 
 fn sha256_of(path: &Path) -> Result<String> {
-    let mut file = File::open(path).map_err(upd)?;
+    let mut file = File::open(path).map_err(local)?;
     let mut hasher = Sha256::new();
     let mut buf = vec![0u8; 1 << 20];
     loop {
-        let n = file.read(&mut buf).map_err(upd)?;
+        let n = file.read(&mut buf).map_err(local)?;
         if n == 0 {
             break;
         }
@@ -299,7 +316,7 @@ impl Fetcher<'_> {
                 file.url
             )));
         }
-        fs::rename(&part, &done).map_err(upd)?;
+        fs::rename(&part, &done).map_err(local)?;
         Ok(done)
     }
 
@@ -361,10 +378,10 @@ impl Fetcher<'_> {
 fn join(pieces: &[PathBuf], zstd: bool, out: &Path, cancel: &CancellationToken) -> Result<()> {
     let mut chained: Box<dyn Read> = Box::new(std::io::empty());
     for piece in pieces {
-        chained = Box::new(chained.chain(File::open(piece).map_err(upd)?));
+        chained = Box::new(chained.chain(File::open(piece).map_err(local)?));
     }
     let partial = PathBuf::from(format!("{}.part", out.display()));
-    let mut sink = File::create(&partial).map_err(upd)?;
+    let mut sink = File::create(&partial).map_err(local)?;
     let copy = |from: &mut dyn Read, to: &mut File| -> Result<()> {
         let mut buf = vec![0u8; 1 << 20];
         loop {
@@ -377,7 +394,7 @@ fn join(pieces: &[PathBuf], zstd: bool, out: &Path, cancel: &CancellationToken) 
             if n == 0 {
                 return Ok(());
             }
-            to.write_all(&buf[..n]).map_err(upd)?;
+            to.write_all(&buf[..n]).map_err(local)?;
         }
     };
     let copied = if zstd {
@@ -388,8 +405,8 @@ fn join(pieces: &[PathBuf], zstd: bool, out: &Path, cancel: &CancellationToken) 
         copy(&mut chained, &mut sink)
     };
     let kept = copied
-        .and_then(|()| sink.sync_all().map_err(upd))
-        .and_then(|()| fs::rename(&partial, out).map_err(upd));
+        .and_then(|()| sink.sync_all().map_err(local))
+        .and_then(|()| fs::rename(&partial, out).map_err(local));
     if kept.is_err() {
         let _ = fs::remove_file(&partial);
     }
@@ -407,11 +424,11 @@ struct Staged {
 /// the SHA-256 the delta names. The download itself was checked against its published digest.
 fn stage_keys(vectors_dir: &Path, release: &VectorsRelease, keys: &Path) -> Result<Staged> {
     let dir = crate::resolver::keys_dir(vectors_dir);
-    fs::create_dir_all(&dir).map_err(|e| upd(format!("cannot create {}: {e}", dir.display())))?;
+    fs::create_dir_all(&dir).map_err(|e| local(format!("cannot create {}: {e}", dir.display())))?;
     let to = release.to_library_version;
     let path = crate::resolver::key_file_path(vectors_dir, to);
     let new = !path.exists();
-    let bad = |e: line_keys::Error| upd(format!("the release's key file: {e}"));
+    let bad = |e| keys_error("the release's key file", e);
     if release.is_delta() {
         let from = release.from_library_version;
         let old = crate::resolver::key_file_path(vectors_dir, from);
@@ -440,7 +457,7 @@ fn stage_keys(vectors_dir: &Path, release: &VectorsRelease, keys: &Path) -> Resu
         drop(file);
         fs::rename(keys, &path)
             .or_else(|_| fs::copy(keys, &path).map(drop))
-            .map_err(|e| upd(format!("cannot write {}: {e}", path.display())))?;
+            .map_err(|e| local(format!("cannot write {}: {e}", path.display())))?;
     }
     Ok(Staged { path, new })
 }
@@ -451,7 +468,7 @@ fn stage_extras(vectors_dir: &Path, release: &VectorsRelease, extras: &Path) -> 
     let to = release.to_library_version;
     let path = crate::resolver::extras_path(vectors_dir, to);
     let new = !path.exists();
-    let bad = |e: line_keys::Error| upd(format!("the release's key extras: {e}"));
+    let bad = |e| keys_error("the release's key extras", e);
     let read = if release.is_delta() {
         let from = release.from_library_version;
         let old = crate::resolver::extras_path(vectors_dir, from);
@@ -521,7 +538,7 @@ fn ensure_model(
             size: file.size,
             sha256: &file.sha256,
         })?;
-        fs::rename(&path, staging.join(&file.name)).map_err(upd)?;
+        fs::rename(&path, staging.join(&file.name)).map_err(local)?;
     }
     if fetcher.cancel.is_cancelled() {
         return Err(Error::Cancelled);
@@ -586,11 +603,67 @@ fn opens(vectors_dir: &Path, info: &SetInfo) -> bool {
             .is_ok_and(|file| file.library_version() == info.library_version)
 }
 
+#[cfg(any(test, feature = "test-support"))]
+thread_local! {
+    static FREE_SPACE: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
+/// Makes checks on this thread see `bytes` free (`None` is the disk's own answer).
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub fn set_free_space_for_tests(bytes: Option<u64>) {
+    FREE_SPACE.with(|free| free.set(bytes));
+}
+
+fn free_space(dir: &Path) -> Option<u64> {
+    #[cfg(any(test, feature = "test-support"))]
+    if let Some(bytes) = FREE_SPACE.with(std::cell::Cell::get) {
+        return Some(bytes);
+    }
+    otzaria_semantic_search::semantic::segment_set::space::available(dir)
+}
+
+/// `_ensureDiskSpace`: the plan's files still to download beside what is already in
+/// `incoming`, and each release's uncompressed index, must fit before anything is fetched.
+/// Where the free space cannot be told, the install finds out.
+fn ensure_disk_space(incoming: &Path, plan: &[&VectorsRelease]) -> Result<()> {
+    let Some(available) = free_space(incoming) else {
+        return Ok(());
+    };
+    let remaining: u64 = plan
+        .iter()
+        .flat_map(|release| &release.files)
+        .map(|file| {
+            let sha = file.sha256.to_ascii_lowercase();
+            let have = if incoming.join(format!("dl-{sha}")).exists() {
+                file.size
+            } else {
+                fs::metadata(incoming.join(format!("dl-{sha}.part"))).map_or(0, |m| m.len())
+            };
+            file.size.saturating_sub(have)
+        })
+        .sum();
+    let needed = remaining
+        + plan
+            .iter()
+            .map(|release| release.segment_uncompressed_size)
+            .sum::<u64>();
+    if available < needed {
+        return Err(SemanticSearchError::from(ArtifactError::InsufficientSpace {
+            needed,
+            available,
+        })
+        .into());
+    }
+    Ok(())
+}
+
 /// `_isBrokenDelta`: a delta is replaced by the base unless it failed for the network (offline,
-/// throttled), a cancel, the disk's free space, or another install holding the set.
+/// throttled), a cancel, a file of this device, the disk's free space, or another install
+/// holding the set.
 fn is_broken_delta(error: &Error) -> bool {
     match error {
-        Error::Cancelled | Error::Network(_) => false,
+        Error::Cancelled | Error::Network(_) | Error::Io(_) => false,
         Error::Engine(SemanticSearchError::Artifact(artifact)) => {
             !matches!(artifact, ArtifactError::InsufficientSpace { .. })
                 && !matches!(
@@ -640,7 +713,7 @@ impl Job<'_> {
             "dl-{}.manifest.json",
             release.published_manifest_sha256
         ));
-        fs::write(&manifest_path, &release.manifest_json).map_err(upd)?;
+        fs::write(&manifest_path, &release.manifest_json).map_err(local)?;
         // The key file and extras of the version the release reaches, written before the
         // install flips `CURRENT`, and taken back if the install fails.
         let mut staged = Vec::new();
@@ -703,6 +776,7 @@ impl Job<'_> {
             Some(chain) => chain.iter().collect(),
             None => vec![base],
         };
+        ensure_disk_space(self.fetcher.incoming, &plan)?;
         for release in plan {
             match self.install_step(release, version) {
                 Ok(reached) => {
@@ -850,7 +924,7 @@ pub fn check_for_updates(
 
     let incoming = segment_set::incoming_dir(vectors_dir);
     fs::create_dir_all(&incoming)
-        .map_err(|e| upd(format!("cannot create {}: {e}", incoming.display())))?;
+        .map_err(|e| local(format!("cannot create {}: {e}", incoming.display())))?;
     let fetcher = Fetcher {
         client: client.as_ref(),
         incoming: &incoming,
@@ -980,6 +1054,7 @@ mod tests {
                 available: 1,
             }),
             artifact(io(std::io::ErrorKind::WouldBlock)),
+            local("cannot write incoming/dl-x.part"),
         ] {
             assert!(!is_broken_delta(&kept), "{kept}");
         }
@@ -992,6 +1067,26 @@ mod tests {
             }),
         ] {
             assert!(is_broken_delta(&broken), "{broken}");
+        }
+    }
+
+    /// A key file's error is the disk's when the file system raised it, and the release's
+    /// when the file ends early, does not decode, or says what it is not.
+    #[test]
+    fn a_key_file_s_error_is_the_disk_s_or_the_release_s() {
+        let raised = |kind| line_keys::Error::from(std::io::Error::from(kind));
+        for kind in [
+            std::io::ErrorKind::PermissionDenied,
+            std::io::ErrorKind::StorageFull,
+        ] {
+            assert!(matches!(keys_error("keys", raised(kind)), Error::Io(_)));
+        }
+        for release in [
+            raised(std::io::ErrorKind::UnexpectedEof),
+            raised(std::io::ErrorKind::InvalidData),
+            line_keys::Error::new("not a key delta of this version"),
+        ] {
+            assert!(matches!(keys_error("keys", release), Error::Update(_)));
         }
     }
 

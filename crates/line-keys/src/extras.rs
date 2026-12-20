@@ -104,7 +104,7 @@ impl Extras {
             let mut file = BufWriter::new(File::create(&partial)?);
             file.write_all(&bytes)?;
             file.into_inner()
-                .map_err(|e| Error(e.to_string()))?
+                .map_err(|e| Error::from(e.into_error()))?
                 .sync_all()?;
         }
         std::fs::rename(&partial, path)?;

@@ -264,7 +264,7 @@ fn edit_script(old: &BookBlock<'_>, new: &BookBlock<'_>) -> Vec<Op> {
 pub fn build(old: &KeyFile, new: &KeyFile, out: &Path) -> Result<DeltaSummary, Error> {
     let (from, to) = (old.library_version(), new.library_version());
     if from >= to {
-        return Err(Error(format!(
+        return Err(Error::new(format!(
             "a delta goes forward, not from {from} to {to}"
         )));
     }
@@ -280,7 +280,7 @@ pub fn build(old: &KeyFile, new: &KeyFile, out: &Path) -> Result<DeltaSummary, E
                 old.books()[i].release == e.release && old.block_bytes(i) == new.block_bytes(j)
             });
             if !kept {
-                return Err(Error(format!(
+                return Err(Error::new(format!(
                     "book {} of the new file is not the old file's: publish it against the old one",
                     e.id
                 )));
@@ -385,7 +385,7 @@ pub fn build(old: &KeyFile, new: &KeyFile, out: &Path) -> Result<DeltaSummary, E
     let sha: [u8; 32] = w.hasher.clone().finalize().into();
     w.w.write_all(&sha)?;
     summary.bytes = w.bytes + 32;
-    let file = w.w.into_inner().map_err(|e| Error(e.to_string()))?;
+    let file = w.w.into_inner().map_err(|e| Error::from(e.into_error()))?;
     file.sync_all()?;
     drop(file);
     std::fs::rename(&tmp, out)?;
@@ -416,7 +416,7 @@ impl<R: Read> In<R> {
     fn take(&mut self, buf: &mut [u8]) -> Result<(), Error> {
         self.r
             .read_exact(buf)
-            .map_err(|_| Error("the delta ends early".into()))?;
+            .map_err(|_| Error::new("the delta ends early"))?;
         self.hasher.update(&*buf);
         Ok(())
     }
@@ -448,11 +448,11 @@ impl<R: Read> In<R> {
                 return Ok(v);
             }
         }
-        Err(Error("a varint in the delta is too long".into()))
+        Err(Error::new("a varint in the delta is too long"))
     }
 
     fn u32_varint(&mut self) -> Result<u32, Error> {
-        u32::try_from(self.varint()?).map_err(|_| Error("a count in the delta is too large".into()))
+        u32::try_from(self.varint()?).map_err(|_| Error::new("a count in the delta is too large"))
     }
 }
 
@@ -537,7 +537,7 @@ pub fn apply(old: &Path, delta: &Path, out: &Path) -> Result<Applied, Error> {
     let mut magic = [0u8; 8];
     d.take(&mut magic)?;
     if magic != MAGIC || d.u32()? != VERSION {
-        return Err(Error("not a key delta of this version".into()));
+        return Err(Error::new("not a key delta of this version"));
     }
     let from = d.u32()?;
     let to = d.u32()?;
@@ -547,7 +547,7 @@ pub fn apply(old: &Path, delta: &Path, out: &Path) -> Result<Applied, Error> {
     d.take(&mut old_sha)?;
     d.take(&mut new_sha)?;
     if from != old.library_version || old_sha != old.sha256 || from >= to {
-        return Err(Error(format!(
+        return Err(Error::new(format!(
             "the delta is from library {from} and another key file; this one is library {}",
             old.library_version
         )));
@@ -562,7 +562,7 @@ pub fn apply(old: &Path, delta: &Path, out: &Path) -> Result<Applied, Error> {
         let tag = d.byte()?;
         let id = last.wrapping_add(unzigzag(d.varint()?));
         if (!puts.is_empty() || !removed.is_empty()) && id <= last {
-            return Err(Error("the delta's books are not in id order".into()));
+            return Err(Error::new("the delta's books are not in id order"));
         }
         last = id;
         match tag {
@@ -592,8 +592,9 @@ pub fn apply(old: &Path, delta: &Path, out: &Path) -> Result<Applied, Error> {
                             let first = put.new_lines.len() as u64;
                             for _ in 0..n {
                                 let head = d.varint()?;
-                                let w = u8::try_from(head >> 1)
-                                    .map_err(|_| Error(format!("book {id}: too many windows")))?;
+                                let w = u8::try_from(head >> 1).map_err(|_| {
+                                    Error::new(format!("book {id}: too many windows"))
+                                })?;
                                 let ordinals = if head & 1 == 1 {
                                     let mut o = vec![0u8; w as usize];
                                     d.take(&mut o)?;
@@ -606,22 +607,20 @@ pub fn apply(old: &Path, delta: &Path, out: &Path) -> Result<Applied, Error> {
                             }
                             put.ops.push((NEW, first as i64, n));
                         }
-                        other => return Err(Error(format!("book {id}: op {other}"))),
+                        other => return Err(Error::new(format!("book {id}: op {other}"))),
                     }
                 }
                 puts.push(put);
             }
-            other => return Err(Error(format!("entry kind {other}"))),
+            other => return Err(Error::new(format!("entry kind {other}"))),
         }
     }
     let sha: [u8; 32] = d.hasher.clone().finalize().into();
     let mut trailer = [0u8; 32];
     d.r.read_exact(&mut trailer)
-        .map_err(|_| Error("the delta has no trailer".into()))?;
+        .map_err(|_| Error::new("the delta has no trailer"))?;
     if trailer != sha {
-        return Err(Error(
-            "the delta's SHA-256 does not match its trailer".into(),
-        ));
+        return Err(Error::new("the delta's SHA-256 does not match its trailer"));
     }
 
     let mut writer = KeyFileWriter::create(out, to)?;
@@ -656,12 +655,15 @@ pub fn apply(old: &Path, delta: &Path, out: &Path) -> Result<Applied, Error> {
             let mut expected = 0i64;
             for &(op, a, n) in &put.ops {
                 if op == COPY {
-                    let b = oldblock
-                        .as_ref()
-                        .ok_or_else(|| Error(format!("book {} copies from no book", put.id)))?;
+                    let b = oldblock.as_ref().ok_or_else(|| {
+                        Error::new(format!("book {} copies from no book", put.id))
+                    })?;
                     let (start, n) = (expected + a, n as i64);
                     if start < 0 || start + n > b.lines() as i64 {
-                        return Err(Error(format!("book {} copies past its old lines", put.id)));
+                        return Err(Error::new(format!(
+                            "book {} copies past its old lines",
+                            put.id
+                        )));
                     }
                     if n > 0 {
                         let first = b.windows(start as usize).start;
@@ -680,7 +682,7 @@ pub fn apply(old: &Path, delta: &Path, out: &Path) -> Result<Applied, Error> {
                 }
             }
             if counts.len() != put.lines as usize || keys.len() != put.windows as usize {
-                return Err(Error(format!(
+                return Err(Error::new(format!(
                     "book {} does not come out at its counts",
                     put.id
                 )));
@@ -699,8 +701,8 @@ pub fn apply(old: &Path, delta: &Path, out: &Path) -> Result<Applied, Error> {
     let file = writer.finish()?;
     if file.sha256 != new_sha {
         let _ = std::fs::remove_file(out);
-        return Err(Error(
-            "the key file the delta built does not have the SHA-256 it names".into(),
+        return Err(Error::new(
+            "the key file the delta built does not have the SHA-256 it names",
         ));
     }
     Ok(Applied {

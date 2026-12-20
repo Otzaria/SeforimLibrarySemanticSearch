@@ -11,7 +11,7 @@
 use std::path::Path;
 
 /// Bytes an unprivileged writer can still put on the filesystem holding `path`.
-pub(crate) fn available(path: &Path) -> Option<u64> {
+pub fn available(path: &Path) -> Option<u64> {
     imp::available(path)
 }
 

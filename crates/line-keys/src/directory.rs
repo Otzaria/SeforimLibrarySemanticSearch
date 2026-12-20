@@ -391,7 +391,7 @@ pub fn build(
     header[HEADER - 4..].copy_from_slice(&crc.to_le_bytes());
     file.seek(SeekFrom::Start(0))?;
     file.write_all(&header)?;
-    let file = file.into_inner().map_err(|e| Error(e.to_string()))?;
+    let file = file.into_inner().map_err(|e| Error::from(e.into_error()))?;
     file.set_len(end)?;
     file.sync_all()?;
     drop(file);
