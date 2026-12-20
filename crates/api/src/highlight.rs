@@ -25,12 +25,15 @@ const MAX_CLAUSES_PER_LINE: usize = 6;
 const MAX_CLAUSES_PER_CALL: usize = 48;
 const CACHE_ENTRIES: usize = 1024;
 
-/// No span when the best clause's cosine with the query is under this. A conservative guess,
-/// to be calibrated on labelled Hebrew data.
-pub const HIGHLIGHT_MIN_SCORE: f32 = 0.2;
-/// No span when the best clause is not ahead of the runner-up by at least this cosine. A
-/// conservative guess, to be calibrated on labelled Hebrew data.
-pub const HIGHLIGHT_MIN_MARGIN: f32 = 0.01;
+/// No span when the best clause's cosine with the query is under this. Calibrated 2026-12-20
+/// on 175 labelled Hebrew items (`tests/data/highlight_calibration.jsonl`, Daas-P256 int8):
+/// lines with no fitting clause peaked at 0.37 and correctly marked ones bottomed at 0.53;
+/// this is the middle of that gap.
+pub const HIGHLIGHT_MIN_SCORE: f32 = 0.45;
+/// No span when the best clause is not ahead of the runner-up by at least this cosine. Zero,
+/// from the same calibration: every positive margin tried only dropped correct marks, as
+/// near-ties are mostly two clauses that both answer.
+pub const HIGHLIGHT_MIN_MARGIN: f32 = 0.0;
 
 /// Characters a clause ends after.
 const ENDS_AFTER: [char; 7] = ['.', ':', ';', '?', '!', '׃', ','];
@@ -547,11 +550,14 @@ mod tests {
     }
 
     #[test]
-    fn a_clause_wins_only_when_clearly_nearest() {
+    fn a_clause_wins_when_nearest_and_over_the_floor() {
         assert_eq!(clear_best(&[0.3, 0.5, 0.4]), Some((1, 0.5)));
-        assert_eq!(clear_best(&[0.5, 0.5]), None, "a tie");
-        assert_eq!(clear_best(&[0.5, 0.495]), None, "under the margin");
-        assert_eq!(clear_best(&[0.15, -0.2]), None, "under the floor");
+        assert_eq!(
+            clear_best(&[0.5, 0.6, 0.6]),
+            Some((1, 0.6)),
+            "a tie: the first"
+        );
+        assert_eq!(clear_best(&[0.4, -0.2]), None, "under the floor");
         assert_eq!(clear_best(&[]), None);
     }
 
@@ -703,5 +709,96 @@ mod tests {
         assert!(matches!(mismatch, Err(Error::Invalid(_))));
         let nothing = HighlightRequest::new(" ", vec![POINTED.into()]);
         assert!(highlights(&nothing, "m", &cache, || unreachable!(), |_| unreachable!()).is_err());
+    }
+
+    /// The labelled set the thresholds were calibrated on (docs/HIGHLIGHT_RESEARCH.md §4),
+    /// recomputed with the real model; run as `tests/real_model.rs` says, with `--lib`.
+    #[test]
+    #[ignore = "needs the real model and set; see tests/real_model.rs"]
+    fn calibration_on_labelled_hebrew() {
+        #[derive(Deserialize)]
+        struct Item {
+            query: String,
+            text: String,
+            clauses: usize,
+            /// The clauses that answer the query; `None` when none does.
+            label: Option<Vec<usize>>,
+        }
+        let (Ok(vectors), Ok(model)) = (
+            std::env::var("SEFORIM_REAL_VECTORS"),
+            std::env::var("SEFORIM_REAL_MODEL"),
+        ) else {
+            eprintln!("skipped: SEFORIM_REAL_VECTORS and SEFORIM_REAL_MODEL are not set");
+            return;
+        };
+        let engine = crate::Engine::open(crate::OpenRequest::new(&vectors, &model)).unwrap();
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/data/highlight_calibration.jsonl"
+        );
+        let first_max = |values: &[f32]| {
+            (0..values.len()).fold(0, |best, i| if values[i] > values[best] { i } else { best })
+        };
+        let (mut labelled, mut nearest, mut marked, mut overlap, mut first) = (0, 0, 0, 0, 0);
+        let (mut unlabelled, mut abstained) = (0, 0);
+        for line in std::fs::read_to_string(path).unwrap().lines() {
+            let item: Item = serde_json::from_str(line).unwrap();
+            let clauses = clauses_in_parts(&item.text);
+            assert_eq!(
+                clauses.len(),
+                item.clauses,
+                "clause rules changed: relabel {line}"
+            );
+            let texts: Vec<&str> = clauses.iter().map(|(c, _)| &item.text[c.clone()]).collect();
+            let query = engine.embed(&[&item.query], false).unwrap().remove(0);
+            let vectors = engine.embed(&texts, true).unwrap();
+            let wanted: HashSet<String> = tokens(&item.query).into_iter().collect();
+            let clause_tokens: Vec<_> = texts.iter().map(|t| tokens(t)).collect();
+            let chosen = if texts.len() <= MAX_CLAUSES_PER_LINE {
+                (0..texts.len()).collect()
+            } else {
+                preselect(&clause_tokens, &wanted, MAX_CLAUSES_PER_LINE)
+            };
+            let scores: Vec<f32> = chosen
+                .iter()
+                .map(|&c| cosine(&query, &vectors[c]))
+                .collect();
+            let decision = clear_best(&scores).map(|(best, _)| chosen[best]);
+            let found = engine
+                .highlights(&HighlightRequest::new(&item.query, vec![item.text.clone()]))
+                .unwrap();
+            assert_eq!(found[0].is_some(), decision.is_some(), "{line}");
+            let shared: Vec<f32> = clause_tokens
+                .iter()
+                .map(|ts| ts.iter().filter(|t| wanted.contains(*t)).count() as f32)
+                .collect();
+            match item.label {
+                Some(answers) => {
+                    labelled += 1;
+                    nearest += usize::from(answers.contains(&chosen[first_max(&scores)]));
+                    marked += usize::from(decision.is_some_and(|c| answers.contains(&c)));
+                    overlap += usize::from(answers.contains(&first_max(&shared)));
+                    first += usize::from(answers.contains(&0));
+                }
+                None => {
+                    unlabelled += 1;
+                    abstained += usize::from(decision.is_none());
+                }
+            }
+        }
+        let share = |n: usize, of: usize| n as f64 / of as f64;
+        println!(
+            "{labelled} labelled: nearest {:.3}, marked {:.3}, most shared words {:.3}, \
+             first clause {:.3}; {unlabelled} with no answer: abstained {:.3}; joint {:.3}",
+            share(nearest, labelled),
+            share(marked, labelled),
+            share(overlap, labelled),
+            share(first, labelled),
+            share(abstained, unlabelled),
+            share(marked + abstained, labelled + unlabelled)
+        );
+        assert!(nearest > overlap && overlap > first);
+        assert!(share(marked, labelled) >= share(nearest, labelled) - 0.02);
+        assert!(share(abstained, unlabelled) >= 0.9);
     }
 }

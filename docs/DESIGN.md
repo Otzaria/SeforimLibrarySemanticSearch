@@ -258,9 +258,9 @@ emits no HTML. The method is today's in Otzaria (docs/HIGHLIGHT_RESEARCH.md): li
 fewer get nothing, clauses of 4–20 words cut at punctuation (14-word windows, step 10), up to six
 preselected per line by the first clause and query-word overlap, the nearest by cosine, widened up
 to three words to take in query words. Changed: `None` when the best cosine is under
-`HIGHLIGHT_MIN_SCORE` (0.2) or ahead of the runner-up by less than `HIGHLIGHT_MIN_MARGIN` (0.01),
-guesses to calibrate on labelled Hebrew data; every clause of the call in one `embed_batch`; an
-LRU of 1,024 results keyed by model, query (and vector) and text. The hit's window is not used:
+`HIGHLIGHT_MIN_SCORE` (0.45) or ahead of the runner-up by less than `HIGHLIGHT_MIN_MARGIN` (0, so
+off), both calibrated on 175 labelled Hebrew items (docs/HIGHLIGHT_RESEARCH.md §4); every clause of
+the call in one `embed_batch`; an LRU of 1,024 results keyed by model, query (and vector) and text. The hit's window is not used:
 its span is in the recipe's normalized text, not the host's.
 
 ## S5. Kept as it is
