@@ -43,6 +43,8 @@ jobs:
         shell: bash
     env:
       GH_TOKEN: ${{ github.token }}
+      # The harness's API calls only: the runner's shared address exhausts GitHub's anonymous limit
+      E2E_GITHUB_TOKEN: ${{ github.token }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4 # stable

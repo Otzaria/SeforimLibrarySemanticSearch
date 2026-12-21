@@ -112,6 +112,23 @@ impl Read for Counting {
     }
 }
 
+impl Client {
+    /// With `E2E_GITHUB_TOKEN`, API calls carry it: a hosted runner shares its address, and
+    /// with it GitHub's anonymous rate limit, with every other job. Downloads go as the app
+    /// sends them.
+    fn authorized(&self, request: &HttpRequest) -> HttpRequest {
+        let mut request = request.clone();
+        if let Ok(token) = std::env::var("E2E_GITHUB_TOKEN") {
+            if request.url.starts_with("https://api.github.com/") && !token.is_empty() {
+                request
+                    .headers
+                    .push(("Authorization".into(), format!("Bearer {token}")));
+            }
+        }
+        request
+    }
+}
+
 impl HttpClient for Client {
     fn send(&self, request: &HttpRequest) -> std::io::Result<HttpResponse> {
         let method = match request.method {
@@ -144,7 +161,7 @@ impl HttpClient for Client {
                 body: Box::new(std::io::Cursor::new(self.catalog.clone())),
             }
         } else {
-            HttpsClient.send(request)?
+            HttpsClient.send(&self.authorized(request))?
         };
         let bytes = Arc::new(Mutex::new(0));
         self.log.lock().unwrap().push(Logged {
@@ -324,7 +341,7 @@ impl Setup {
             .headers
             .push(("Accept".into(), "application/vnd.github+json".into()));
         let response = HttpsClient
-            .send(&request)
+            .send(&self.client.authorized(&request))
             .map_err(|e| format!("{url}: {e}"))?;
         if response.status != 200 {
             return Err(format!("{url}: HTTP {}", response.status));
@@ -491,12 +508,17 @@ fn nothing_installed(setup: &Setup) -> Res<()> {
 }
 
 /// One update to the base that must fail under `fault`; the error, and nothing installed.
-fn must_fail(setup: &Setup, what: &str, fault: Fault) -> Res<()> {
+/// `expect` is what the error must say (any one of them): a failure for another reason, such
+/// as GitHub's rate limit, is no pass.
+fn must_fail(setup: &Setup, what: &str, fault: Fault, expect: &[&str]) -> Res<()> {
     *setup.client.fault.lock().unwrap() = fault;
     let result = setup.update(&setup.base_tag);
     *setup.client.fault.lock().unwrap() = Fault::None;
     match result {
         Ok(outcome) => Err(format!("FAIL {what}: the update succeeded: {outcome:?}")),
+        Err(e) if !expect.iter().any(|x| e.contains(x)) => Err(format!(
+            "FAIL {what}: failed for another reason than {expect:?}: {e}"
+        )),
         Err(e) => {
             println!("PASS {what}: failed cleanly: {e}");
             nothing_installed(setup)
@@ -512,10 +534,20 @@ fn faults(setup: &Setup) -> Res<()> {
     }
     std::fs::create_dir_all(&setup.dir).map_err(|e| e.to_string())?;
     const CUT: u64 = 40 << 20;
-    must_fail(setup, "no network", Fault::Offline)?;
-    must_fail(setup, "interrupted download", Fault::Cut("model.onnx", CUT))?;
+    must_fail(setup, "no network", Fault::Offline, &["catalogue"])?;
+    must_fail(
+        setup,
+        "interrupted download",
+        Fault::Cut("model.onnx", CUT),
+        &["connection dropped"],
+    )?;
     // The next attempt resumes the cut file, then fails on another.
-    must_fail(setup, "missing asset", Fault::Missing("tokenizer.json"))?;
+    must_fail(
+        setup,
+        "missing asset",
+        Fault::Missing("tokenizer.json"),
+        &["tokenizer.json: HTTP 404"],
+    )?;
     let resumed = fetched(setup, "model.onnx");
     println!("model.onnx after the cut (Range, bytes): {resumed:?}");
     let expected = (Some(format!("bytes={CUT}-")), setup.graph_size - CUT);
@@ -526,7 +558,12 @@ fn faults(setup: &Setup) -> Res<()> {
         ));
     }
     println!("PASS resume: the cut model.onnx resumed at {CUT} B");
-    must_fail(setup, "bad checksum", Fault::Corrupt("tokenizer.json"))?;
+    must_fail(
+        setup,
+        "bad checksum",
+        Fault::Corrupt("tokenizer.json"),
+        &["SHA-256 is"],
+    )?;
     no_refetch(setup, "after the bad checksum")?;
     base(setup, false)?;
     no_refetch(setup, "on the retry that installed")?;
@@ -558,7 +595,13 @@ fn no_refetch(setup: &Setup, when: &str) -> Res<()> {
 /// and runs `retry`).
 fn disk_full(setup: &Setup) -> Res<()> {
     std::fs::create_dir_all(&setup.dir).map_err(|e| e.to_string())?;
-    must_fail(setup, "disk full", Fault::None)
+    // ENOSPC (28) on Linux, ERROR_DISK_FULL (112) on Windows, or the engine's own space check
+    must_fail(
+        setup,
+        "disk full",
+        Fault::None,
+        &["os error 28", "os error 112", "space", "disk"],
+    )
 }
 
 fn base(setup: &Setup, fresh: bool) -> Res<()> {
