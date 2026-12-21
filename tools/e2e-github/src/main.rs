@@ -751,9 +751,14 @@ fn delta(setup: &Setup) -> Res<()> {
             "FAIL: expected the delta {delta_tag} alone, v{from} -> v{version}; got {tags:?}"
         ));
     }
+    // The target's manifest is read to locate it (its identity, and what a delta must match);
+    // any other file of the base is a fall back to it.
     let base_downloads: Vec<&(String, u64)> = rows
         .iter()
-        .filter(|(url, _)| url.contains(&format!("/releases/download/{base_tag}/")))
+        .filter(|(url, _)| {
+            url.contains(&format!("/releases/download/{base_tag}/"))
+                && !url.ends_with(".manifest.json")
+        })
         .collect();
     if !base_downloads.is_empty() {
         return Err(format!(
@@ -765,6 +770,15 @@ fn delta(setup: &Setup) -> Res<()> {
         .filter(|(url, _)| url.contains("/releases/download/"))
         .map(|(_, b)| b)
         .sum();
+    for (url, bytes) in rows
+        .iter()
+        .filter(|(u, _)| u.contains("/releases/download/"))
+    {
+        println!(
+            "  asset {} {bytes} B",
+            url.rsplit('/').next().unwrap_or(url)
+        );
+    }
     println!(
         "PASS delta: {delta_tag} installed; release assets downloaded {downloaded} B ({total} B with API calls), \
          the base would be {} B ({:.2}%)",
