@@ -1,0 +1,18 @@
+[package]
+name = "e2e-github"
+version = "0.0.0"
+edition = "2021"
+publish = false
+description = "A device against real GitHub: installs a published keyed base, then its delta, through the public API, and checks search before and after."
+
+[features]
+default = ["onnx-backend"]
+onnx-backend = ["seforim-semantic/onnx-backend"]
+faiss-ivf = ["seforim-semantic/faiss-ivf"]
+
+[dependencies]
+seforim-semantic = { path = "../../crates/api" }
+line-keys = { path = "../../crates/line-keys" }
+seforim-text = { path = "../../crates/seforim-text" }
+host-sim = { path = "../host-sim" }
+serde_json = "1"
