@@ -41,7 +41,8 @@ pub enum Error {
         /// Bytes free.
         available: u64,
     },
-    /// Another install or compaction holds the set (`vectorsBusy`); try again later.
+    /// Another install or compaction, or another app's update, holds the set (`vectorsBusy`);
+    /// try again later.
     #[error("{0}")]
     Busy(String),
     /// No ONNX Runtime library could be loaded (`onnxRuntimeMissing`).

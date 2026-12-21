@@ -340,8 +340,52 @@ fn info_of(document: &KeyedDocument, dead: u64, recovered_from_previous: bool) -
 
 /// What is installed at `dir`, without opening an index: `None` when nothing is.
 pub fn info(dir: &Path) -> Result<Option<SetInfo>, SemanticSearchError> {
+    across_flips(dir, || info_once(dir))
+}
+
+/// Flips by another process an open or [`info`] may meet before it gives up.
+const FLIP_RETRIES: usize = 3;
+
+/// `read` again while `CURRENT` changes under it: another process's install or compaction
+/// may collect the generation it was reading.
+fn across_flips<T>(
+    dir: &Path,
+    mut read: impl FnMut() -> Result<T, SemanticSearchError>,
+) -> Result<T, SemanticSearchError> {
+    let mut before = read_pointer(dir, CURRENT);
+    for _ in 0..FLIP_RETRIES {
+        match read() {
+            Err(error) => {
+                let now = read_pointer(dir, CURRENT);
+                if now == before {
+                    return Err(error);
+                }
+                before = now;
+            }
+            read => return read,
+        }
+    }
+    read()
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Run once on this thread between a read of the pointers and of their generations.
+    pub(crate) static BETWEEN_READS: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+fn between_reads() {
+    #[cfg(test)]
+    if let Some(then) = BETWEEN_READS.with(|hook| hook.borrow_mut().take()) {
+        then();
+    }
+}
+
+fn info_once(dir: &Path) -> Result<Option<SetInfo>, SemanticSearchError> {
     let current = read_pointer(dir, CURRENT);
     let previous = read_pointer(dir, PREVIOUS);
+    between_reads();
     let read = |pointer: &Pointer| {
         read_document(dir, pointer).and_then(|document| match condemnation(dir, &document) {
             Some(reason) => Err(reason),
@@ -619,14 +663,20 @@ impl KeyedSet {
     }
 
     /// The same open, without the lock, recovery or collection: what a reader beside a
-    /// session that opened the set uses.
+    /// session that opened the set uses. A generation another process collects while it is
+    /// being opened is passed over for the one `CURRENT` names then.
     pub fn open_without_recovery(dir: &Path) -> Result<Self, SemanticSearchError> {
         Self::open_unlocked(dir)
     }
 
     pub(crate) fn open_unlocked(dir: &Path) -> Result<Self, SemanticSearchError> {
+        across_flips(dir, || Self::open_once(dir))
+    }
+
+    fn open_once(dir: &Path) -> Result<Self, SemanticSearchError> {
         let current = read_pointer(dir, CURRENT);
         let previous = read_pointer(dir, PREVIOUS);
+        between_reads();
         let first = match current {
             Ok(Some(pointer)) => match Self::open_generation(dir, &pointer) {
                 Ok(set) => return Ok(set),

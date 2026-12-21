@@ -327,6 +327,39 @@ fn a_base_and_a_delta_install_and_answer_by_key_through_the_catalog() {
     );
 }
 
+/// Another process's installs collect the generation an open — or `info` — has just read
+/// `CURRENT` for: it reads the generation `CURRENT` names then.
+#[test]
+fn a_read_meeting_flips_that_collect_its_generation_takes_the_new_one() {
+    let dir = TempDir::new("keyed_flips_mid_read");
+    let set_dir = dir.join("set");
+    let keys: Vec<u64> = (1..=40).collect();
+    install_release(&set_dir, &release(&dir, 30, None, &keys, None)).unwrap();
+    let flips = |versions: [u32; 2]| {
+        let releases = versions.map(|version| release(&dir, version, None, &keys, None));
+        let set_dir = set_dir.clone();
+        let collected = generation_path(
+            &set_dir,
+            read_pointer(&set_dir, CURRENT).unwrap().unwrap().generation,
+        );
+        BETWEEN_READS.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move || {
+                for release in &releases {
+                    install_release(&set_dir, release).unwrap();
+                }
+                assert!(!collected.exists());
+            }))
+        });
+    };
+
+    flips([31, 32]);
+    let set = KeyedSet::open_without_recovery(&set_dir).unwrap();
+    assert_eq!(set.library_version(), 32);
+    drop(set);
+    flips([33, 34]);
+    assert_eq!(info(&set_dir).unwrap().unwrap().library_version, 34);
+}
+
 #[test]
 fn a_delta_that_does_not_apply_is_refused_before_anything_changes() {
     let dir = TempDir::new("keyed_refused");

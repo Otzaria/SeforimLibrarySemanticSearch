@@ -333,6 +333,29 @@ over that directory; without the key file of the set's library version the engin
 open, and says which file is missing. `similar` reads a line's code through the same directory; `compact`,
 `verify` and `retire_previous` go to the keyed set.
 
+**Sharing a set between apps.** Two apps (Otzaria and another program) may use one set
+directory at once:
+
+- Searching never waits. An open engine answers from the files its generation mapped at open;
+  another app's install, compaction or retirement flips `CURRENT` and collects the old
+  generation under it (on Unix a mapped file stays readable after it is unlinked; on Windows a
+  mapped file is removed with POSIX semantics or left for the next collection), and the engine
+  keeps answering from it until `reload`. An open or `vectors_info` that meets a flip
+  collecting the generation it was reading reads the one `CURRENT` names then.
+- A check holds `<set>/.update.lock` for its whole run: the catalogue, downloads into
+  `incoming/`, the model, the key files, the installs and the key directory. A check in another
+  app gets `Error::Busy` at once, before it sends a request or touches a file, and `Update`
+  runs it again after `BUSY_RETRY_DELAY` (2 min); in one app a second check waits for the first.
+- Each install, compaction, retrain and retirement also holds the set's `.lock` while it runs.
+  A host's `compact` or `retire_previous` that meets another app's install is `Error::Busy`, and
+  so is an install that meets them, or the short recovery `Engine::open` runs when that lock is
+  free; the check then runs again later and keeps its downloads.
+- Both apps may build a new generation's key directory at once: each writes a temporary file
+  of its own and renames the same bytes into place.
+- The locks are the OS's advisory locks (`flock`, `LockFileEx`), released when a process ends,
+  however it ends; the lock files are empty and never removed, and nothing reads them or asks
+  whether they exist.
+
 `Engine::highlights` takes the query and the
 texts of the lines the host shows, and returns for each text the span of its clause nearest the
 query as UTF-16 code-unit offsets plus the cosine, or `None`; the host draws the mark, the engine

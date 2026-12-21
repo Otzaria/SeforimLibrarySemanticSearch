@@ -182,11 +182,35 @@ impl OwnerTable {
 
 /// Build the directory of `sources` over `keys` and `extras` at `out` (through a temporary
 /// file beside it), holding about `budget` bytes of keys at once.
+///
+/// The temporary file is this writer's alone: two apps opening one new generation may build
+/// its directory at once, and both write the same bytes.
 pub fn build(
     keys: &KeyFile,
     extras: &Extras,
     sources: &[Source<'_>],
     out: &Path,
+    budget: usize,
+) -> Result<DirectorySummary, Error> {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let next = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let partial = out.with_extension(format!("okd.{}-{next}.partial", std::process::id()));
+    let built = write(keys, extras, sources, &partial, budget).and_then(|summary| {
+        std::fs::rename(&partial, out)
+            .map(|()| summary)
+            .map_err(Error::from)
+    });
+    if built.is_err() {
+        let _ = std::fs::remove_file(&partial);
+    }
+    built
+}
+
+fn write(
+    keys: &KeyFile,
+    extras: &Extras,
+    sources: &[Source<'_>],
+    partial: &Path,
     budget: usize,
 ) -> Result<DirectorySummary, Error> {
     let bases = window_bases(keys);
@@ -241,8 +265,7 @@ pub fn build(
         }
     };
 
-    let partial = out.with_extension("okd.partial");
-    let mut file = BufWriter::with_capacity(1 << 20, File::create(&partial)?);
+    let mut file = BufWriter::with_capacity(1 << 20, File::create(partial)?);
     let buckets_at = HEADER as u64;
     let buckets_len = 4 * ((1u64 << BUCKET_BITS) + 1);
     let entries_at = (buckets_at + buckets_len).div_ceil(8) * 8;
@@ -398,7 +421,6 @@ pub fn build(
     file.set_len(end)?;
     file.sync_all()?;
     drop(file);
-    std::fs::rename(&partial, out)?;
     Ok(DirectorySummary {
         bytes: end,
         windows,
@@ -518,7 +540,13 @@ impl KeyDirectory {
         if let Ok(directory) = Self::open(path, Arc::clone(&keys), extras, sources) {
             return Ok(directory);
         }
-        match build(&keys, extras, sources, path, DEFAULT_BUDGET) {
+        let built = build(&keys, extras, sources, path, DEFAULT_BUDGET);
+        // Another app's build of the same directory may have landed first, or be the one
+        // this build could not replace.
+        if let Ok(directory) = Self::open(path, Arc::clone(&keys), extras, sources) {
+            return Ok(directory);
+        }
+        match built {
             Ok(_) => Self::open(path, keys, extras, sources),
             Err(error) => {
                 log::warn!("{}: built in memory ({error})", path.display());
@@ -912,6 +940,49 @@ mod tests {
         let keys = Arc::new(KeyFile::open(&path).unwrap());
         let extras = Extras::new(1, Vec::new(), Vec::new());
         KeyDirectory::open_or_build(&dir.join("keys.okd"), keys, &extras, &sources).unwrap()
+    }
+
+    /// Two apps opening one new generation build its directory at once: each through a
+    /// file of its own, to the same bytes, and nothing is left beside it.
+    #[test]
+    fn builds_of_one_directory_at_once_do_not_meet() {
+        let dir = std::env::temp_dir().join(format!("line-keys-builds-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        drop(fixture(&dir));
+        let keys = Arc::new(KeyFile::open(&dir.join("keys.olk")).unwrap());
+        let layout = IvfLayout::open(&dir.join("base.ivf.faiss")).unwrap();
+        let extras = Extras::new(1, Vec::new(), Vec::new());
+        let id = format!("{:032x}", 1);
+        let sources = [Source {
+            id: &id,
+            layout: &layout,
+        }];
+        let out = dir.join("gen").join("keys.okd");
+        std::fs::create_dir_all(out.parent().unwrap()).unwrap();
+        std::thread::scope(|scope| {
+            let builds: Vec<_> = (0..4)
+                .map(|_| {
+                    scope.spawn(|| {
+                        KeyDirectory::open_or_build(&out, Arc::clone(&keys), &extras, &sources)
+                    })
+                })
+                .collect();
+            for built in builds {
+                assert!(built.join().unwrap().unwrap().path.is_some(), "mapped");
+            }
+        });
+        assert_eq!(
+            std::fs::read(&out).unwrap(),
+            std::fs::read(dir.join("keys.okd")).unwrap()
+        );
+        let left: Vec<_> = std::fs::read_dir(out.parent().unwrap())
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.file_name())
+            .collect();
+        assert_eq!(left, ["keys.okd"]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn books(ids: &[u32]) -> BookSet {

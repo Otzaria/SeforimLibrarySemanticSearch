@@ -20,6 +20,7 @@ use crate::model::{self, Installed};
 use crate::release_assets::{self, Extras, Retrain};
 use otzaria_semantic_search::cancellation::CancellationToken;
 use otzaria_semantic_search::errors::{SemanticSearchError, VectorStoreError};
+use otzaria_semantic_search::file_lock::FileLock;
 use otzaria_semantic_search::semantic::keyed_set::{
     self, KeyedSet, RetrainFiles, RetrainManifest, RETRAIN_FORMAT, RETRAIN_FORMAT_VERSION,
 };
@@ -42,8 +43,8 @@ pub const NETWORK_RETRY_DELAYS: [Duration; 3] = [
     Duration::from_secs(5),
     Duration::from_secs(15),
 ];
-/// The app's `_busyRetryDelay`: when another install holds the set, the check runs again after
-/// this.
+/// The app's `_busyRetryDelay`: when another install, or another app's check, holds the set,
+/// the check runs again after this.
 pub const BUSY_RETRY_DELAY: Duration = Duration::from_secs(120);
 
 /// Where the vectors releases are published: a GitHub repository's API and web bases (the
@@ -78,8 +79,8 @@ pub struct UpdateRequest {
     /// The waits before each new try of a download the network cut off; empty tries once. A
     /// local source is never tried again (`retryDelays`).
     pub network_retry_delays: Vec<Duration>,
-    /// [`Update`] runs the check again after this while another install holds the set
-    /// (`_scheduleBusyRetry`); `None` fails with [`Error::Busy`] instead.
+    /// [`Update`] runs the check again after this while another install, or another app's
+    /// check, holds the set (`_scheduleBusyRetry`); `None` fails with [`Error::Busy`] instead.
     pub busy_retry_delay: Option<Duration>,
 }
 
@@ -1260,9 +1261,17 @@ fn set_key(vectors_dir: &Path) -> PathBuf {
 /// The sets a check is running on in this process.
 static RUNNING: LazyLock<(Mutex<HashSet<PathBuf>>, Condvar)> = LazyLock::new(Default::default);
 
-/// One check at a time on a set (the app's single `_job`): a second waits for the first to end,
-/// then runs, as the app runs a request that came in during a job once it is over.
-struct Exclusive(PathBuf);
+/// Held by a check for all it does to the set, beside the `.lock` each install takes for
+/// itself: downloads, `incoming/` and the model are a check's alone.
+const UPDATE_LOCK: &str = ".update.lock";
+
+/// One check at a time on a set (the app's single `_job`): a second in this process waits for
+/// the first to end, then runs, as the app runs a request that came in during a job once it is
+/// over; one in another process is [`Error::Busy`] until it ends.
+struct Exclusive {
+    key: PathBuf,
+    file: Option<FileLock>,
+}
 
 impl Exclusive {
     fn take(vectors_dir: &Path, cancel: &CancellationToken) -> Result<Self> {
@@ -1280,18 +1289,32 @@ impl Exclusive {
                 .unwrap_or_else(|e| e.into_inner())
                 .0;
         }
+        let path = vectors_dir.join(UPDATE_LOCK);
+        let file = FileLock::try_take(&path)
+            .map_err(|e| local(format!("cannot lock {}: {e}", path.display())))?
+            .ok_or_else(|| {
+                Error::Busy(format!(
+                    "locking {}: another install or update of this vector set is running",
+                    path.display()
+                ))
+            })?;
         sets.insert(key.clone());
-        Ok(Self(key))
+        Ok(Self {
+            key,
+            file: Some(file),
+        })
     }
 }
 
 impl Drop for Exclusive {
     fn drop(&mut self) {
+        // Before the next check here is woken to take it.
+        drop(self.file.take());
         let (running, freed) = &*RUNNING;
         running
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .remove(&self.0);
+            .remove(&self.key);
         freed.notify_all();
     }
 }

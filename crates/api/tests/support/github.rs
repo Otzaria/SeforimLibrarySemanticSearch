@@ -76,7 +76,12 @@ impl FakeGithub {
     }
 
     pub fn client(&self) -> Arc<dyn HttpClient> {
-        Arc::new(Client { port: self.port })
+        client_on(self.port)
+    }
+
+    /// The port it answers on, for another process's [`client_on`].
+    pub fn port(&self) -> u16 {
+        self.port
     }
 
     pub fn put(&self, url: &str, bytes: Vec<u8>) {
@@ -339,6 +344,11 @@ fn handle(stream: TcpStream, state: &Mutex<State>) -> std::io::Result<()> {
 }
 
 /// Sends `https://<host>/<path>` to the fake at `/<host>/<path>`.
+/// A client of the stand-in answering on `port`, perhaps in another process.
+pub fn client_on(port: u16) -> Arc<dyn HttpClient> {
+    Arc::new(Client { port })
+}
+
 struct Client {
     port: u16,
 }

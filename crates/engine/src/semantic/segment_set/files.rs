@@ -3,6 +3,7 @@
 //! ```text
 //! <vectors>/
 //!   .lock                        held for install, compaction, recovery and retirement
+//!   .update.lock                 held by a host's update check for its whole run
 //!   CURRENT                      {"generation":7,"set":"gen-000007/set.json","set_sha256":"…"}
 //!   PREVIOUS                     the generation CURRENT pointed to before the last flip
 //!   segments/<sid>.oxv           immutable segments: a name never takes other bytes

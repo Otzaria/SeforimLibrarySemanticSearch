@@ -107,8 +107,16 @@ mod with_fixture {
     }
 
     fn request(vectors: &Path, fixture: &fixture::Fixture, version: u32) -> UpdateRequest {
+        request_through(vectors, fixture.github.client(), version)
+    }
+
+    fn request_through(
+        vectors: &Path,
+        client: std::sync::Arc<dyn HttpClient>,
+        version: u32,
+    ) -> UpdateRequest {
         UpdateRequest {
-            client: Some(fixture.github.client()),
+            client: Some(client),
             ..UpdateRequest::new(
                 vectors,
                 version,
@@ -1475,5 +1483,311 @@ mod with_fixture {
             .any(|l| l.contains("/releases/download/")));
         assert!(engine.reload().unwrap().reloaded);
         assert_eq!(hits(&engine, fixture::ADDED.1)[0].0, 2);
+    }
+
+    // Two apps on one set: each test below starts this test binary again as the other app,
+    // which runs `child_app` in the role it is given.
+
+    const CHILD_ROLE: &str = "SEM_API_CHILD_ROLE";
+
+    /// The other app; killed if it still runs when dropped.
+    struct OtherApp(std::process::Child);
+
+    impl OtherApp {
+        fn start(
+            role: &str,
+            vectors: &Path,
+            fixture: &fixture::Fixture,
+            version: u32,
+            signals: &Path,
+        ) -> Self {
+            let child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "with_fixture::child_app",
+                    "--nocapture",
+                    "--test-threads=1",
+                ])
+                .env(CHILD_ROLE, role)
+                .env("SEM_API_CHILD_VECTORS", vectors)
+                .env("SEM_API_CHILD_PORT", fixture.github.port().to_string())
+                .env("SEM_API_CHILD_VERSION", version.to_string())
+                .env("SEM_API_CHILD_SIGNALS", signals)
+                .spawn()
+                .unwrap();
+            Self(child)
+        }
+
+        /// Waits for it to end, which it must, and well.
+        fn finish(mut self) {
+            let mut status = None;
+            wait_for("the other app's end", || {
+                status = self.0.try_wait().unwrap();
+                status.is_some()
+            });
+            assert!(status.unwrap().success(), "the other app failed");
+        }
+
+        fn kill(mut self) {
+            self.0.kill().unwrap();
+            self.0.wait().unwrap();
+        }
+    }
+
+    impl Drop for OtherApp {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    fn wait_for(what: &str, mut done: impl FnMut() -> bool) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+        while !done() {
+            assert!(std::time::Instant::now() < deadline, "no {what}");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
+
+    /// Where the two apps leave each other word.
+    fn signals(scratch: &Scratch) -> PathBuf {
+        let dir = scratch.0.join("signals");
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn finished(update: Update) -> Result<update::UpdateOutcome> {
+        wait_for("end of the check", || {
+            update.progress().state != UpdateState::Running
+        });
+        update.wait()
+    }
+
+    /// A check that retries a busy set every 100 ms.
+    fn retrying(request: UpdateRequest) -> Update {
+        Engine::check_for_updates(UpdateRequest {
+            busy_retry_delay: Some(std::time::Duration::from_millis(100)),
+            ..request
+        })
+    }
+
+    /// Every file under `dir`, with its size.
+    fn listing(dir: &Path) -> std::collections::BTreeMap<PathBuf, u64> {
+        let mut found = std::collections::BTreeMap::new();
+        for entry in std::fs::read_dir(dir).unwrap().flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                found.extend(listing(&path));
+            } else {
+                found.insert(path, entry.metadata().unwrap().len());
+            }
+        }
+        found
+    }
+
+    /// Answers nothing: holds the check that sends through it, after saying so.
+    struct Stall(PathBuf);
+
+    impl HttpClient for Stall {
+        fn send(&self, _: &HttpRequest) -> std::io::Result<HttpResponse> {
+            std::fs::write(self.0.join("ready"), b"").unwrap();
+            loop {
+                std::thread::sleep(std::time::Duration::from_secs(3600));
+            }
+        }
+    }
+
+    /// The other app of the tests above; nothing unless one of them started it.
+    #[test]
+    fn child_app() {
+        let Ok(role) = std::env::var(CHILD_ROLE) else {
+            return;
+        };
+        let var = |name: &str| std::env::var(name).unwrap();
+        let vectors = PathBuf::from(var("SEM_API_CHILD_VECTORS"));
+        let signals = PathBuf::from(var("SEM_API_CHILD_SIGNALS"));
+        let version: u32 = var("SEM_API_CHILD_VERSION").parse().unwrap();
+        let server = github::client_on(var("SEM_API_CHILD_PORT").parse().unwrap());
+        let signal = |name: &str, text: String| std::fs::write(signals.join(name), text).unwrap();
+        match role.as_str() {
+            "check-busy" => {
+                let refused = run(&request_through(&vectors, server, version));
+                assert!(
+                    matches!(&refused, Err(Error::Busy(m)) if m.contains("another install or update")),
+                    "{refused:?}"
+                );
+            }
+            "check" => {
+                let outcome = finished(retrying(request_through(&vectors, server, version)));
+                signal("result", format!("updated={}", outcome.unwrap().updated));
+            }
+            "stalled-check" => {
+                let stall = std::sync::Arc::new(Stall(signals.clone()));
+                let ended = run(&request_through(&vectors, stall, version));
+                panic!("a stalled check ended: {ended:?}");
+            }
+            "held-set-lock" => {
+                let lock = std::fs::OpenOptions::new()
+                    .create(true)
+                    .truncate(false)
+                    .write(true)
+                    .open(vectors.join(".lock"))
+                    .unwrap();
+                lock.try_lock().unwrap();
+                signal("ready", String::new());
+                loop {
+                    std::thread::sleep(std::time::Duration::from_secs(3600));
+                }
+            }
+            "search" => {
+                let engine = open(&vectors).unwrap();
+                let answers = |engine: &Engine| {
+                    let found = engine.search(&query(), &never()).unwrap();
+                    assert!(found.semantic_available, "{:?}", found.fallback_reason);
+                    let similar = engine
+                        .similar(&SimilarRequest::new(1, 0), &never())
+                        .unwrap();
+                    let lines = |hits: &[SearchHit]| -> Vec<(u64, u64)> {
+                        hits.iter().map(|h| (h.book_id, h.line_index)).collect()
+                    };
+                    (lines(&found.hits), lines(&similar.hits))
+                };
+                let first = answers(&engine);
+                let mut searches = 0u64;
+                signal("progress", "0".into());
+                while !signals.join("stop").exists() {
+                    assert_eq!(answers(&engine), first, "after {searches} searches");
+                    searches += 1;
+                    signal("progress", searches.to_string());
+                }
+                assert!(engine.reload().unwrap().reloaded);
+                assert_eq!(engine.library_version().unwrap(), version);
+                assert_eq!(
+                    hits(&engine, fixture::ADDED_V32.1)[0].0,
+                    fixture::ADDED_V32.0
+                );
+            }
+            other => panic!("no role {other}"),
+        }
+    }
+
+    /// Two apps check one set at once. While the first runs, the second is refused before it
+    /// sends anything or touches a file of the set — the first's downloads included — or,
+    /// with the app's busy retry, waits, then finds the set up to date.
+    #[test]
+    fn two_apps_checking_one_set_take_turns() {
+        let scratch = Scratch::new("apps-check");
+        let fixture = fixture::write(&scratch.0.join("fixture"));
+        let vectors = scratch.0.join("vectors");
+        let signals = signals(&scratch);
+        let gate = std::sync::Arc::new(Gate {
+            inner: fixture.github.client(),
+            held: Mutex::new(None),
+            changed: Default::default(),
+            senders: Mutex::default(),
+        });
+        let mine = std::thread::spawn({
+            let request = UpdateRequest {
+                client: Some(gate.clone()),
+                ..request(&vectors, &fixture, 30)
+            };
+            move || run(&request)
+        });
+        gate.wait_until(Some(true));
+        let (sent, files) = (fixture.github.log().len(), listing(&vectors));
+
+        OtherApp::start("check-busy", &vectors, &fixture, 30, &signals).finish();
+        assert_eq!(listing(&vectors), files, "the refused app touched the set");
+        let other = OtherApp::start("check", &vectors, &fixture, 30, &signals);
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        assert_eq!(fixture.github.log().len(), sent, "the other app sent");
+        assert_eq!(listing(&vectors), files, "the waiting app touched the set");
+
+        gate.release();
+        assert!(mine.join().unwrap().unwrap().updated);
+        other.finish();
+        assert_eq!(
+            std::fs::read_to_string(signals.join("result")).unwrap(),
+            "updated=false"
+        );
+        let left = listing(&vectors.join("incoming"));
+        assert!(left.is_empty(), "{left:?}");
+        let found = open(&vectors).unwrap().search(&query(), &never()).unwrap();
+        assert_eq!((found.hits[0].book_id, found.hits[0].line_index), (1, 2));
+    }
+
+    /// An app searching a set keeps getting the same answers while another app installs
+    /// deltas and compacts, each collecting the generation the searching app has open; it
+    /// then reloads onto the newest.
+    #[test]
+    fn an_app_searching_while_another_updates_keeps_answering() {
+        let (scratch, fixture, vectors, engine) = installed("apps-search");
+        let signals = signals(&scratch);
+        let searches = || -> u64 {
+            std::fs::read_to_string(signals.join("progress"))
+                .ok()
+                .and_then(|n| n.parse().ok())
+                .unwrap_or(0)
+        };
+        let more_searches = || {
+            let now = searches();
+            wait_for("more searches", || searches() >= now + 3);
+        };
+        let other = OtherApp::start("search", &vectors, &fixture, 32, &signals);
+        wait_for("first searches", || searches() >= 3);
+
+        fixture.publish_base(31);
+        fixture.publish_delta(30, 31);
+        let newer = run(&request(&vectors, &fixture, 31)).unwrap();
+        assert_eq!(newer.packages[0].release_tag, fixture::delta_tag(31));
+        #[cfg(unix)]
+        assert!(
+            !vectors.join("gen-000001").exists(),
+            "collected though the other app maps it"
+        );
+        more_searches();
+        fixture.publish_base(32);
+        fixture.publish_delta(31, 32);
+        assert_eq!(run(&request(&vectors, &fixture, 32)).unwrap().to, Some(32));
+        more_searches();
+        assert!(engine.reload().unwrap().reloaded);
+        let compact = CompactPolicy {
+            force: Some(true),
+            ..Default::default()
+        };
+        assert!(engine.compact(&compact, &never()).unwrap().compacted);
+        more_searches();
+
+        std::fs::write(signals.join("stop"), b"").unwrap();
+        other.finish();
+    }
+
+    /// An app killed while it holds the set — an install's lock, or a check under way —
+    /// leaves no lock behind: the OS drops it with the process. Until then a check here is
+    /// busy; after, it goes ahead.
+    #[test]
+    fn an_app_killed_holding_the_set_leaves_no_lock() {
+        let (scratch, fixture, vectors, engine) = installed("apps-killed");
+        let signals = signals(&scratch);
+        for (role, version) in [("held-set-lock", 31), ("stalled-check", 32)] {
+            fixture.publish_base(version);
+            fixture.publish_delta(version - 1, version);
+            let _ = std::fs::remove_file(signals.join("ready"));
+            let other = OtherApp::start(role, &vectors, &fixture, version, &signals);
+            wait_for("hold on the set", || signals.join("ready").exists());
+            let refused = run(&request(&vectors, &fixture, version));
+            assert!(
+                matches!(&refused, Err(Error::Busy(m)) if m.contains("another install")),
+                "{role}: {refused:?}"
+            );
+            other.kill();
+            let outcome = finished(retrying(request(&vectors, &fixture, version))).unwrap();
+            assert_eq!(outcome.to, Some(version), "{role}");
+        }
+        assert!(engine.reload().unwrap().reloaded);
+        assert_eq!(
+            hits(&engine, fixture::ADDED_V32.1)[0].0,
+            fixture::ADDED_V32.0
+        );
     }
 }
