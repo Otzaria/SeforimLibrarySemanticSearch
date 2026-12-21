@@ -268,6 +268,11 @@ impl Setup {
     }
 
     fn update(&self, tag: &str) -> Res<UpdateOutcome> {
+        self.update_with(tag, true)
+    }
+
+    /// `retry`: the app's tries again of a download the network cut; without them it fails.
+    fn update_with(&self, tag: &str, retry: bool) -> Res<UpdateOutcome> {
         self.client.log.lock().unwrap().clear();
         let mut request = UpdateRequest::new(
             &self.dir,
@@ -281,6 +286,9 @@ impl Setup {
         );
         request.library_tag = Some(tag.to_string());
         request.client = Some(self.client.clone());
+        if !retry {
+            request.network_retry_delays.clear();
+        }
         let started = Instant::now();
         let update = Engine::check_for_updates(request);
         let outcome = update.wait().map_err(|e| {
@@ -508,12 +516,13 @@ fn nothing_installed(setup: &Setup) -> Res<()> {
     Ok(())
 }
 
-/// One update to the base that must fail under `fault`; the error, and nothing installed.
+/// One update to the base, trying each download once, that must fail under `fault`; the
+/// error, and nothing installed.
 /// `expect` is what the error must say (any one of them): a failure for another reason, such
 /// as GitHub's rate limit, is no pass.
 fn must_fail(setup: &Setup, what: &str, fault: Fault, expect: &[&str]) -> Res<()> {
     *setup.client.fault.lock().unwrap() = fault;
-    let result = setup.update(&setup.base_tag);
+    let result = setup.update_with(&setup.base_tag, false);
     *setup.client.fault.lock().unwrap() = Fault::None;
     match result {
         Ok(outcome) => Err(format!("FAIL {what}: the update succeeded: {outcome:?}")),
