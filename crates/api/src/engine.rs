@@ -742,10 +742,15 @@ impl Engine {
         )
     }
 
-    /// The clause vectors [`Self::highlights`] compares, for its calibration test.
+    /// The clause vectors [`Self::highlights`] compares, for its calibration test: the
+    /// highlight session's, loaded first, or the query session's, which serves until then.
     #[cfg(test)]
-    pub(crate) fn highlight_vectors(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>> {
+    pub(crate) fn highlight_vectors(&self, texts: &[&str], loaded: bool) -> Result<Vec<Vec<f32>>> {
         let cancel = CancellationToken::new();
+        if !loaded {
+            return Ok(self.coordinator.embed_passages(texts, &cancel)?);
+        }
+        self.coordinator.wait_for_highlight_session();
         Ok(self.coordinator.embed_for_highlights(texts, &cancel)?)
     }
 

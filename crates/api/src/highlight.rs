@@ -911,69 +911,79 @@ mod tests {
         let first_max = |values: &[f32]| {
             (0..values.len()).fold(0, |best, i| if values[i] > values[best] { i } else { best })
         };
-        let (mut labelled, mut nearest, mut marked, mut overlap, mut first) = (0, 0, 0, 0, 0);
-        let (mut unlabelled, mut abstained) = (0, 0);
-        for line in std::fs::read_to_string(path).unwrap().lines() {
-            let item: Item = serde_json::from_str(line).unwrap();
-            let clauses = clauses_in_parts(&item.text);
-            assert_eq!(
-                clauses.len(),
-                item.clauses,
-                "clause rules changed: relabel {line}"
-            );
-            let texts: Vec<&str> = clauses.iter().map(|(c, _)| &item.text[c.clone()]).collect();
-            let query = engine
-                .embed(&[&item.query], false, &never)
-                .unwrap()
-                .remove(0);
-            let vectors = engine.highlight_vectors(&texts).unwrap();
-            let wanted: HashSet<String> = tokens(&item.query).into_iter().collect();
-            let shared: Vec<usize> = texts
-                .iter()
-                .map(|t| tokens(t).iter().filter(|t| wanted.contains(*t)).count())
-                .collect();
-            let chosen = preselect(&shared, MAX_CLAUSES_PER_LINE);
-            let scores: Vec<f32> = chosen
-                .iter()
-                .map(|&c| cosine(&query, &vectors[c]))
-                .collect();
-            let decision =
-                decisive(&shared).or_else(|| clear_best(&scores).map(|(best, _)| chosen[best]));
-            let found = engine
-                .highlights(
-                    &HighlightRequest::new(&item.query, vec![item.text.clone()]),
-                    &never,
-                )
-                .unwrap();
-            assert_eq!(found[0].is_some(), decision.is_some(), "{line}");
-            let shared: Vec<f32> = shared.iter().map(|&n| n as f32).collect();
-            match item.label {
-                Some(answers) => {
-                    labelled += 1;
-                    nearest += usize::from(answers.contains(&chosen[first_max(&scores)]));
-                    marked += usize::from(decision.is_some_and(|c| answers.contains(&c)));
-                    overlap += usize::from(answers.contains(&first_max(&shared)));
-                    first += usize::from(answers.contains(&0));
+        // The query session serves highlights until theirs loads; both are held to it.
+        for loaded in [false, true] {
+            let (mut labelled, mut nearest, mut marked, mut overlap, mut first) = (0, 0, 0, 0, 0);
+            let (mut unlabelled, mut abstained) = (0, 0);
+            for line in std::fs::read_to_string(path).unwrap().lines() {
+                let item: Item = serde_json::from_str(line).unwrap();
+                let clauses = clauses_in_parts(&item.text);
+                assert_eq!(
+                    clauses.len(),
+                    item.clauses,
+                    "clause rules changed: relabel {line}"
+                );
+                let texts: Vec<&str> = clauses.iter().map(|(c, _)| &item.text[c.clone()]).collect();
+                let query = engine
+                    .embed(&[&item.query], false, &never)
+                    .unwrap()
+                    .remove(0);
+                let vectors = engine.highlight_vectors(&texts, loaded).unwrap();
+                let wanted: HashSet<String> = tokens(&item.query).into_iter().collect();
+                let shared: Vec<usize> = texts
+                    .iter()
+                    .map(|t| tokens(t).iter().filter(|t| wanted.contains(*t)).count())
+                    .collect();
+                let chosen = preselect(&shared, MAX_CLAUSES_PER_LINE);
+                let scores: Vec<f32> = chosen
+                    .iter()
+                    .map(|&c| cosine(&query, &vectors[c]))
+                    .collect();
+                let decision =
+                    decisive(&shared).or_else(|| clear_best(&scores).map(|(best, _)| chosen[best]));
+                if loaded {
+                    let found = engine
+                        .highlights(
+                            &HighlightRequest::new(&item.query, vec![item.text.clone()]),
+                            &never,
+                        )
+                        .unwrap();
+                    assert_eq!(found[0].is_some(), decision.is_some(), "{line}");
                 }
-                None => {
-                    unlabelled += 1;
-                    abstained += usize::from(decision.is_none());
+                let shared: Vec<f32> = shared.iter().map(|&n| n as f32).collect();
+                match item.label {
+                    Some(answers) => {
+                        labelled += 1;
+                        nearest += usize::from(answers.contains(&chosen[first_max(&scores)]));
+                        marked += usize::from(decision.is_some_and(|c| answers.contains(&c)));
+                        overlap += usize::from(answers.contains(&first_max(&shared)));
+                        first += usize::from(answers.contains(&0));
+                    }
+                    None => {
+                        unlabelled += 1;
+                        abstained += usize::from(decision.is_none());
+                    }
                 }
             }
+            let share = |n: usize, of: usize| n as f64 / of as f64;
+            println!(
+                "{} {labelled} labelled: nearest {:.3}, marked {:.3}, most shared words {:.3}, \
+                 first clause {:.3}; {unlabelled} with no answer: abstained {:.3}; joint {:.3}",
+                if loaded {
+                    "highlight session:"
+                } else {
+                    "query session:"
+                },
+                share(nearest, labelled),
+                share(marked, labelled),
+                share(overlap, labelled),
+                share(first, labelled),
+                share(abstained, unlabelled),
+                share(marked + abstained, labelled + unlabelled)
+            );
+            assert!(nearest > overlap && overlap > first);
+            assert!(share(marked, labelled) >= share(nearest, labelled) - 0.02);
+            assert!(share(abstained, unlabelled) >= 0.9);
         }
-        let share = |n: usize, of: usize| n as f64 / of as f64;
-        println!(
-            "{labelled} labelled: nearest {:.3}, marked {:.3}, most shared words {:.3}, \
-             first clause {:.3}; {unlabelled} with no answer: abstained {:.3}; joint {:.3}",
-            share(nearest, labelled),
-            share(marked, labelled),
-            share(overlap, labelled),
-            share(first, labelled),
-            share(abstained, unlabelled),
-            share(marked + abstained, labelled + unlabelled)
-        );
-        assert!(nearest > overlap && overlap > first);
-        assert!(share(marked, labelled) >= share(nearest, labelled) - 0.02);
-        assert!(share(abstained, unlabelled) >= 0.9);
     }
 }

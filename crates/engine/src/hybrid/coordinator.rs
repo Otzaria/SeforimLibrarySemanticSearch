@@ -282,6 +282,12 @@ impl SemanticSide {
         }
     }
 
+    fn wait_for_highlight_session(&self) {
+        if let Self::Official(index) = self {
+            index.wait_for_highlight_session();
+        }
+    }
+
     /// Query the foundational books with `share` of `top_k` and append the lines `main`
     /// lacks; the hits that query scanned, 0 when it did not run or failed.
     ///
@@ -877,6 +883,14 @@ impl HybridCoordinator {
             .as_ref()
             .ok_or_else(no_semantic_index)?
             .embed_for_highlights(texts, cancel)
+    }
+
+    /// See [`OfficialSemanticIndex::wait_for_highlight_session`].
+    pub fn wait_for_highlight_session(&self) {
+        let semantic_guard = self.semantic.read().unwrap_or_else(|e| e.into_inner());
+        if let Some(semantic) = semantic_guard.as_ref() {
+            semantic.wait_for_highlight_session();
+        }
     }
 
     /// Each query's vector as [`Self::embed_query_cached`] gives it, in order: what a host

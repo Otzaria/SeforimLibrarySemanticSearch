@@ -198,6 +198,20 @@ a real search for the query (the first three such lines per query), labelled wit
   on x86. The whole process after highlights is 744 MB on the M4 (main: 326–376) and 556 MB anonymous on x86
   (main: 296–303), plus ~850 MB of mapped IVF pages after searches on either, which the system reclaims. The
   session was first committed from the rewritten graph in memory: +770–840 MB on the M4, so it is a file now.
+  The session is held only while highlighting: loaded in the background by the first call (served meanwhile by
+  the query session, same calibration), dropped after 120 s without a call. Measured the same way (2026-12-21):
+
+  | | M4 footprint | x86 2 CPUs, anon (glibc) | Windows 2 CPUs, private |
+  |---|---|---|---|
+  | Query session alone | 329–348 MB | 285 MB | 275 MB |
+  | Highlight session loaded | +265 MB | +215–230 MB | +270 MB |
+  | After the idle drop | +27 MB first, ~250–290 MB over 30 reloads (allocator's free cache, bounded) | ±0 after `malloc_trim` (+70–170 without) | +2–9 MB, no call needed |
+  | First screen while absent / after a drop | 0.4–0.5 s (query session, load running beside it) | | |
+  | Screen / pending line, loaded | 0.15 s / 11–15 ms | 0.3 s / ~40 ms | 0.47 s / – |
+
+  Live allocations stay the same over reloads on the M4 (278.7 MB, same count, `vmmap`); what grows is macOS
+  malloc's free large regions, which `malloc_zone_pressure_relief` does not return. A CPU arena off for this
+  session left less after a drop on the M4 but slowed Windows 5–10%, so the default stays.
   The x86 "2 CPUs" (`AllowedCPUs=4,5`) are the two threads of one physical core. Also measured, in Python on ORT
   1.28 (screen means, the M4 under load ~6; float `MatMul` vectors equal the default's, cosine 1.00000):
 

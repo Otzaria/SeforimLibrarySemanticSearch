@@ -44,7 +44,8 @@ use crate::semantic::versioning::{
 use std::collections::BTreeSet;
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
 
 /// The default store: `otzaria-oxv` segments, format 2, in the `i8-sym-vec` codec — what
 /// a plan declares, and what every release of the anchor family is.
@@ -216,38 +217,181 @@ fn verify_passage_membership(
     Ok(())
 }
 
-/// A second session of the query graph for highlights, loaded on the first: int8
-/// arithmetic, so that a run does not dequantize every weight
-/// ([`EmbeddingDeployment::int8_arithmetic`]); never for a stored vector.
-struct LazyHighlightRuntime {
+/// How long the highlight session stays loaded after the last highlight call. Two minutes
+/// outlast a pause to read a screen of results, so steady scrolling keeps it; after them
+/// the reader has left the results, and its memory (~250–350 MB) goes back. Reloading
+/// costs a few seconds of one core in the background, and no call waits for it.
+const HIGHLIGHT_SESSION_IDLE: Duration = Duration::from_secs(120);
+
+/// A second session of the query graph for highlights: int8 arithmetic, so that a run
+/// does not dequantize every weight ([`EmbeddingDeployment::int8_arithmetic`]); never for
+/// a stored vector. Loaded in the background by the first call that finds it absent, which
+/// the query session serves meanwhile, and dropped after [`HIGHLIGHT_SESSION_IDLE`]
+/// without a call.
+struct LazyHighlightRuntime(Arc<HighlightSession>);
+
+struct HighlightSession {
     config: EmbeddingConfig,
     deployment: EmbeddingDeployment,
     /// The query runtime's package, which this one must load too.
     checksum: String,
-    runtime: Mutex<Option<EmbeddingRuntime>>,
+    idle: Duration,
+    state: Mutex<HighlightState>,
+    changed: Condvar,
+}
+
+#[derive(Default)]
+struct HighlightState {
+    /// Shared with the calls running on it, so a drop waits for none of them.
+    runtime: Option<Arc<EmbeddingRuntime>>,
+    loading: bool,
+    /// A load failed: the query session serves every call from then on.
+    failed: bool,
+    last_call: Option<Instant>,
+    /// The index is gone; the thread keeping the session ends.
+    closed: bool,
 }
 
 impl LazyHighlightRuntime {
-    fn embed(
-        &self,
-        texts: &[&str],
-        cancel: &CancellationToken,
-    ) -> Result<Vec<Vec<f32>>, SemanticSearchError> {
-        let mut loaded = self.runtime.lock().unwrap_or_else(PoisonError::into_inner);
-        cancel.checkpoint()?;
-        if loaded.is_none() {
-            let mut runtime =
-                EmbeddingRuntime::with_deployment(self.config.clone(), self.deployment.clone());
-            runtime.load()?;
-            if runtime.model_checksum() != Some(self.checksum.as_str()) {
-                return Err(SemanticSearchError::Config(
-                    "the query package changed after it was opened".to_string(),
-                ));
+    fn new(config: EmbeddingConfig, deployment: EmbeddingDeployment, checksum: String) -> Self {
+        Self::with_idle(config, deployment, checksum, HIGHLIGHT_SESSION_IDLE)
+    }
+
+    fn with_idle(
+        config: EmbeddingConfig,
+        deployment: EmbeddingDeployment,
+        checksum: String,
+        idle: Duration,
+    ) -> Self {
+        Self(Arc::new(HighlightSession {
+            config,
+            deployment,
+            checksum,
+            idle,
+            state: Mutex::default(),
+            changed: Condvar::new(),
+        }))
+    }
+
+    /// The texts embedded by the session, or `None` while it is not loaded, after starting
+    /// its load if none is under way.
+    fn try_embed(&self, texts: &[&str]) -> Result<Option<Vec<Vec<f32>>>, SemanticSearchError> {
+        let Some(runtime) = self.called() else {
+            return Ok(None);
+        };
+        Ok(Some(runtime.embed_padded(texts)?))
+    }
+
+    /// The loaded session, after noting the call; `None` after starting its load if none
+    /// is under way.
+    fn called(&self) -> Option<Arc<EmbeddingRuntime>> {
+        let mut state = self.0.lock();
+        state.last_call = Some(Instant::now());
+        if state.runtime.is_none() && !(state.loading || state.failed || state.closed) {
+            state.loading = true;
+            let session = Arc::clone(&self.0);
+            let spawned = std::thread::Builder::new()
+                .name("highlight-session".to_string())
+                .spawn(move || session.keep());
+            if let Err(e) = spawned {
+                log::warn!("highlights stay on the query session: no thread to load theirs: {e}");
+                state.loading = false;
+                state.failed = true;
             }
-            *loaded = Some(runtime);
         }
-        cancel.checkpoint()?;
-        Ok(loaded.as_ref().expect("loaded above").embed_padded(texts)?)
+        state.runtime.clone()
+    }
+
+    /// Until no load is under way, starting one if the session is absent: for tests and
+    /// measurements that need the session's own vectors.
+    fn wait_until_loaded(&self) {
+        drop(self.called());
+        let mut state = self.0.lock();
+        while state.loading {
+            state = self.0.wait(state, None);
+        }
+    }
+}
+
+impl Drop for LazyHighlightRuntime {
+    fn drop(&mut self) {
+        self.0.lock().closed = true;
+        self.0.changed.notify_all();
+    }
+}
+
+impl HighlightSession {
+    fn lock(&self) -> MutexGuard<'_, HighlightState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn wait<'a>(
+        &self,
+        state: MutexGuard<'a, HighlightState>,
+        timeout: Option<Duration>,
+    ) -> MutexGuard<'a, HighlightState> {
+        match timeout {
+            Some(timeout) => {
+                self.changed
+                    .wait_timeout(state, timeout)
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .0
+            }
+            None => self
+                .changed
+                .wait(state)
+                .unwrap_or_else(PoisonError::into_inner),
+        }
+    }
+
+    fn load(&self) -> Result<EmbeddingRuntime, SemanticSearchError> {
+        let mut runtime =
+            EmbeddingRuntime::with_deployment(self.config.clone(), self.deployment.clone());
+        runtime.load()?;
+        if runtime.model_checksum() != Some(self.checksum.as_str()) {
+            return Err(SemanticSearchError::Config(
+                "the query package changed after it was opened".to_string(),
+            ));
+        }
+        Ok(runtime)
+    }
+
+    /// The session's thread: load it, then drop it once idle or the index closes.
+    fn keep(&self) {
+        let loaded = self.load();
+        let mut state = self.lock();
+        state.loading = false;
+        match loaded {
+            Ok(runtime) => state.runtime = Some(Arc::new(runtime)),
+            Err(e) => {
+                log::warn!("highlights stay on the query session: theirs did not load: {e}");
+                state.failed = true;
+            }
+        }
+        self.changed.notify_all();
+        while state.runtime.is_some() {
+            let since = state.last_call.map_or(self.idle, |at| at.elapsed());
+            if state.closed || since >= self.idle {
+                let runtime = state.runtime.take();
+                drop(state);
+                drop(runtime);
+                return_freed_memory();
+                log::info!("highlight session dropped after {:?} without a call", since);
+                return;
+            }
+            state = self.wait(state, Some(self.idle - since));
+        }
+    }
+}
+
+/// Hand the pages a dropped session freed back to the system where its allocator keeps
+/// them: glibc held 70–170 MB of a highlight session until `malloc_trim` (x86, two CPUs).
+/// Windows returned it all on the drop; macOS's `malloc_zone_pressure_relief` freed none.
+fn return_freed_memory() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    // SAFETY: `malloc_trim` takes no pointer and only releases free memory.
+    unsafe {
+        libc::malloc_trim(0);
     }
 }
 
@@ -555,12 +699,11 @@ impl OfficialSemanticIndex {
                 passage
             });
         let highlight = match (&passage, runtime.model_checksum()) {
-            (None, Some(checksum)) => Some(LazyHighlightRuntime {
-                config: runtime_config,
-                deployment: highlight_deployment,
-                checksum: checksum.to_string(),
-                runtime: Mutex::new(None),
-            }),
+            (None, Some(checksum)) => Some(LazyHighlightRuntime::new(
+                runtime_config,
+                highlight_deployment,
+                checksum.to_string(),
+            )),
             _ => None,
         };
         let book_count = set.book_count();
@@ -912,7 +1055,8 @@ impl OfficialSemanticIndex {
 
     /// Each text as [`Self::embed_passages`] embeds it, for comparing with a query within one
     /// call (highlights), never for storing: where the query graph embeds passages, by a
-    /// second session of it loaded on the first call, with int8 arithmetic.
+    /// second session of it with int8 arithmetic once loaded, which the first call starts
+    /// in the background; by the query session until then.
     pub fn embed_for_highlights(
         &self,
         texts: &[&str],
@@ -933,7 +1077,19 @@ impl OfficialSemanticIndex {
             })
             .collect();
         let inputs: Vec<&str> = inputs.iter().map(String::as_str).collect();
-        highlight.embed(&inputs, cancel)
+        cancel.checkpoint()?;
+        match highlight.try_embed(&inputs)? {
+            Some(vectors) => Ok(vectors),
+            None => Ok(self.runtime.embed_padded(&inputs)?),
+        }
+    }
+
+    /// Until the highlight session [`Self::embed_for_highlights`] uses is loaded, starting
+    /// its load: for tests and measurements that need its vectors.
+    pub fn wait_for_highlight_session(&self) {
+        if let Some(highlight) = &self.highlight {
+            highlight.wait_until_loaded();
+        }
     }
 
     /// Open the generation `CURRENT` names now, if it is not the open one, keeping the
@@ -1697,6 +1853,71 @@ mod tests {
         let local = LocalModel::of_family(PathBuf::from("query.int8.onnx"), &identity, "int8");
         assert_eq!(local.max_tokens, 256);
         assert_eq!(local.query_max_tokens, Some(128));
+    }
+
+    #[test]
+    fn highlight_session_loads_in_the_background_and_is_dropped_when_idle() {
+        let dir = TempDir::new("official_highlight_session");
+        let (model_path, vectors, model) = installed(&dir);
+        let mut index =
+            OfficialSemanticIndex::open(config(&vectors, &model_path, &model, "int8")).unwrap();
+        let session = &index
+            .highlight
+            .take()
+            .expect("the query graph embeds passages")
+            .0;
+        let idle = Duration::from_millis(300);
+        index.highlight = Some(LazyHighlightRuntime::with_idle(
+            session.config.clone(),
+            session.deployment.clone(),
+            session.checksum.clone(),
+            idle,
+        ));
+        let session = Arc::downgrade(&index.highlight.as_ref().unwrap().0);
+        let loaded = || {
+            session
+                .upgrade()
+                .unwrap()
+                .lock()
+                .runtime
+                .as_ref()
+                .map(Arc::downgrade)
+        };
+        let never = CancellationToken::new();
+        let texts = ["והארץ היתה תהו ובהו"];
+        let passages = index.embed_passages(&texts, &never).unwrap();
+
+        // Absent: the query session serves, and the load starts.
+        assert_eq!(
+            index.embed_for_highlights(&texts, &never).unwrap(),
+            passages
+        );
+        index.wait_for_highlight_session();
+        let runtime = loaded().expect("loaded in the background");
+        assert_eq!(
+            index.embed_for_highlights(&texts, &never).unwrap(),
+            passages
+        );
+
+        // Idle: dropped, and nothing else holds it.
+        let until = Instant::now() + Duration::from_secs(10);
+        while runtime.upgrade().is_some() && Instant::now() < until {
+            std::thread::sleep(idle / 4);
+        }
+        assert!(runtime.upgrade().is_none() && loaded().is_none());
+
+        // The next call loads it again; closing the index ends its thread.
+        assert_eq!(
+            index.embed_for_highlights(&texts, &never).unwrap(),
+            passages
+        );
+        index.wait_for_highlight_session();
+        assert!(loaded().is_some());
+        drop(index);
+        while session.upgrade().is_some() && Instant::now() < until {
+            std::thread::sleep(idle / 4);
+        }
+        assert!(session.upgrade().is_none(), "the session's thread ended");
     }
 
     #[test]
