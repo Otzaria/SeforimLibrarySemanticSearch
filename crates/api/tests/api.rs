@@ -589,7 +589,11 @@ mod with_fixture {
         drop(engine);
         std::fs::remove_file(vectors.join("keys/v30.olk")).unwrap();
         let error = open(&vectors).err().unwrap();
-        assert!(error.to_string().contains("keys/v30.olk"), "{error}");
+        let file = Path::new("keys").join("v30.olk");
+        assert!(
+            error.to_string().contains(&*file.to_string_lossy()),
+            "{error}"
+        );
     }
 
     /// A set this build does not open (damaged, of a line recipe it no longer writes, or
