@@ -54,7 +54,7 @@ Created by pcinfogmach for use with the Otzaria and Kitvei HaKodesh programs.
 - ⬜ Retrain in the vector build
 - ⬜ Instant highlights for the visible window on weak devices
 - ✅ ONNX Runtime comes from the host: Otzaria ships Microsoft's official 1.28.0 and passes its path (`OpenRequest::onnx_runtime`); without it the engine reports `OnnxRuntimeUnavailable`
-- ⬜ Publish test to a prerelease, installed end to end through the engine's update check
+- ✅ Publish test to a prerelease, installed end to end through the engine's update check (real pipeline publishing to a fork; a device on Windows and Linux downloads the model, installs the base, searches, then takes only the delta)
 - ⬜ Built-in default release and catalogue locations (overridable for a mirror); until then the host passes them
 - ⬜ Plug the engine into Otzaria, including merging with word-search results, and a prompt to download and install ONNX Runtime when it is missing
 - ⬜ Optional reranker — assessed and set aside for now: too slow on devices ([notes](docs/RERANKER.md))
