@@ -806,6 +806,40 @@ mod with_fixture {
         assert_eq!(std::fs::read_dir(&incoming).unwrap().count(), 0);
     }
 
+    /// A part already whole (the check before its rename cut short) is taken without a range
+    /// past its end; an overlong one is fetched again.
+    #[test]
+    fn over_http_a_whole_or_overlong_part() {
+        for (name, extra) in [("whole", &b""[..]), ("overlong", &b"junk"[..])] {
+            let scratch = Scratch::new(name);
+            let fixture = fixture::write(&scratch.0.join("fixture"));
+            let vectors = scratch.0.join("vectors");
+            let manifest = fixture::read_manifest(&fixture.out, 30);
+            let file = &manifest.files[0];
+            let mut bytes =
+                std::fs::read(fixture.out.join("release-v30").join(&file.file)).unwrap();
+            bytes.extend_from_slice(extra);
+            let incoming = vectors.join("incoming");
+            std::fs::create_dir_all(&incoming).unwrap();
+            std::fs::write(incoming.join(format!("dl-{}.part", file.sha256)), &bytes).unwrap();
+
+            let outcome = check_for_updates(
+                &request(&vectors, &fixture, 30),
+                &snapshot(),
+                &CancellationToken::new(),
+            )
+            .unwrap();
+            assert_eq!(outcome.to, Some(fixture::LIBRARY_VERSION), "{name}");
+            let fetched = fixture
+                .github
+                .log()
+                .iter()
+                .filter(|l| l.ends_with(&file.file))
+                .count();
+            assert_eq!(fetched, usize::from(!extra.is_empty()), "{name}");
+        }
+    }
+
     /// A base with its key file, then the delta to the next version with the key delta: the
     /// update writes each version's key file before the install, and searches resolve over
     /// it.

@@ -296,6 +296,16 @@ impl Fetcher<'_> {
             self.add(file.size);
             return Ok(done);
         }
+        // A whole or overlong part (a check cut short, a server that sent too much): a range
+        // from its end would be refused, so its hash settles it.
+        if fs::metadata(&part).is_ok_and(|m| m.len() >= file.size) {
+            if sha256_of(&part)? == sha {
+                fs::rename(&part, &done).map_err(local)?;
+                self.add(file.size);
+                return Ok(done);
+            }
+            fs::remove_file(&part).map_err(local)?;
+        }
         self.add(
             fs::metadata(&part)
                 .map(|m| m.len().min(file.size))

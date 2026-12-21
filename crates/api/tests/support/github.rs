@@ -275,6 +275,11 @@ fn answer(state: &State, target: &str, start: usize) -> Answer {
         };
     }
     match state.files.get(path) {
+        Some(bytes) if start > 0 && start >= bytes.len() => Answer {
+            status: 416,
+            headers: Vec::new(),
+            body: Vec::new(),
+        },
         Some(bytes) => Answer {
             status: if start > 0 { 206 } else { 200 },
             headers: Vec::new(),
@@ -314,6 +319,7 @@ fn handle(stream: TcpStream, state: &Mutex<State>) -> std::io::Result<()> {
     let reason = match found.status {
         200 => "OK",
         206 => "Partial Content",
+        416 => "Range Not Satisfiable",
         404 => "Not Found",
         _ => "Unavailable",
     };
