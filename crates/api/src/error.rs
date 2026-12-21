@@ -26,14 +26,21 @@ pub enum Error {
     /// server said.
     #[error("{detail}")]
     RateLimited {
+        /// When the limit lifts; `None` when the server did not say.
         reset_at: Option<SystemTime>,
+        /// The message, naming what was refused.
         detail: String,
     },
     /// The disk lacks the space the work needs (`insufficientDiskSpace`).
     #[error(
         "Not enough free space: the operation needs {needed} byte(s) and {available} are available"
     )]
-    InsufficientSpace { needed: u64, available: u64 },
+    InsufficientSpace {
+        /// Bytes the operation needs.
+        needed: u64,
+        /// Bytes free.
+        available: u64,
+    },
     /// Another install or compaction holds the set (`vectorsBusy`); try again later.
     #[error("{0}")]
     Busy(String),
@@ -67,6 +74,7 @@ impl Error {
     }
 }
 
+/// A result with this crate's [`Error`].
 pub type Result<T> = std::result::Result<T, Error>;
 
 fn is_lock_held(error: &ArtifactError) -> bool {

@@ -46,11 +46,15 @@ pub enum NearestPool {
 /// Lines `from_line` to `to_line` of a book, both included.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LineSpan {
+    /// The book's `book.id`.
     pub book_id: u64,
+    /// The first line's `lineIndex`.
     pub from_line: u64,
+    /// The last line's `lineIndex`.
     pub to_line: u64,
 }
 
+/// The lines nearest several points: see [`Engine::nearest`].
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NearestRequest {
     /// 1 to [`MAX_NEAREST_POINTS`].
@@ -64,6 +68,7 @@ pub struct NearestRequest {
     pub exclude: Vec<LineSpan>,
     /// Lines scoring under it are dropped.
     pub min_score: Option<f32>,
+    /// How the points' lines are returned.
     pub pool: NearestPool,
     /// [`NearestPool::Best`] only: the most vectors pooled before they are resolved, 1 to
     /// [`MAX_NEAREST_CANDIDATES`]. The best-scored are kept.
@@ -73,10 +78,14 @@ pub struct NearestRequest {
     pub rescore: bool,
 }
 
+/// One line a point found.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct NearestHit {
+    /// The line's `book.id`.
     pub book_id: u64,
+    /// The line's `lineIndex` in its book.
     pub line_index: u64,
+    /// The window of the line whose vector matched; 0 is its first.
     pub window: u8,
     /// The line's similarity to the point that found it best, under the search's window and
     /// alias penalties.
@@ -88,21 +97,28 @@ pub struct NearestHit {
     pub point_scores: Vec<f32>,
 }
 
+/// What [`Engine::nearest`] found.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct NearestResponse {
     /// [`NearestPool::Best`]: every line found, best first. Empty for `PerPoint`.
     pub hits: Vec<NearestHit>,
     /// [`NearestPool::PerPoint`]: one list per point, each best first. Empty for `Best`.
     pub per_point: Vec<Vec<NearestHit>>,
+    /// The set generation searched.
     pub generation: u64,
+    /// The library version that generation stands at.
     pub vectors_library_version: u32,
     /// Vectors found that no line of the admitted books holds.
     pub unresolved: u32,
     /// [`NearestPool::Best`] pooled more vectors than `max_candidates` and kept the best.
     pub truncated: bool,
+    /// Time spent embedding the points' texts, in milliseconds.
     pub embed_ms: u64,
+    /// Time spent scanning, in milliseconds.
     pub scan_ms: u64,
+    /// Time spent tying vectors to lines, rescoring left out, in milliseconds.
     pub resolve_ms: u64,
+    /// Time spent rescoring, in milliseconds.
     pub rescore_ms: u64,
 }
 

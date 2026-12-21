@@ -40,7 +40,9 @@ pub struct CoveredBooks {
     /// of the generation it serves, and the library version whose key file says which of
     /// their codes lines use. Compare it for equality only.
     pub set_key: String,
+    /// The generation the answer is for.
     pub generation: u64,
+    /// The library version that generation stands at.
     pub vectors_library_version: u32,
     /// The answer is for the generation before `CURRENT`, which did not open.
     pub recovered_from_previous: bool,

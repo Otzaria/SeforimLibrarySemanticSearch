@@ -39,12 +39,17 @@ pub const DEFAULT_K: usize = 20;
 /// set.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OpenRequest {
+    /// The vector set's directory.
     pub vectors_dir: PathBuf,
+    /// The ONNX Runtime shared library; `None` tries `OTZARIA_ONNX_RUNTIME`, then the
+    /// platform's file name beside the graph.
     pub onnx_runtime: Option<PathBuf>,
+    /// Threads a scan uses; `None` or 0 takes the engine's default.
     pub scan_threads: Option<usize>,
 }
 
 impl OpenRequest {
+    /// The set at `vectors_dir`, the other fields `None`.
     pub fn new(vectors_dir: impl Into<PathBuf>) -> Self {
         Self {
             vectors_dir: vectors_dir.into(),
@@ -54,9 +59,12 @@ impl OpenRequest {
     }
 }
 
+/// A search by query text: see [`Engine::search`].
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SearchRequest {
+    /// The query text.
     pub query: String,
+    /// Hits to return, 1..=[`MAX_K`].
     pub k: usize,
     /// Hits to skip, for the next page.
     pub offset: usize,
@@ -65,6 +73,7 @@ pub struct SearchRequest {
 }
 
 impl SearchRequest {
+    /// `query` over every book, [`DEFAULT_K`] hits from the first.
     pub fn new(query: impl Into<String>) -> Self {
         Self {
             query: query.into(),
@@ -78,13 +87,18 @@ impl SearchRequest {
 /// Lines like one line of the library, by its stored vector: no text crosses.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SimilarRequest {
+    /// The line's `book.id`.
     pub book_id: u64,
+    /// The line's `lineIndex` in its book.
     pub line_index: u64,
+    /// Hits to return, 1..=[`MAX_K`].
     pub k: usize,
+    /// `book.id`s the hits may come from; `None` searches every book.
     pub books: Option<Vec<u64>>,
 }
 
 impl SimilarRequest {
+    /// Lines like line `line_index` of book `book_id`, over every book, [`DEFAULT_K`] hits.
     pub fn new(book_id: u64, line_index: u64) -> Self {
         Self {
             book_id,
@@ -98,63 +112,101 @@ impl SimilarRequest {
 /// When to compact; `None` fields take the engine's defaults.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct CompactPolicy {
+    /// Compact once the deltas together are this fraction of the base or more.
     pub max_delta_ratio: Option<f64>,
+    /// Compact once the set has more segments than this.
     pub max_segments: Option<u32>,
+    /// Compact once this fraction of the vectors is dead.
     pub max_dead_ratio: Option<f64>,
+    /// Refuse to start without this many times the output's size free.
     pub min_free_space_factor: Option<f64>,
+    /// Compact whatever the thresholds say.
     pub force: Option<bool>,
 }
 
 /// One line a search found: the host reads its text by `(book_id, line_index)`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SearchHit {
+    /// The line's `book.id`.
     pub book_id: u64,
+    /// The line's `lineIndex` in its book.
     pub line_index: u64,
+    /// The window of the line whose vector matched; 0 is its first.
     pub window: u8,
+    /// The similarity the hits are ranked by; higher is nearer.
     pub score: f32,
 }
 
+/// What a search or [`Engine::similar`] found.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SearchResult {
+    /// The hits, best first.
     pub hits: Vec<SearchHit>,
+    /// The set generation searched.
     pub generation: u64,
     /// `false` when the semantic side could not serve the search; `fallback_reason` says why.
     pub semantic_available: bool,
+    /// Why the semantic side could not serve it, when it could not.
     pub fallback_reason: Option<String>,
+    /// How long the search took, in milliseconds.
     pub latency_ms: u64,
 }
 
+/// What an open engine holds: see [`Engine::info`].
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Info {
+    /// The vector set's directory.
     pub vectors_dir: PathBuf,
+    /// The open generation.
     pub generation: u64,
     /// The library version the data is for.
     pub library_version: u32,
+    /// The release tag of that library version.
     pub library_release_tag: String,
+    /// How many books the key file of the open generation holds.
     pub set_books: u32,
+    /// The open generation's segments: its base and its deltas.
     pub segments: usize,
+    /// Vectors some line uses.
     pub slots_live: u64,
+    /// Vectors no line uses any more, which a compaction drops.
     pub slots_dead: u64,
+    /// What the segments occupy on disk.
     pub bytes_on_disk: u64,
+    /// Whether the default [`CompactPolicy`] would compact the set now.
     pub needs_compaction: bool,
+    /// `CURRENT`'s generation could not be opened, and this is `PREVIOUS`'s.
     pub recovered_from_previous: bool,
+    /// SHA-256 of the set's identity (text recipe, model and store), as hex.
     pub identity_digest: String,
+    /// The model family the vectors are of, as `<repository>@<revision>`.
     pub model_family: String,
+    /// The vectors' dimension.
     pub embedding_dim: u32,
+    /// Whether the query model is loaded yet.
     pub model_loaded: bool,
+    /// The loaded embedding backend's id; `None` before the model is loaded.
     pub embedding_backend: Option<String>,
 }
 
 /// What a set directory holds, read without opening it.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VectorsInfo {
+    /// The generation `CURRENT` names.
     pub generation: u64,
+    /// The library version the data is for.
     pub library_version: u32,
+    /// The release tag of that library version.
     pub library_release_tag: String,
+    /// The generation's segments: its base and its deltas.
     pub segments: usize,
+    /// Vectors some line uses.
     pub slots_live: u64,
+    /// What the segments occupy on disk.
     pub bytes_on_disk: u64,
+    /// Whether the default [`CompactPolicy`] would compact the set now.
     pub needs_compaction: bool,
+    /// The model family the vectors are of, as `<repository>@<revision>`.
     pub model_family: String,
     /// The precisions of the installed models the set accepts; empty when it needs a model
     /// downloaded.
@@ -164,59 +216,88 @@ pub struct VectorsInfo {
 /// The query model an engine opened.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ModelInfo {
+    /// The model family, as `<repository>@<revision>`.
     pub family_id: String,
+    /// SHA-256 of the family's `tokenizer.json`, as hex.
     pub tokenizer_checksum: String,
     /// The package checksum (`otzaria-onnx-package-v1`).
     pub checksum: String,
+    /// The package's precision (`"int8"`, `"fp32"`).
     pub quantization: String,
+    /// The vectors' dimension.
     pub embedding_dim: u32,
+    /// The ONNX graph the engine runs.
     pub graph: PathBuf,
     /// The model's licence and notices, to show the user.
     pub license: Vec<LicenseText>,
 }
 
+/// What [`Engine::reload`] did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReloadResult {
+    /// Whether another generation was opened.
     pub reloaded: bool,
+    /// The generation open afterwards.
     pub generation: u64,
 }
 
+/// What [`Engine::compact`] did.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CompactResult {
+    /// Whether the set was merged.
     pub compacted: bool,
+    /// Why it was merged, or why not.
     pub reason: String,
+    /// The set's generation afterwards.
     pub generation: u64,
+    /// What the segments occupied before.
     pub bytes_before: u64,
+    /// What they occupy after.
     pub bytes_after: u64,
+    /// Vectors before.
     pub vectors_before: u64,
+    /// Vectors after.
     pub vectors_after: u64,
+    /// How long it took, in milliseconds.
     pub elapsed_ms: u64,
     /// Whether the engine moved to the compacted generation.
     pub reloaded: bool,
 }
 
+/// What [`Engine::verify`] read.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VerifyResult {
+    /// The generation read.
     pub generation: u64,
+    /// Segments read.
     pub segments: u32,
+    /// Bytes read against their checksums.
     pub bytes_checked: u64,
+    /// How long it took, in milliseconds.
     pub elapsed_ms: u64,
     /// The set changed while it was read; verify again.
     pub superseded: bool,
 }
 
+/// What [`Engine::retire_previous`] did.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RetireResult {
+    /// The generation `CURRENT` names.
     pub generation: u64,
+    /// Whether `PREVIOUS` was removed; `false` when there was none.
     pub retired: bool,
+    /// The generation `PREVIOUS` named; `None` when there was none, or it did not read.
     pub retired_generation: Option<u64>,
 }
 
+/// Texts' lengths as queries: see [`Engine::query_tokens`].
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct QueryTokens {
     /// Each text's length as a query, special tokens included; 0 for nothing to embed.
     pub counts: Vec<u32>,
+    /// The cap a query is cut at.
     pub query_max_tokens: u32,
+    /// What an empty query counts: the role prefix and the special tokens.
     pub overhead_tokens: u32,
 }
 
@@ -364,6 +445,8 @@ pub(crate) fn explicit_model(model_path: &Path, model_json: Option<&str>) -> Res
 }
 
 impl Engine {
+    /// Opens the set at `request.vectors_dir` with the installed query model it accepts;
+    /// refused when no set is installed or no installed model fits it (check for updates first).
     pub fn open(request: OpenRequest) -> Result<Self> {
         let found = installed_model(&request.vectors_dir)?;
         let family = keyed_set::info(&request.vectors_dir)?
@@ -489,6 +572,7 @@ impl Engine {
             .ok_or_else(|| Error::NotFound("no vector set is open".into()))
     }
 
+    /// What the open set holds, and the query model's state.
     pub fn info(&self) -> Result<Info> {
         let info = self
             .coordinator
@@ -559,6 +643,9 @@ impl Engine {
         })
     }
 
+    /// The lines nearest `request.query`: `request.k` hits from `request.offset`, in the
+    /// books `request.books` names. Refused when `k` is not 1..=[`MAX_K`], the offset is past
+    /// it, or the open generation has no key file; an empty `books` finds nothing.
     pub fn search(
         &self,
         request: &SearchRequest,

@@ -15,9 +15,11 @@ use serde_json::{Map, Value};
 
 /// A base release's key file and key extras.
 pub const KEY_FILE_ASSET: &str = line_keys::FILE_NAME;
+/// The key extras' asset name.
 pub const KEY_EXTRAS_ASSET: &str = line_keys::extras::FILE_NAME;
 /// A delta release's key delta and key extras delta.
 pub const KEY_DELTA_ASSET: &str = line_keys::DELTA_FILE_NAME;
+/// The key extras delta's asset name.
 pub const KEY_EXTRAS_DELTA_ASSET: &str = line_keys::extras::DELTA_FILE_NAME;
 /// The IVF rotation's asset ends so.
 pub const IVF_ROTATION_SUFFIX: &str = ".ivf.rot";
@@ -29,10 +31,12 @@ pub struct Extras {
     pub keys: VectorsFile,
     /// The key extras (a base) or their delta (a delta).
     pub key_extras: VectorsFile,
+    /// The IVF rotation the manifest names; `None` when it names none.
     pub ivf_rotation: Option<VectorsFile>,
 }
 
 impl Extras {
+    /// Their bytes, as downloaded.
     pub fn bytes(&self) -> u64 {
         [
             Some(&self.keys),

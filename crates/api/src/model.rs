@@ -12,17 +12,21 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
 
+/// The directory, in the vector set's, that holds the installed models.
 pub const MODELS_DIR: &str = "models";
 /// What the engine verified a directory to hold, written last.
 const RECORD: &str = "package.json";
 const STAGING: &str = ".staging-";
 const TRASH: &str = ".trash-";
+/// The precision downloaded, and opened when more than one fits.
 pub const DEFAULT_PRECISION: &str = "int8";
 
 /// A licence or notice file of the model, as the model's authors wrote it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LicenseText {
+    /// The file's name in the model package.
     pub file: String,
+    /// Its text.
     pub text: String,
 }
 
@@ -56,6 +60,7 @@ impl Installed {
     }
 }
 
+/// [`MODELS_DIR`] in `vectors_dir`.
 pub fn models_dir(vectors_dir: &Path) -> PathBuf {
     vectors_dir.join(MODELS_DIR)
 }

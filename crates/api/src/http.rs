@@ -7,17 +7,25 @@ use crate::error::{Error, Result};
 use std::io::Read;
 use std::time::{Duration, SystemTime};
 
+/// An HTTP method the updater uses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Method {
+    /// `GET`.
     Get,
+    /// `HEAD`.
     Head,
 }
 
+/// One request the updater sends.
 #[derive(Debug, Clone)]
 pub struct HttpRequest {
+    /// The method.
     pub method: Method,
+    /// The URL; the built-in client takes `https://` only.
     pub url: String,
+    /// Headers to send, as `(name, value)`.
     pub headers: Vec<(String, String)>,
+    /// Whether to follow redirects; the built-in client follows up to 10.
     pub follow_redirects: bool,
     /// The whole call's ceiling; `None` for a download, which runs as long as it moves
     /// (the built-in client gives up after 30 s without a byte, as the app's downloader).
@@ -41,13 +49,18 @@ impl HttpRequest {
     }
 }
 
+/// A response: its status, headers and body.
 pub struct HttpResponse {
+    /// The HTTP status; an error status is a response, not an error.
     pub status: u16,
+    /// Its headers, as `(name, value)`.
     pub headers: Vec<(String, String)>,
+    /// Its body, read as it arrives.
     pub body: Box<dyn Read + Send>,
 }
 
 impl HttpResponse {
+    /// Whether it has header `name`, in any case.
     pub fn has_header(&self, name: &str) -> bool {
         self.header(name).is_some()
     }
@@ -90,7 +103,9 @@ pub(crate) fn rate_limited(reset_at: Option<SystemTime>, url: &str) -> Error {
     }
 }
 
+/// Sends the updater's requests; [`HttpsClient`] unless the host passes another.
 pub trait HttpClient: Send + Sync {
+    /// Sends `request`; an HTTP error status is a response, not an error.
     fn send(&self, request: &HttpRequest) -> std::io::Result<HttpResponse>;
 
     /// Answers from a local source, not the network: no cached release list, no page probe,

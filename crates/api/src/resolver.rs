@@ -56,6 +56,7 @@ pub fn book_key(book_id: u64) -> String {
     format!("id:{book_id}")
 }
 
+/// The `book.id` of an engine book key ([`book_key`]'s); `None` for any other key.
 pub fn book_id_of(key: &str) -> Option<u64> {
     key.strip_prefix("id:")?.parse().ok()
 }

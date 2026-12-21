@@ -54,8 +54,10 @@ pub struct ReleaseSource {
     pub cached_releases: Option<String>,
 }
 
+/// What [`Update::start`] checks for: see [`crate::Engine::check_for_updates`].
 #[derive(Clone)]
 pub struct UpdateRequest {
+    /// The vector set's directory; the model is installed there too.
     pub vectors_dir: PathBuf,
     /// The host's library version: the engine's data is brought to it.
     pub library_version: u32,
@@ -63,6 +65,7 @@ pub struct UpdateRequest {
     pub library_tag: Option<String>,
     /// Otzaria's model catalogue.
     pub catalog_url: String,
+    /// Where the vectors releases are published.
     pub releases: ReleaseSource,
     /// The client every request goes through; `None` is HTTPS on the network. A mirror
     /// answers the same URLs from elsewhere.
@@ -76,6 +79,7 @@ pub struct UpdateRequest {
 }
 
 impl UpdateRequest {
+    /// A request with no tag, the network's HTTPS client and the default retry delays.
     pub fn new(
         vectors_dir: impl Into<PathBuf>,
         library_version: u32,
@@ -99,54 +103,84 @@ impl UpdateRequest {
     }
 }
 
+/// Whether a check is still running, and how it ended.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum UpdateState {
+    /// Still running.
     #[default]
     Running,
+    /// Ended; [`Update::wait`] gives the outcome.
     Done,
+    /// Ended with [`Progress::error`].
     Failed,
+    /// Ended by [`Update::cancel`].
     Cancelled,
 }
 
+/// What a running check is doing.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum UpdatePhase {
+    /// Reading the model catalogue and finding the releases.
     #[default]
     Index,
+    /// Downloading the model and the release files.
     Download,
+    /// Installing a downloaded release.
     Install,
+    /// Ended; [`Progress::state`] says how.
     Finished,
 }
 
+/// A check's progress, as [`Update::progress`] reads it.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Progress {
+    /// Whether it is running, and how it ended.
     pub state: UpdateState,
+    /// What it is doing.
     pub phase: UpdatePhase,
+    /// The library version the installed vectors are for; `None` when none are.
     pub current_version: Option<u32>,
+    /// The host's library version, which the check brings the vectors to.
     pub latest_version: Option<u32>,
+    /// Releases to install.
     pub packages_total: usize,
+    /// Releases installed.
     pub packages_done: usize,
+    /// Bytes to download: the model's missing files and the releases'.
     pub bytes_total: u64,
+    /// Bytes downloaded.
     pub bytes_done: u64,
+    /// Why it failed, once it has.
     pub error: Option<String>,
 }
 
 /// A release installed (or planned) by a check.
 #[derive(Debug, Clone, Serialize)]
 pub struct PlannedRelease {
+    /// Its release tag.
     pub release_tag: String,
+    /// The library version a delta starts from; `None` for a base.
     pub from: Option<u32>,
+    /// The library version it reaches.
     pub to: u32,
+    /// The bytes of its files.
     pub bytes: u64,
 }
 
+/// What a check did: see [`Update::wait`].
 #[derive(Debug, Clone, Serialize)]
 pub struct UpdateOutcome {
+    /// Whether a release was installed.
     pub updated: bool,
+    /// The library version the vectors were for before; `None` when none were installed.
     pub from: Option<u32>,
+    /// The library version they are for after.
     pub to: Option<u32>,
+    /// The releases installed, in order.
     pub packages: Vec<PlannedRelease>,
+    /// Bytes downloaded.
     pub downloaded_bytes: u64,
     /// The host's version, when no vectors are published for it yet.
     pub unpublished_version: Option<u32>,
@@ -154,12 +188,16 @@ pub struct UpdateOutcome {
     pub model: Option<ModelOutcome>,
 }
 
+/// The query model a check left installed.
 #[derive(Debug, Clone, Serialize)]
 pub struct ModelOutcome {
     /// The catalogue profile's name for it, to show the user.
     pub label: String,
+    /// The model family, as `<repository>@<revision>`.
     pub family_id: String,
+    /// The package's precision (`"int8"`, `"fp32"`).
     pub quantization: String,
+    /// The package checksum (`otzaria-onnx-package-v1`).
     pub checksum: String,
     /// Downloaded by this check: an open engine opens again to use it.
     pub downloaded: bool,
@@ -1229,6 +1267,7 @@ pub struct Update {
 }
 
 impl Update {
+    /// Starts the check of `request` on a new thread.
     pub fn start(request: UpdateRequest) -> Self {
         let progress = Arc::new(Mutex::new(Progress::default()));
         let cancel = CancellationToken::new();
@@ -1269,6 +1308,7 @@ impl Update {
         }
     }
 
+    /// The check's progress now.
     pub fn progress(&self) -> Progress {
         self.progress
             .lock()
@@ -1276,6 +1316,7 @@ impl Update {
             .clone()
     }
 
+    /// Asks the check to stop; one that stops for it ends [`UpdateState::Cancelled`].
     pub fn cancel(&self) {
         self.cancel.cancel();
     }

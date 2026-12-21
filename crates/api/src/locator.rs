@@ -17,6 +17,7 @@ use std::time::Duration;
 /// `kSemanticDeltaChainLimits`: at most this many deltas, of at most this share of the base's
 /// bytes.
 pub const DELTA_CHAIN_MAX_STEPS: usize = 8;
+/// The share of the base's bytes a chain of deltas may reach.
 pub const DELTA_CHAIN_MAX_BASE_SIZE_RATIO: f64 = 0.5;
 
 const TIMEOUT: Duration = Duration::from_secs(15);
@@ -27,10 +28,15 @@ const MAX_MANIFEST_BYTES: u64 = 16 << 20;
 /// Why a release could not be had (`SemanticFailureKind`, as far as the locator uses it).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Failure {
+    /// The release or its manifest is not what a release must be.
     ReleaseMalformed(String),
+    /// The manifest is of another kind than the release's tag says.
     UnsupportedRelease(String),
+    /// The manifest's SHA-256 is not the one published beside it.
     ArtifactNotPublished(String),
+    /// No SHA-256 is published for the manifest.
     ReleaseUnverified(String),
+    /// The vectors are of another model or chunking than the candidate's.
     ArtifactIncompatible(String),
     /// JSON or UTF-8 that does not decode (Dart's `FormatException`).
     Format(String),
@@ -38,7 +44,9 @@ pub enum Failure {
     Network(String),
     /// GitHub's rate limit (`GithubRateLimitException`), lifting at `reset_at` when it said.
     RateLimited {
+        /// When the limit lifts; `None` when GitHub did not say.
         reset_at: Option<std::time::SystemTime>,
+        /// The URL refused.
         url: String,
     },
 }
@@ -90,57 +98,81 @@ fn malformed(detail: impl Into<String>) -> Failure {
 /// `<delta_release_tag_prefix><library tag>`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VectorsFamily {
+    /// The prefix of the family's base releases' tags.
     pub release_tag_prefix: String,
+    /// The prefix of its deltas' tags; `None` when it publishes none.
     pub delta_release_tag_prefix: Option<String>,
 }
 
 /// A release that may be installed: the family, and the model and chunking its vectors need.
 #[derive(Debug, Clone)]
 pub struct Candidate {
+    /// Where its releases are.
     pub family: VectorsFamily,
+    /// The model family the vectors must be of.
     pub model_family_id: String,
+    /// The chunking identity the vectors must have.
     pub chunking_identity: u64,
 }
 
 /// A file to download, as the manifest describes it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VectorsFile {
+    /// Its file name, as the release asset.
     pub name: String,
+    /// The asset's download URL.
     pub download_url: String,
+    /// Its size as downloaded.
     pub size: u64,
     /// Of the file as downloaded (compressed).
     pub sha256: String,
+    /// The release asset's id; empty when GitHub gives none.
     pub asset_id: String,
 }
 
+/// A vectors release found and its manifest verified.
 #[derive(Debug, Clone)]
 pub struct VectorsRelease {
+    /// The library tag it is for (`v<N>-<timestamp>`).
     pub library_tag: String,
+    /// Its release tag.
     pub release_tag: String,
+    /// The library version it brings the set to.
     pub to_library_version: u32,
     /// `base` or `delta`.
     pub kind: String,
+    /// The library version a delta starts from; 0 for a base.
     pub from_library_version: u32,
+    /// The manifest, as published.
     pub manifest_json: String,
+    /// The manifest's SHA-256, as published outside it.
     pub published_manifest_sha256: String,
     /// In order: parts are joined so.
     pub files: Vec<VectorsFile>,
+    /// The segment's size uncompressed, as the manifest states it.
     pub segment_uncompressed_size: u64,
+    /// The set identity's digest the manifest states; empty when it states none.
     pub identity_digest: String,
+    /// The model family the manifest states; empty when it states none.
     pub model_family_id: String,
+    /// The chunking identity the manifest states; `None` when it states none.
     pub chunking_identity: Option<u64>,
+    /// The family it was found under.
     pub family: VectorsFamily,
     /// The release's assets and notes, for what it carries beside the manifest's files
     /// ([`crate::release_assets`]).
     pub assets: Vec<(String, Map<String, Value>)>,
+    /// The release notes.
     pub notes: Option<String>,
 }
 
 impl VectorsRelease {
+    /// Whether it is a delta, not a base.
     pub fn is_delta(&self) -> bool {
         self.kind == "delta"
     }
 
+    /// The bytes of the manifest's files, as downloaded.
     pub fn download_size(&self) -> u64 {
         self.files.iter().map(|f| f.size).sum()
     }

@@ -8,6 +8,8 @@
 //! says which library version the engine's data is for; the host compares it with its own and pauses or filters results. Results name lines
 //! by `(book.id, lineIndex)`, which the host reads and merges with its lexical results.
 
+#![warn(missing_docs)]
+
 pub mod catalog;
 mod coverage;
 mod engine;

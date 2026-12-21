@@ -12,6 +12,7 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+/// The largest catalogue read, in bytes.
 pub const MAX_CATALOG_BYTES: usize = 262_144;
 const MAX_CACHE_BYTES: u64 = 1_048_576;
 const MAX_HISTORY: usize = 64;
@@ -38,33 +39,53 @@ const KNOWN_RECIPES: [(i64, (u32, u32)); 5] = [
 /// One file of a profile's model release, its SHA-256 pinned by the catalogue.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CatalogFile {
+    /// Its file name.
     pub name: String,
+    /// Its size in bytes.
     pub size: u64,
+    /// Its SHA-256, as hex.
     pub sha256: String,
 }
 
+/// One model of the catalogue: its identity, its files, and where its vectors are published.
 #[derive(Debug, Clone)]
 pub struct CatalogProfile {
+    /// The profile's id.
     pub id: String,
+    /// Its name, to show the user.
     pub label: String,
+    /// The model family and its query packages, parsed from `identity_json`.
     pub identity: ModelIdentity,
+    /// The model's `model.json`, as the catalogue gives it.
     pub identity_json: String,
     /// `<baseUrl>/<name>` is a file's URL.
     pub base_url: String,
+    /// The prefix of the tags of the vectors releases built with this model.
     pub vector_release_prefix: String,
+    /// The ONNX graph.
     pub graph: CatalogFile,
+    /// The `tokenizer.json`.
     pub tokenizer: CatalogFile,
+    /// The `model.json`.
     pub identity_file: CatalogFile,
+    /// The licence file.
     pub license: CatalogFile,
+    /// The notice file, when there is one.
     pub notice: Option<CatalogFile>,
 }
 
+/// A catalogue that passed its checks.
 #[derive(Debug, Clone)]
 pub struct Catalog {
+    /// Its revision; a newer catalogue has a higher one.
     pub revision: i64,
+    /// The id of the profile it recommends; `None` when none.
     pub recommended: Option<String>,
+    /// Its `replaceLegacySelection`; `false` when absent.
     pub replace_legacy_selection: bool,
+    /// Its profiles.
     pub profiles: Vec<CatalogProfile>,
+    /// Its JSON, as read.
     pub raw: String,
 }
 
@@ -228,6 +249,7 @@ fn identity(raw: &str) -> Result<(Map<String, Value>, ModelIdentity)> {
 }
 
 impl CatalogProfile {
+    /// A profile from the catalogue's JSON for it; refused when it fails a check.
     pub fn parse(json: &Value) -> Result<Self> {
         let json = json
             .as_object()
@@ -337,6 +359,7 @@ impl CatalogProfile {
         })
     }
 
+    /// The URL of `file`: `<base_url>/<name>`.
     pub fn url_of(&self, file: &CatalogFile) -> String {
         format!("{}/{}", self.base_url, file.name)
     }
@@ -363,6 +386,7 @@ impl CatalogProfile {
 }
 
 impl Catalog {
+    /// The catalogue `raw`; refused when it fails a check.
     pub fn parse(raw: &str) -> Result<Self> {
         if raw.len() > MAX_CATALOG_BYTES {
             return Err(bad("it is too large"));
@@ -407,6 +431,7 @@ impl Catalog {
         })
     }
 
+    /// The recommended profile; `None` when there is none.
     pub fn preferred(&self) -> Option<&CatalogProfile> {
         let id = self.recommended.as_deref()?;
         self.profiles.iter().find(|p| p.id == id)
@@ -420,6 +445,7 @@ pub struct CatalogStore {
     /// The catalogue's source, as the app's build revision: a cache from another source is
     /// not held against a rollback.
     source: String,
+    /// The last verified catalogue.
     pub current: Option<Catalog>,
     source_revision: Option<String>,
     migration_revision: i64,
@@ -428,6 +454,7 @@ pub struct CatalogStore {
 }
 
 impl CatalogStore {
+    /// An empty store for the set at `vectors_dir` and the catalogue at `source`.
     pub fn new(vectors_dir: &Path, source: &str) -> Self {
         Self {
             path: vectors_dir.join(CACHE_FILE),
@@ -440,14 +467,17 @@ impl CatalogStore {
         }
     }
 
+    /// Every profile any catalogue named.
     pub fn profiles(&self) -> &[CatalogProfile] {
         &self.profiles
     }
 
+    /// The current catalogue's recommended profile.
     pub fn preferred(&self) -> Option<&CatalogProfile> {
         self.current.as_ref()?.preferred()
     }
 
+    /// The profile of model family `family_id`, from any catalogue.
     pub fn for_family(&self, family_id: &str) -> Option<&CatalogProfile> {
         self.profiles
             .iter()
@@ -458,6 +488,8 @@ impl CatalogStore {
         self.current.is_some() && self.source_revision.as_deref() == Some(self.source.as_str())
     }
 
+    /// Reads the cache file in the set directory, when there is one; refused when it is too
+    /// large or not valid.
     pub fn load(&mut self) -> Result<()> {
         let Ok(meta) = std::fs::metadata(&self.path) else {
             return Ok(());

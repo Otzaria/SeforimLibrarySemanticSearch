@@ -55,6 +55,7 @@ pub struct HighlightRequest {
 }
 
 impl HighlightRequest {
+    /// Highlights of `texts` for `query`.
     pub fn new(query: impl Into<String>, texts: Vec<String>) -> Self {
         Self {
             query: query.into(),
@@ -68,7 +69,9 @@ impl HighlightRequest {
 /// It never splits a letter from its marks.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct Highlight {
+    /// The span's first code unit.
     pub start: usize,
+    /// The code unit after its last.
     pub end: usize,
     /// The clause's cosine with the query; `None` when the query's words alone chose it.
     pub score: Option<f32>,
