@@ -1037,8 +1037,11 @@ struct Worker {
 
 impl Worker {
     fn new(session: Session, wiring: &Wiring) -> ort::Result<Self> {
-        let options =
+        let mut options =
             RunOptions::new()?.with_outputs(OutputSelector::no_default().with(&wiring.output));
+        // Hand the CPU arena's buffers back after each run; kept, the largest run's stay for
+        // the session's life (84 MB of the Daas model, from the load-time probe alone).
+        options.set("memory.enable_memory_arena_shrinkage", "cpu:0")?;
         Ok(Self { session, options })
     }
 
