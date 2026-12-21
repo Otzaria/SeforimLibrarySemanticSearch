@@ -120,10 +120,10 @@ pub(crate) fn precisions(vectors_dir: &Path, family: &ModelIdentity) -> Vec<Stri
     found
 }
 
-/// A fresh directory to assemble the model `checksum` in.
+/// The directory to assemble the model `checksum` in; files an earlier attempt completed
+/// stay (`_missingModelFiles`).
 pub(crate) fn staging(vectors_dir: &Path, checksum: &str) -> Result<PathBuf> {
     let dir = models_dir(vectors_dir).join(format!("{STAGING}{checksum}"));
-    let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).map_err(|e| upd(format!("cannot create {}: {e}", dir.display())))?;
     Ok(dir)
 }

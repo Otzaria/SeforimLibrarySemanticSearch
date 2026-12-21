@@ -532,13 +532,19 @@ fn ensure_model(
     let files = profile.files();
     let staging = model::staging(vectors_dir, &package.checksum)?;
     for file in &files {
+        let target = staging.join(&file.name);
+        if fs::metadata(&target).is_ok_and(|m| m.len() == file.size)
+            && sha256_of(&target)? == file.sha256
+        {
+            continue;
+        }
         let url = profile.url_of(file);
         let path = fetcher.verified(Remote {
             url: &url,
             size: file.size,
             sha256: &file.sha256,
         })?;
-        fs::rename(&path, staging.join(&file.name)).map_err(local)?;
+        fs::rename(&path, &target).map_err(local)?;
     }
     if fetcher.cancel.is_cancelled() {
         return Err(Error::Cancelled);

@@ -197,6 +197,27 @@ mod with_fixture {
         assert_eq!(outcome.model.unwrap().checksum, second);
     }
 
+    /// A retry after a failed model download fetches only the files still missing.
+    #[test]
+    fn a_retry_downloads_only_the_model_files_still_missing() {
+        let scratch = Scratch::new("retry");
+        let fixture = fixture::write(&scratch.0.join("fixture"));
+        let vectors = scratch.0.join("vectors");
+        let license = format!("{}/LICENSE", fixture::MODEL_BASE);
+        let bytes = std::fs::read(fixture.model_path.parent().unwrap().join("LICENSE")).unwrap();
+        fixture.github.remove(&license);
+        assert!(run(&request(&vectors, &fixture)).is_err());
+        let graph = fixture.model_path.file_name().unwrap().to_str().unwrap();
+        assert!(fixture.github.log().iter().any(|l| l.ends_with(graph)));
+        fixture.github.put(&license, bytes);
+        fixture.github.clear_log();
+        let model = run(&request(&vectors, &fixture)).unwrap().model.unwrap();
+        assert!(model.downloaded);
+        let log = fixture.github.log();
+        assert!(!log.iter().any(|l| l.ends_with(graph)), "{log:?}");
+        assert!(log.iter().any(|l| l.ends_with("/LICENSE")), "{log:?}");
+    }
+
     /// A cancel while the base downloads leaves nothing installed and nothing half written.
     #[test]
     fn a_cancel_leaves_the_set_as_it_was() {
