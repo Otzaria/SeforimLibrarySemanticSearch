@@ -100,11 +100,11 @@ use ort::logging::LogLevel;
 use ort::session::builder::GraphOptimizationLevel;
 use ort::session::{HasSelectedOutputs, OutputSelector, RunOptions, Session};
 use ort::value::{Tensor, TensorElementType, ValueType};
+use tokenizers::utils::truncation::truncate_encodings;
 use tokenizers::{
     PostProcessor, Tokenizer, TruncationDirection, TruncationParams, TruncationStrategy,
 };
 
-use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
 
@@ -1190,52 +1190,33 @@ impl<T> Drop for Lease<'_, T> {
 
 // ─────────────────────────────── the backend ───────────────────────────────
 
-/// Retain a few immutable role variants; arbitrary caller caps cannot grow the cache.
-#[derive(Default)]
-struct CappedTokenizers {
-    entries: Mutex<VecDeque<(usize, Arc<Tokenizer>)>>,
-}
-
-impl CappedTokenizers {
-    const CAPACITY: usize = 4;
-
-    fn get(&self, base: &Tokenizer, max_tokens: usize) -> Result<Arc<Tokenizer>, EmbeddingError> {
-        let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(index) = entries.iter().position(|(cap, _)| *cap == max_tokens) {
-            let entry = entries.remove(index).expect("cached cap index");
-            let tokenizer = Arc::clone(&entry.1);
-            entries.push_back(entry);
-            return Ok(tokenizer);
-        }
-
-        // Build under the lock so concurrent first queries share one clone, then encode unlocked.
-        let mut capped = base.clone();
-        let mut truncation = capped
-            .get_truncation()
-            .cloned()
-            .expect("loaded tokenizer truncation");
-        truncation.max_length = max_tokens;
-        capped.with_truncation(Some(truncation)).map_err(|error| {
-            EmbeddingError::InferenceFailed {
-                reason: format!("role truncation failed: {error}"),
-            }
-        })?;
-        let tokenizer = Arc::new(capped);
-        if entries.len() == Self::CAPACITY {
-            entries.pop_front();
-        }
-        entries.push_back((max_tokens, Arc::clone(&tokenizer)));
-        Ok(tokenizer)
-    }
+/// `text`'s ids cut to `max_tokens`, special tokens included: the truncation and post-processing
+/// [`Tokenizer::post_process`] applies under `truncation` of that length, on a tokenizer
+/// that truncates nothing itself, so one copy serves every cap.
+fn capped_ids(
+    tokenizer: &Tokenizer,
+    truncation: &TruncationParams,
+    special_tokens: usize,
+    text: &str,
+    max_tokens: usize,
+) -> tokenizers::Result<Vec<u32>> {
+    let raw = tokenizer.encode(text, false)?;
+    let params = TruncationParams {
+        max_length: max_tokens - special_tokens,
+        ..truncation.clone()
+    };
+    let (raw, _) = truncate_encodings(raw, None, &params)?;
+    Ok(tokenizer.post_process(raw, None, true)?.get_ids().to_vec())
 }
 
 /// Real ONNX inference: ONNX Runtime, the package's `tokenizer.json`, the graph's own
 /// pooling. Construct with [`OnnxBackend::open`].
 pub struct OnnxBackend {
-    /// Padding off, truncation at `max_tokens`. `encode(&self)`, so shared unlocked.
+    /// Padding and truncation off: [`capped_ids`] cuts each input. `encode(&self)`, so
+    /// shared unlocked.
     tokenizer: Tokenizer,
-    passage_token_counter: PassageTokenCounter,
-    capped_tokenizers: CappedTokenizers,
+    /// At `max_tokens`.
+    truncation: TruncationParams,
     pool: Pool<Worker>,
     wiring: Wiring,
     /// The graph's output width.
@@ -1375,7 +1356,7 @@ impl OnnxBackend {
         }
 
         // ── the tokenizer: pure Rust, so before any runtime is touched ──
-        let (tokenizer_impl, special_tokens) = load_tokenizer(graph, tokenizer, max_tokens)?;
+        let (mut tokenizer_impl, special_tokens) = load_tokenizer(graph, tokenizer, max_tokens)?;
 
         // ── the runtime ──
         let runtime_location =
@@ -1445,11 +1426,18 @@ impl OnnxBackend {
             workers.push(Worker::new(session, &wiring).map_err(worker_failed)?);
         }
 
-        let passage_token_counter = PassageTokenCounter::from_tokenizer(tokenizer_impl.clone())?;
+        let truncation = tokenizer_impl
+            .get_truncation()
+            .cloned()
+            .expect("load_tokenizer sets truncation");
+        tokenizer_impl
+            .with_truncation(None)
+            .map_err(|error| EmbeddingError::LoadFailed {
+                reason: format!("disabling truncation: {error}"),
+            })?;
         let mut backend = Self {
             tokenizer: tokenizer_impl,
-            passage_token_counter,
-            capped_tokenizers: CappedTokenizers::default(),
+            truncation,
             pool: Pool::new(workers),
             dim: wiring.declared_dim.unwrap_or(0),
             wiring,
@@ -1600,19 +1588,16 @@ impl OnnxBackend {
         if max_tokens <= self.special_tokens || max_tokens > self.max_tokens {
             return Err(EmbeddingError::InferenceFailed { reason: format!("role cap {max_tokens} must exceed {} special tokens and not exceed loaded cap {}", self.special_tokens, self.max_tokens) });
         }
-        let capped = if max_tokens == self.max_tokens {
-            None
-        } else {
-            Some(self.capped_tokenizers.get(&self.tokenizer, max_tokens)?)
-        };
-        let tokenizer = capped.as_deref().unwrap_or(&self.tokenizer);
-        let encoding =
-            tokenizer
-                .encode(text, true)
-                .map_err(|e| EmbeddingError::InferenceFailed {
-                    reason: format!("tokenizing a {}-byte text failed: {e}", text.len()),
-                })?;
-        let ids = encoding.get_ids();
+        let ids = capped_ids(
+            &self.tokenizer,
+            &self.truncation,
+            self.special_tokens,
+            text,
+            max_tokens,
+        )
+        .map_err(|e| EmbeddingError::InferenceFailed {
+            reason: format!("tokenizing a {}-byte text failed: {e}", text.len()),
+        })?;
         if ids.len() > max_tokens {
             // Unreachable while truncation is configured — but the alternative is feeding
             // the graph a length the probe never proved.
@@ -1625,7 +1610,7 @@ impl OnnxBackend {
                 ),
             });
         }
-        Ok(ids.to_vec())
+        Ok(ids)
     }
 
     /// One run on a leased session, checked: one row of the expected width per text.
@@ -1831,7 +1816,12 @@ impl EmbeddingBackend for OnnxBackend {
     }
 
     fn untruncated_token_count(&self, text: &str) -> Result<Option<usize>, EmbeddingError> {
-        self.passage_token_counter.count(text).map(Some)
+        self.tokenizer
+            .encode(text, true)
+            .map(|encoding| Some(encoding.len()))
+            .map_err(|error| EmbeddingError::InferenceFailed {
+                reason: format!("token audit: {error}"),
+            })
     }
 
     /// Embed one batch, raw and unnormalized, one vector per input in input order.
@@ -2195,43 +2185,42 @@ mod tests {
         tokenizer.encode(text, true).unwrap().get_ids().to_vec()
     }
 
-    #[test]
-    fn capped_tokenizers_reuse_variants_without_mutating_the_default() {
-        let (base, _) =
-            load_tokenizer(&fixture("dynamic.onnx"), &fixture("tokenizer.json"), 32).unwrap();
-        let cache = CappedTokenizers::default();
-        let text = "the quick brown fox jumps over the dog ".repeat(20);
-        let original = base.encode(text.as_str(), true).unwrap();
-        let first = cache.get(&base, 8).unwrap();
-        for cap in [16, 8, 12, 8] {
-            let variant = cache.get(&base, cap).unwrap();
-            assert_eq!(
-                variant.encode(text.as_str(), true).unwrap().get_ids(),
-                &uncached_role_ids(&base, &text, cap)
-            );
-            assert_eq!(variant.get_truncation().unwrap().max_length, cap);
-            if cap == 8 {
-                assert!(
-                    Arc::ptr_eq(&first, &variant),
-                    "a warm cap must reuse the same tokenizer"
-                );
-            }
-        }
-        assert_eq!(base.get_truncation().unwrap().max_length, 32);
-        assert_eq!(
-            base.encode(text.as_str(), true).unwrap().get_ids(),
-            original.get_ids()
-        );
+    /// The tokenizer [`OnnxBackend::open`] keeps, and the truncation it cuts with.
+    fn untruncated(cap: usize) -> (Tokenizer, TruncationParams, usize) {
+        let (mut base, specials) =
+            load_tokenizer(&fixture("dynamic.onnx"), &fixture("tokenizer.json"), cap).unwrap();
+        let truncation = base.get_truncation().unwrap().clone();
+        base.with_truncation(None).unwrap();
+        (base, truncation, specials)
     }
 
     #[test]
-    fn role_capped_tokenization_populates_and_reuses_the_backend_cache() {
+    fn capped_ids_are_a_tokenizer_truncated_at_the_cap() {
+        let (base, _) =
+            load_tokenizer(&fixture("dynamic.onnx"), &fixture("tokenizer.json"), 32).unwrap();
+        let (tokenizer, truncation, specials) = untruncated(32);
+        let long = "the quick brown fox jumps over the dog ".repeat(20);
+        for text in ["", "fox", "the quick brown fox", long.as_str()] {
+            for cap in [3, 8, 12, 16, 32] {
+                assert_eq!(
+                    capped_ids(&tokenizer, &truncation, specials, text, cap).unwrap(),
+                    uncached_role_ids(&base, text, cap),
+                    "{text:?} at {cap}"
+                );
+            }
+        }
+        assert!(tokenizer.get_truncation().is_none());
+    }
+
+    #[test]
+    fn role_capped_tokenization_uses_the_one_tokenizer() {
         if !runtime_configured() {
             return;
         }
         let backend = open_fixture("dynamic.onnx", 32, &tuning(1, 1)).unwrap();
         let text = "the quick brown fox jumps over the dog ".repeat(20);
-        let default_ids = backend.tokenize(&text).unwrap();
+        let (base, _) =
+            load_tokenizer(&fixture("dynamic.onnx"), &fixture("tokenizer.json"), 32).unwrap();
         let uncapped = backend.untruncated_token_count(&text).unwrap().unwrap();
         assert!(uncapped > backend.max_tokens());
         assert_eq!(
@@ -2241,113 +2230,23 @@ mod tests {
                 .count(&text)
                 .unwrap()
         );
-        assert_eq!(backend.tokenizer.get_truncation().unwrap().max_length, 32);
-        assert!(backend.capped_tokenizers.entries.lock().unwrap().is_empty());
-        let ids = backend.tokenize_capped(&text, 8).unwrap();
-        let first = {
-            let entries = backend.capped_tokenizers.entries.lock().unwrap();
-            assert_eq!(entries.len(), 1);
-            assert_eq!(entries[0].0, 8);
-            Arc::clone(&entries[0].1)
-        };
-        for _ in 0..20 {
-            assert_eq!(backend.tokenize_capped(&text, 8).unwrap(), ids);
-            assert!(Arc::ptr_eq(
-                &first,
-                &backend
-                    .capped_tokenizers
-                    .get(&backend.tokenizer, 8)
-                    .unwrap()
-            ));
-        }
-        assert_eq!(backend.tokenize(&text).unwrap(), default_ids);
+        assert!(backend.tokenizer.get_truncation().is_none());
+        assert_eq!(
+            backend.tokenize(&text).unwrap(),
+            uncached_role_ids(&base, &text, 32)
+        );
+        assert_eq!(
+            backend.tokenize_capped(&text, 8).unwrap(),
+            uncached_role_ids(&base, &text, 8)
+        );
         for cap in [0, 1, 2, 33] {
             assert!(backend.tokenize_capped(&text, cap).is_err());
         }
-        assert_eq!(backend.capped_tokenizers.entries.lock().unwrap().len(), 1);
-    }
-
-    #[test]
-    fn capped_tokenizers_share_cold_variants_across_concurrent_caps() {
-        let (base, _) =
-            load_tokenizer(&fixture("dynamic.onnx"), &fixture("tokenizer.json"), 32).unwrap();
-        let cache = CappedTokenizers::default();
-        let barrier = std::sync::Barrier::new(12);
-        let results = std::thread::scope(|scope| {
-            let handles: Vec<_> = (0..12)
-                .map(|index| {
-                    let (base, cache, barrier) = (&base, &cache, &barrier);
-                    scope.spawn(move || {
-                        let cap = if index % 2 == 0 { 8 } else { 16 };
-                        let text = "the quick brown fox jumps over the dog ".repeat(20);
-                        barrier.wait();
-                        let first = cache.get(base, cap).unwrap();
-                        for _ in 0..20 {
-                            let variant = cache.get(base, cap).unwrap();
-                            assert!(Arc::ptr_eq(&first, &variant));
-                            assert_eq!(
-                                variant.encode(text.as_str(), true).unwrap().get_ids(),
-                                &uncached_role_ids(base, &text, cap)
-                            );
-                        }
-                        (cap, first)
-                    })
-                })
-                .collect();
-            handles
-                .into_iter()
-                .map(|handle| handle.join().unwrap())
-                .collect::<Vec<_>>()
-        });
-        for cap in [8, 16] {
-            let variants: Vec<_> = results.iter().filter(|(c, _)| *c == cap).collect();
-            assert!(
-                variants
-                    .iter()
-                    .all(|(_, variant)| Arc::ptr_eq(variant, &variants[0].1)),
-                "concurrent misses must share one configured clone per cap"
-            );
-        }
-        assert_eq!(base.get_truncation().unwrap().max_length, 32);
-    }
-
-    #[test]
-    fn capped_tokenizer_cache_is_bounded_and_evicted_readers_remain_valid() {
-        let (base, _) =
-            load_tokenizer(&fixture("dynamic.onnx"), &fixture("tokenizer.json"), 32).unwrap();
-        let cache = CappedTokenizers::default();
-        let held = cache.get(&base, 8).unwrap();
-        for cap in 9..=12 {
-            cache.get(&base, cap).unwrap();
-            assert!(cache.entries.lock().unwrap().len() <= CappedTokenizers::CAPACITY);
-        }
-        cache.get(&base, 9).unwrap(); // Keep this cap recent; 10 is now the oldest.
-        cache.get(&base, 13).unwrap();
-        {
-            let entries = cache.entries.lock().unwrap();
-            assert_eq!(entries.len(), 4);
-            assert!(entries.iter().any(|(cap, _)| *cap == 9));
-            assert!(!entries.iter().any(|(cap, _)| *cap == 10));
-        }
-        let text = "the quick brown fox jumps over the dog ".repeat(20);
-        assert_eq!(
-            held.encode(text.as_str(), true).unwrap().get_ids(),
-            &uncached_role_ids(&base, &text, 8)
-        );
-        let rebuilt = cache.get(&base, 8).unwrap();
-        assert!(
-            !Arc::ptr_eq(&held, &rebuilt),
-            "the evicted reader remains alive independently of the cache"
-        );
-        assert_eq!(
-            rebuilt.encode(text.as_str(), true).unwrap().get_ids(),
-            held.encode(text.as_str(), true).unwrap().get_ids()
-        );
     }
 
     #[test]
     #[ignore = "requires an existing official tokenizer in OTZARIA_TEST_TOKENIZER; no download"]
-    fn official_tokenizer_cache_preserves_ids_and_reports_clone_cost() {
+    fn official_tokenizer_capped_ids_match_the_goldens() {
         use sha2::Digest;
         let path = PathBuf::from(
             std::env::var_os("OTZARIA_TEST_TOKENIZER").expect("existing tokenizer path"),
@@ -2356,60 +2255,27 @@ mod tests {
             format!("{:x}", sha2::Sha256::digest(std::fs::read(&path).unwrap())),
             "0664287976ecb078bdfd8f5e5515dc87d8cb7f985a79a481aa1cdf7a7321c0e9"
         );
-        let (base, _) = load_tokenizer(&fixture("dynamic.onnx"), &path, 256).unwrap();
-        let cache = CappedTokenizers::default();
+        let (base, specials) = load_tokenizer(&fixture("dynamic.onnx"), &path, 256).unwrap();
+        let truncation = base.get_truncation().unwrap().clone();
+        let mut tokenizer = base.clone();
+        tokenizer.with_truncation(None).unwrap();
         let goldens: serde_json::Value = serde_json::from_str(include_str!(
             "../../tests/data/onnx_golden_vectors_int8.json"
         ))
         .unwrap();
-        let cases = goldens["cases"].as_array().unwrap();
-        for case in cases {
+        for case in goldens["cases"].as_array().unwrap() {
             let text = case["input"].as_str().unwrap();
             assert_eq!(
-                base.encode(text, true).unwrap().get_ids(),
-                &ids_of(&case["token_ids"])
+                capped_ids(&tokenizer, &truncation, specials, text, 256).unwrap(),
+                ids_of(&case["token_ids"])
             );
-            for cap in [128, 64, 128] {
+            for cap in [128, 64] {
                 assert_eq!(
-                    cache
-                        .get(&base, cap)
-                        .unwrap()
-                        .encode(text, true)
-                        .unwrap()
-                        .get_ids(),
-                    &uncached_role_ids(&base, text, cap)
+                    capped_ids(&tokenizer, &truncation, specials, text, cap).unwrap(),
+                    uncached_role_ids(&base, text, cap)
                 );
             }
         }
-        let warm = cache.get(&base, 128).unwrap();
-        let measure = |cached: bool| {
-            let started = std::time::Instant::now();
-            for case in cases.iter().cycle().take(100) {
-                let text = case["input"].as_str().unwrap();
-                let ids = if cached {
-                    let tokenizer = cache.get(&base, 128).unwrap();
-                    assert!(Arc::ptr_eq(&warm, &tokenizer));
-                    tokenizer.encode(text, true).unwrap().get_ids().to_vec()
-                } else {
-                    uncached_role_ids(&base, text, 128)
-                };
-                std::hint::black_box(ids);
-            }
-            started.elapsed()
-        };
-        let (mut uncached, mut cached) = (Vec::new(), Vec::new());
-        for round in 0..5 {
-            if round % 2 == 0 {
-                uncached.push(measure(false));
-                cached.push(measure(true));
-            } else {
-                cached.push(measure(true));
-                uncached.push(measure(false));
-            }
-        }
-        uncached.sort();
-        cached.sort();
-        println!("Official tokenizer exact parity: cases={}, caps=64/128/256; host={} debug_assertions={}; 5 alternating rounds of100 queries, uncached_median_us={} cached_median_us={}", cases.len(), std::env::consts::ARCH, cfg!(debug_assertions), uncached[2].as_micros(), cached[2].as_micros());
     }
 
     /// The load-time probe is `max_tokens` tokens long, so its cost is the cap's. A cap
