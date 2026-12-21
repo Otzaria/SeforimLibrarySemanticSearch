@@ -672,6 +672,7 @@ mod with_fixture {
 
     /// The base's download URLs `fixture` served since its log was cleared, its manifest
     /// (read to locate the release) left out.
+    #[cfg(any(unix, feature = "test-support"))]
     fn base_downloads(fixture: &fixture::Fixture, version: u32) -> Vec<String> {
         let base = format!("/releases/download/{}/", fixture::release_tag(version));
         fixture
