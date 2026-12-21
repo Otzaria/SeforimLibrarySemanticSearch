@@ -564,6 +564,7 @@ impl Engine {
         request: &SearchRequest,
         cancel: &CancellationToken,
     ) -> Result<SearchResult> {
+        check_k(request.k)?;
         let resolver = self.current_resolver()?;
         self.run(
             &request.query,
@@ -637,7 +638,6 @@ impl Engine {
         resolver: &dyn CandidateResolver,
         cancel: &CancellationToken,
     ) -> Result<SearchResult> {
-        check_k(k)?;
         if offset > MAX_K {
             return Err(Error::Invalid(format!("offset must be at most {MAX_K}")));
         }

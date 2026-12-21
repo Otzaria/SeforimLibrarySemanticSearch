@@ -348,6 +348,16 @@ mod with_fixture {
         let like_two = similar(Some(vec![2]));
         assert_eq!(like_two.hits.len(), 2);
         assert!(like_two.hits.iter().all(|h| h.book_id == 2));
+        let most = engine
+            .similar(
+                &SimilarRequest {
+                    k: MAX_K,
+                    ..SimilarRequest::new(1, 2)
+                },
+                &never(),
+            )
+            .unwrap();
+        assert!(!most.hits.is_empty());
     }
 
     #[test]
