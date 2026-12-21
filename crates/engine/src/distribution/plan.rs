@@ -1,8 +1,8 @@
 //! The plan of a vector build: which line of which book holds which key, and the texts
 //! that still need a vector.
 //!
-//! The planner — `export_semantic_plan` in `otzaria_search_engine`, over the release's
-//! index, or [`plan_from_corpus`] here, over a transcription — writes one directory:
+//! The planner — `tools/build-plan`, from `seforim.db` through the text recipe, or
+//! [`plan_from_corpus`] here, over a transcription — writes one directory:
 //!
 //! ```text
 //! records.bin          b"OXVREC1\n", u64 count, then {book u32, ordinal u32, sha256 [32]}
@@ -841,8 +841,8 @@ pub struct PlanRequest<'a> {
     pub created_at: String,
 }
 
-/// Write a complete plan from a corpus transcription — the planner the plugin implements
-/// over the release index, for tests and for a corpus this crate can read.
+/// Write a complete plan from a corpus transcription, for tests and for a corpus this crate
+/// can read.
 pub fn plan_from_corpus(
     corpus: &dyn CorpusBooks,
     request: PlanRequest<'_>,

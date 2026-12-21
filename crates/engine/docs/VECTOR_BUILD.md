@@ -11,8 +11,8 @@ the exact string the model is given — role prefix, context and cap included �
 `ChunkKey::of` computes it.
 
 ```text
-plan        index → records.bin, books.json, embed.jsonl (+ manifest), tombstones.bin,
-            plan-manifest.json                                    (export_semantic_plan)
+plan        seforim.db → records.bin, books.json, embed.jsonl (+ manifest), tombstones.bin,
+            plan-manifest.json                                    (tools/build-plan)
 embed       embed.jsonl window → a shard: vectors.f32, keys.bin, shard-manifest.json
                                                          (embed-shard, or any worker)
 warehouse   shards → append-only f32 masters by full SHA-256      (warehouse-add)
@@ -23,8 +23,9 @@ verify      the gates                                             (assemble --ve
 
 ## 1. The plan
 
-One directory, written by `export_semantic_plan` over the release index (in
-`otzaria_search_engine`) or by `otzaria-semantic-search plan` over a transcription.
+One directory, written by `tools/build-plan` from `seforim.db` through the text recipe (it
+replaced `export_semantic_plan` over the Tantivy release index) or by
+`otzaria-semantic-search plan` over a transcription.
 
 | File | Layout |
 |---|---|

@@ -313,7 +313,7 @@ over that directory; without the key file of the set's library version the engin
 open, and says which file is missing. `similar` reads a line's code through the same directory; `compact`,
 `verify` and `retire_previous` go to the keyed set.
 
-`Engine::highlights` takes the query (and, optionally, the query vector already in hand) and the
+`Engine::highlights` takes the query and the
 texts of the lines the host shows, and returns for each text the span of its clause nearest the
 query as UTF-16 code-unit offsets plus the cosine, or `None`; the host draws the mark, the engine
 emits no HTML. The method is today's in Otzaria (docs/HIGHLIGHT_RESEARCH.md): lines of 12 words or
@@ -328,7 +328,7 @@ on a second session of the query graph whose int8 layers multiply in int8 (`accu
 temporary copy of the graph file) instead of dequantizing every weight per run. The first highlight call
 that finds it absent starts its load in the background and the query session serves until it is in; it
 is dropped after two minutes without a call (+250–350 MB while loaded; glibc's freed pages handed back
-with `malloc_trim`). An LRU of 1,024 results keyed by model, query (and vector) and text. A screen of 10
+with `malloc_trim`). An LRU of 1,024 results keyed by model, query and text. A screen of 10
 long lines takes ~0.15 s on the M4 and ~0.3 s on two x86 CPUs on that session (~0.3 s and ~0.7 s on the
 query session; was 1.5 s and 4.6 s), so `Engine::highlights_now` gives in under a millisecond, without
 the model, every line it settles and the indices still pending; the host shows those as lines scroll in
@@ -365,6 +365,7 @@ computation, the semantic modules, and copy the three borrowed helpers into it.
 | `crates/line-keys` | the key file: format, writer, reader, publishing, the key delta and its applier, the key extras, the key directory, resolver (S2, S3) |
 | `tools/key-delta` | the server's key file chores (digests, subsets, merges, publish, the key file and key extras or their deltas into a package, delta, apply, key extras from the server's set) and, over a keyed set, install, directory, retrain and a resolve check |
 | `tools/host-sim` | the stand-in host that reads `seforim.db` for the tools and spikes |
+| `tools/e2e-github` | a device against real GitHub releases through the public API: the model's download faults, a keyed base, then its delta, searched after each; run by hand (`.github/workflows/e2e-device.yml`) |
 | `spikes/recipe_identity` | every window of the library through the recipe; `compare.py` against the old plan |
 | `spikes/recipe_closure` | the identifier closure of the old code from given roots |
 | `spikes/keymap` | key-map variants on the real windows: size, build, lookup, RSS |

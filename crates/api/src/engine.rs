@@ -711,7 +711,9 @@ impl Engine {
     /// For each text, the span of its clause nearest the query, or `None` when the line is
     /// short or no clause clearly fits; in order, one entry per text. A clause that shares
     /// two or more query words, more than any other, is chosen by them; the clauses left go
-    /// to the model together, in as few padded runs as pay.
+    /// to the model together, in as few padded runs as pay. At most 48 clauses go to the
+    /// model in one call, up to 3 a line, so lines past that budget get `None`: ask for the
+    /// lines on screen.
     pub fn highlights(
         &self,
         request: &HighlightRequest,
