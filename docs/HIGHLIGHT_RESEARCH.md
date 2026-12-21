@@ -183,16 +183,21 @@ a real search for the query (the first three such lines per query), labelled wit
   `highlights_now` returns at once every line settled without the model, final (83 of the 175 set lines, 59% of
   the labelled ones: words decide), and which are pending; `highlights` brings the rest.
 - Q1, the per-run cost removed (2026-12-20): highlights run on a second session of the same int8 graph, loaded on
-  the first call, with `accuracy_level` 4 set on every `MatMulNBits` in an in-memory copy (int8 products against
+  the first call, with `accuracy_level` 4 set on every `MatMulNBits` in a temporary copy of the graph file (int8 products against
   weights packed once; `EmbeddingDeployment::int8_arithmetic`). Calibration unchanged: right 94.3%, abstain 100%,
   joint 95.4%; vectors at cosine ≥ 0.997 to the default on both machines. Same 17 screens, measured side by side in
   one process (the M4 under load ~27, so its numbers are high):
 
-  | Clause session | Screen, M4 | Screen, x86 2 CPUs | One pending line (3 clauses), M4 / x86 | Extra RSS, M4 / x86 |
+  | Clause session | Screen, M4 | Screen, x86 2 CPUs | One pending line (3 clauses), M4 / x86 | Extra memory, M4 / x86 |
   |---|---|---|---|---|
   | The query session (dequantizes per run) | 570 ms | 525 ms | 136 / 121 ms | none |
-  | **int8 arithmetic session (adopted)** | **133 ms** | **300 ms** | **18 / 41 ms** | 320 / 203 MB |
+  | **int8 arithmetic session (adopted)** | **133 ms** | **300 ms** | **18 / 41 ms** | 355 / 260 MB |
 
+  Extra memory is the engine process's own, measured in one process over open, 20 searches, a similar, the 17
+  screens and 5 pending lines on the real keyed set (v43, 11.5 M slots): phys_footprint on the M4, anonymous RSS
+  on x86. The whole process after highlights is 744 MB on the M4 (main: 326–376) and 556 MB anonymous on x86
+  (main: 296–303), plus ~850 MB of mapped IVF pages after searches on either, which the system reclaims. The
+  session was first committed from the rewritten graph in memory: +770–840 MB on the M4, so it is a file now.
   The x86 "2 CPUs" (`AllowedCPUs=4,5`) are the two threads of one physical core. Also measured, in Python on ORT
   1.28 (screen means, the M4 under load ~6; float `MatMul` vectors equal the default's, cosine 1.00000):
 
