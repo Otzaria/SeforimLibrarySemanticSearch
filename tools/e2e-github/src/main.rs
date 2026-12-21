@@ -17,7 +17,10 @@
 //! (`vectors-daas-e2etest-`), `E2E_REPO` (`Otzaria/SeforimLibrary`), `E2E_BASE_TAG`
 //! (`v43-20261212161059`), `E2E_DELTA_TAG` (`v44-20261218123905`), `E2E_QUERIES` (lines
 //! queried per check, 24). `base` needs an empty `E2E_DIR`; `delta` continues the device
-//! `base` left there.
+//! `base` left there. `faults` plays what can go wrong while the model downloads (no
+//! network, a missing asset, a bad checksum, a dropped connection), each to fail cleanly,
+//! then installs the base on the retry. `disk-full` expects the update to fail on a volume
+//! the caller filled; `retry` then installs the base once room is made.
 
 use line_keys::KeyFile;
 use seforim_semantic::http::Method;
@@ -52,23 +55,58 @@ struct Logged {
     method: &'static str,
     url: String,
     status: u16,
+    range: Option<String>,
     bytes: Arc<Mutex<u64>>,
+}
+
+/// A failure the client plays, on the URLs ending with `/<name>`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Fault {
+    None,
+    /// Every request, the catalogue's too, fails to connect.
+    Offline,
+    /// The asset answers 404, as GitHub does for a missing one.
+    Missing(&'static str),
+    /// One byte of the body flipped.
+    Corrupt(&'static str),
+    /// The connection drops after this many bytes of the body.
+    Cut(&'static str, u64),
 }
 
 /// HTTPS on the network, but the test catalogue from memory; every request logged.
 struct Client {
     catalog: Vec<u8>,
     log: Arc<Mutex<Vec<Logged>>>,
+    fault: Mutex<Fault>,
 }
 
 struct Counting {
     inner: Box<dyn Read + Send>,
     bytes: Arc<Mutex<u64>>,
+    /// Flip the byte at this offset.
+    corrupt_at: Option<u64>,
+    /// Fail once this many bytes have been given.
+    cut_at: Option<u64>,
 }
 
 impl Read for Counting {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        let n = self.inner.read(buf)?;
+        let at = *self.bytes.lock().unwrap();
+        if self.cut_at.is_some_and(|cut| at >= cut) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::ConnectionReset,
+                "e2e: connection dropped",
+            ));
+        }
+        let room = self
+            .cut_at
+            .map_or(buf.len(), |cut| buf.len().min((cut - at) as usize));
+        let n = self.inner.read(&mut buf[..room])?;
+        if let Some(c) = self.corrupt_at {
+            if c >= at && c < at + n as u64 {
+                buf[(c - at) as usize] ^= 0xff;
+            }
+        }
         *self.bytes.lock().unwrap() += n as u64;
         Ok(n)
     }
@@ -80,7 +118,26 @@ impl HttpClient for Client {
             Method::Get => "GET",
             Method::Head => "HEAD",
         };
-        let response = if request.url == CATALOG_URL {
+        let fault = *self.fault.lock().unwrap();
+        let hit = |name: &str| request.url.ends_with(&format!("/{name}"));
+        let range = request
+            .headers
+            .iter()
+            .find(|(n, _)| n.eq_ignore_ascii_case("range"))
+            .map(|(_, v)| v.clone());
+        if fault == Fault::Offline {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::ConnectionRefused,
+                "e2e: offline",
+            ));
+        }
+        let response = if matches!(fault, Fault::Missing(n) if hit(n)) {
+            HttpResponse {
+                status: 404,
+                headers: vec![("x-github-request-id".into(), "E2E:1".into())],
+                body: Box::new(std::io::empty()),
+            }
+        } else if request.url == CATALOG_URL {
             HttpResponse {
                 status: 200,
                 headers: Vec::new(),
@@ -94,14 +151,22 @@ impl HttpClient for Client {
             method,
             url: request.url.clone(),
             status: response.status,
+            range,
             bytes: bytes.clone(),
         });
+        let corrupt_at = matches!(fault, Fault::Corrupt(n) if hit(n)).then_some(4096);
+        let cut_at = match fault {
+            Fault::Cut(n, after) if hit(n) => Some(after),
+            _ => None,
+        };
         Ok(HttpResponse {
             status: response.status,
             headers: response.headers,
             body: Box::new(Counting {
                 inner: response.body,
                 bytes,
+                corrupt_at,
+                cut_at,
             }),
         })
     }
@@ -172,6 +237,7 @@ impl Setup {
             client: Arc::new(Client {
                 catalog: test_catalogue(&catalog, &prefix)?,
                 log: Default::default(),
+                fault: Mutex::new(Fault::None),
             }),
             prefix,
         })
@@ -214,8 +280,13 @@ impl Setup {
         for entry in log.iter() {
             let bytes = *entry.bytes.lock().unwrap();
             total += bytes;
+            let range = entry
+                .range
+                .as_deref()
+                .map(|r| format!(" [Range {r}]"))
+                .unwrap_or_default();
             println!(
-                "  {} {} {} {bytes} B",
+                "  {} {} {}{range} {bytes} B",
                 entry.method, entry.status, entry.url
             );
             rows.push((entry.url.clone(), bytes));
@@ -392,9 +463,78 @@ fn copy_of_keys(setup: &Setup, version: u32) -> PathBuf {
     ))
 }
 
-fn base(setup: &Setup) -> Res<()> {
-    let version = version_of(&setup.base_tag)?;
+/// Nothing installed at `dir`: no vector set, no model.
+fn nothing_installed(setup: &Setup) -> Res<()> {
+    if Engine::vectors_info(&setup.dir)
+        .map_err(|e| format!("vectors_info: {e}"))?
+        .is_some()
+    {
+        return Err("a vector set is installed".into());
+    }
+    let models = seforim_semantic::model::models_dir(&setup.dir);
+    let installed: Vec<String> = std::fs::read_dir(&models)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| !n.starts_with('.'))
+        .collect();
+    println!("  models/: {installed:?}");
+    Ok(())
+}
+
+/// One update to the base that must fail under `fault`; the error, and nothing installed.
+fn must_fail(setup: &Setup, what: &str, fault: Fault) -> Res<()> {
+    *setup.client.fault.lock().unwrap() = fault;
+    let result = setup.update(&setup.base_tag);
+    *setup.client.fault.lock().unwrap() = Fault::None;
+    match result {
+        Ok(outcome) => Err(format!("FAIL {what}: the update succeeded: {outcome:?}")),
+        Err(e) => {
+            println!("PASS {what}: failed cleanly: {e}");
+            nothing_installed(setup)
+        }
+    }
+}
+
+/// What can go wrong while the model downloads, each followed by the next attempt; then the
+/// base installs on the retry, resuming the cut download.
+fn faults(setup: &Setup) -> Res<()> {
     if std::fs::read_dir(&setup.dir).is_ok_and(|mut d| d.next().is_some()) {
+        return Err(format!("{} is not empty", setup.dir.display()));
+    }
+    std::fs::create_dir_all(&setup.dir).map_err(|e| e.to_string())?;
+    must_fail(setup, "no network", Fault::Offline)?;
+    must_fail(setup, "missing asset", Fault::Missing("tokenizer.json"))?;
+    must_fail(setup, "bad checksum", Fault::Corrupt("tokenizer.json"))?;
+    must_fail(
+        setup,
+        "interrupted download",
+        Fault::Cut("model.onnx", 40 << 20),
+    )?;
+    base(setup, false)?;
+    let log = setup.client.log.lock().unwrap();
+    let resumed = log
+        .iter()
+        .filter(|e| e.url.ends_with("/model.onnx"))
+        .map(|e| (e.range.clone(), *e.bytes.lock().unwrap()))
+        .collect::<Vec<_>>();
+    println!("model.onnx on the retry (Range, bytes): {resumed:?}");
+    Ok(())
+}
+
+/// The update on a volume too full for the model: it must fail cleanly (the caller frees room
+/// and runs `retry`).
+fn disk_full(setup: &Setup) -> Res<()> {
+    std::fs::create_dir_all(&setup.dir).map_err(|e| e.to_string())?;
+    must_fail(setup, "disk full", Fault::None)
+}
+
+fn base(setup: &Setup, fresh: bool) -> Res<()> {
+    let version = version_of(&setup.base_tag)?;
+    if !fresh {
+        nothing_installed(setup)?;
+    } else if std::fs::read_dir(&setup.dir).is_ok_and(|mut d| d.next().is_some()) {
         return Err(format!(
             "{} is not empty: base starts from an empty device",
             setup.dir.display()
@@ -652,10 +792,13 @@ fn main() {
     let run = || -> Res<()> {
         let setup = Setup::from_env()?;
         match step.as_str() {
-            "base" => base(&setup),
+            "base" => base(&setup, true),
+            "retry" => base(&setup, false),
+            "faults" => faults(&setup),
+            "disk-full" => disk_full(&setup),
             "delta" => delta(&setup),
-            "all" => base(&setup).and_then(|()| delta(&setup)),
-            _ => Err("usage: e2e-github base|delta|all".into()),
+            "all" => base(&setup, true).and_then(|()| delta(&setup)),
+            _ => Err("usage: e2e-github base|retry|faults|disk-full|delta|all".into()),
         }
     };
     if let Err(e) = run() {
