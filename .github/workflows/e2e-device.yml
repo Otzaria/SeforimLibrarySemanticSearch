@@ -6,13 +6,23 @@
 name: E2E device
 
 on:
-  push:
-    branches: [e2e-small]
-    paths:
-      - tools/e2e-github/**
-      - .github/workflows/e2e-device.yml
-      - .github/e2e-trigger
+  # Manual only: it reads published releases and downloads the real model.
   workflow_dispatch:
+    inputs:
+      repo:
+        description: Repository whose releases the device reads
+        required: true
+        default: Otzaria/SeforimLibrary
+      prefix:
+        description: Vectors release prefix (the catalogue's vectorReleasePrefix)
+        required: true
+        default: vectors-daas-p256-windows-
+      base_tag:
+        description: Library tag of the base (v<N>-<timestamp>)
+        required: true
+      delta_tag:
+        description: Library tag of the next version, taken as its delta
+        required: true
 
 permissions:
   contents: read
@@ -23,10 +33,10 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
-  E2E_REPO: Y-PLONI/SeforimLibrary_test
-  E2E_PREFIX: vectors-daas-p256-windows-
-  E2E_BASE_TAG: v43-20261212161059
-  E2E_DELTA_TAG: v44-20261218123905
+  E2E_REPO: ${{ inputs.repo }}
+  E2E_PREFIX: ${{ inputs.prefix }}
+  E2E_BASE_TAG: ${{ inputs.base_tag }}
+  E2E_DELTA_TAG: ${{ inputs.delta_tag }}
 
 jobs:
   device:
@@ -76,28 +86,22 @@ jobs:
           for tag in "${E2E_PREFIX}$E2E_BASE_TAG" "${E2E_PREFIX}$E2E_DELTA_TAG" "${E2E_PREFIX}delta-$E2E_DELTA_TAG"; do
             echo "$tag: $(gh release view "$tag" --repo "$E2E_REPO" --json assets --jq '[.assets[]|"\(.name) \(.size)"]|join(", ")' 2>&1)"
           done
-          if gh release view "${E2E_PREFIX}$E2E_BASE_TAG" --repo "$E2E_REPO" >/dev/null 2>&1; then
-            echo "HAS_BASE=1" >> "$GITHUB_ENV"
-          else
-            echo "::warning::${E2E_PREFIX}$E2E_BASE_TAG is not published in $E2E_REPO yet: built only"
-          fi
+          for tag in "${E2E_PREFIX}$E2E_BASE_TAG" "${E2E_PREFIX}delta-$E2E_DELTA_TAG"; do
+            gh release view "$tag" --repo "$E2E_REPO" >/dev/null 2>&1 \
+              || { echo "::error::$tag is not published in $E2E_REPO"; exit 1; }
+          done
       - name: The newer library's text (skeleton seforim.db)
-        if: env.HAS_BASE == '1'
         run: |
           cd "$TMPU"
           gh release download "$E2E_DELTA_TAG" --repo "$E2E_REPO" --pattern seforim.db.zst
           zstd -d --rm seforim.db.zst -o seforim.db
           echo "E2E_SEFORIM_DB=$RUNNER_TEMP/seforim.db" >> "$GITHUB_ENV"
-          if gh release view "${E2E_PREFIX}delta-$E2E_DELTA_TAG" --repo "$E2E_REPO" >/dev/null 2>&1; then
-            echo "HAS_DELTA=1" >> "$GITHUB_ENV"
-          fi
       - name: Model download faults, then the base (v43) and its search
-        if: env.HAS_BASE == '1'
         env:
           E2E_DIR: ${{ runner.temp }}/device
         run: target/release/e2e-github faults
       - name: Disk full during the model download (Linux, tmpfs)
-        if: runner.os == 'Linux' && env.HAS_BASE == '1'
+        if: runner.os == 'Linux'
         run: |
           small="$RUNNER_TEMP/small"
           mkdir -p "$small"
@@ -108,7 +112,7 @@ jobs:
           rm "$small/filler"
           E2E_DIR="$small/device" target/release/e2e-github retry
       - name: Disk full during the model download (Windows, VHD)
-        if: runner.os == 'Windows' && env.HAS_BASE == '1'
+        if: runner.os == 'Windows'
         shell: pwsh
         run: |
           $vhd = Join-Path $env:RUNNER_TEMP 'small.vhdx'
@@ -130,7 +134,6 @@ jobs:
           & target\release\e2e-github.exe retry
           if ($LASTEXITCODE -ne 0) { exit 1 }
       - name: Update to v44 (the delta alone) and search again
-        if: env.HAS_BASE == '1' && env.HAS_DELTA == '1'
         env:
           E2E_DIR: ${{ runner.temp }}/device
         run: target/release/e2e-github delta
