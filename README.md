@@ -47,7 +47,7 @@ Created by pcinfogmach for use with the Otzaria and Kitvei HaKodesh programs.
 - ✅ CI on Linux, Windows and macOS, with the FAISS IVF tests
 - ✅ Prebuilt FAISS for every target, published as a release
 - ✅ End-to-end test with the real model and vector set
-- ⬜ Vector build in SeforimLibrary running from this repository, publishing the IVF index, key file, key extras and their deltas as release assets: dry run end to end
+- ✅ Vector build in SeforimLibrary running from this repository, publishing the IVF index, key file, key extras and their deltas as release assets (proven end to end from a fork; on the real repository behind `LIBRARY_VECTORS_KEYED`, off until Otzaria switches over)
 - ✅ IVF ids as text keys, with no `.oxv` on the device
 - ✅ The engine downloads the embedding model that matches its index
 - ✅ Switching to a new model family: new model and full new base, swapped in together
