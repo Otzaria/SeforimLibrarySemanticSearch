@@ -56,7 +56,8 @@ jobs:
           echo "TMPU=$tmp" >> "$GITHUB_ENV"
       - name: FAISS (prebuilt prefix)
         run: |
-          tag="faiss-v1.16.1-$(sha256sum crates/engine/tools/faiss/build_faiss.sh | cut -c1-12)"
+          # The script's hash as committed (LF), whatever line endings the checkout gave it
+          tag="faiss-v1.16.1-$(tr -d '\r' < crates/engine/tools/faiss/build_faiss.sh | sha256sum | cut -c1-12)"
           cd "$TMPU"
           gh release download "$tag" --repo Otzaria/SeforimLibrarySemanticSearch \
             --pattern "faiss-${{ matrix.target }}.tar.zst" --pattern SHA256SUMS
