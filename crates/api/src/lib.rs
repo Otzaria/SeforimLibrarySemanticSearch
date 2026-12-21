@@ -16,6 +16,7 @@ mod engine;
 mod error;
 mod highlight;
 pub mod http;
+mod hybrid;
 pub mod locator;
 pub mod model;
 mod nearest;
@@ -35,6 +36,10 @@ pub use highlight::{
     HIGHLIGHT_MIN_SCORE,
 };
 pub use http::{HttpClient, HttpRequest, HttpResponse, HttpsClient};
+pub use hybrid::{
+    FusionStrategy, GroupedLine, HitSource, HybridGrouping, HybridHit, HybridMode, HybridRequest,
+    HybridResult, LexicalHit, QueryTypeAlphas, RankingProfile, SearchProfile,
+};
 pub use model::LicenseText;
 pub use nearest::{
     LineSpan, NearestHit, NearestPoint, NearestPool, NearestRequest, NearestResponse,

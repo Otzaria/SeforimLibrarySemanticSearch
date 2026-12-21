@@ -318,6 +318,204 @@ mod with_fixture {
         assert!(Engine::vectors_info(&vectors).unwrap().is_none());
     }
 
+    /// The host's word-search hits and the set's hits, ranked as one list by the coordinator.
+    #[test]
+    fn hybrid_search_ranks_both_sides_as_one_list() {
+        let (_scratch, _fixture, _vectors, engine) = installed("hybrid");
+        let lexical = |book_id, line_index, score| LexicalHit {
+            book_id,
+            line_index,
+            score,
+            text: String::new(),
+            section: 0,
+            line_hash: 0,
+            facets: Vec::new(),
+        };
+        // Line (1, 1) is the query's own text: both sides find it. The semantic side searches
+        // books 1 and 2 only, so book 3's word hits are found by the words alone.
+        let request = HybridRequest {
+            k: 10,
+            books: Some(vec![1, 2]),
+            ..HybridRequest::new(fixture::LINES[1].1)
+        };
+        let (far, farther) = ((3, 11), (3, 12));
+        let hits = [
+            lexical(1, 1, 9.0),
+            lexical(far.0, far.1, 8.0),
+            lexical(farther.0, farther.1, 0.5),
+        ];
+        let result = engine.hybrid_search(&request, &hits, &never()).unwrap();
+        assert!(result.semantic_available, "{:?}", result.fallback_reason);
+        assert_eq!(result.mode, HybridMode::Hybrid);
+        let first = &result.hits[0];
+        assert_eq!((first.book_id, first.line_index), (1, 1));
+        assert_eq!(first.source, HitSource::Both);
+        assert_eq!(first.lexical_score, Some(9.0));
+        assert!(first.semantic_score.is_some() && first.window.is_some());
+        let words_only = result
+            .hits
+            .iter()
+            .find(|h| (h.book_id, h.line_index) == far)
+            .expect("the lexical-only line is ranked");
+        assert_eq!(words_only.source, HitSource::Lexical);
+        assert_eq!(words_only.window, None);
+        assert!(result.hits.iter().any(|h| h.source == HitSource::Semantic));
+        assert!(result.hits.windows(2).all(|w| w[0].score >= w[1].score));
+        assert!(result.total as usize >= result.hits.len());
+
+        // Paging: the second page continues the first.
+        let page = |offset| {
+            engine
+                .hybrid_search(
+                    &HybridRequest {
+                        k: 2,
+                        offset,
+                        ..request.clone()
+                    },
+                    &hits,
+                    &never(),
+                )
+                .unwrap()
+                .hits
+        };
+        let (one, two) = (page(0), page(2));
+        assert_eq!(one[..], result.hits[..2]);
+        assert_eq!(two[..], result.hits[2..4]);
+
+        // One side only.
+        let lexical_only = engine
+            .hybrid_search(
+                &HybridRequest {
+                    mode: HybridMode::Lexical,
+                    ..request.clone()
+                },
+                &hits,
+                &never(),
+            )
+            .unwrap();
+        assert_eq!(lexical_only.mode, HybridMode::Lexical);
+        assert_eq!(lexical_only.hits.len(), 3);
+        assert!(lexical_only
+            .hits
+            .iter()
+            .all(|h| h.source == HitSource::Lexical));
+        let semantic_only = engine
+            .hybrid_search(
+                &HybridRequest {
+                    mode: HybridMode::Semantic,
+                    ..request.clone()
+                },
+                &hits,
+                &never(),
+            )
+            .unwrap();
+        assert!(semantic_only
+            .hits
+            .iter()
+            .all(|h| h.source == HitSource::Semantic));
+
+        // Books limit the semantic side; none at all leaves the lexical hits.
+        let in_book_two = engine
+            .hybrid_search(
+                &HybridRequest {
+                    mode: HybridMode::Semantic,
+                    books: Some(vec![2]),
+                    ..request.clone()
+                },
+                &[],
+                &never(),
+            )
+            .unwrap();
+        assert!(!in_book_two.hits.is_empty());
+        assert!(in_book_two.hits.iter().all(|h| h.book_id == 2));
+        let no_books = engine
+            .hybrid_search(
+                &HybridRequest {
+                    books: Some(Vec::new()),
+                    ..request.clone()
+                },
+                &hits,
+                &never(),
+            )
+            .unwrap();
+        assert!(no_books.hits.iter().all(|h| h.source == HitSource::Lexical));
+
+        // Grouping by section: lines of one section become one hit.
+        let sectioned = [
+            LexicalHit {
+                section: 4,
+                ..lexical(3, 7, 2.0)
+            },
+            LexicalHit {
+                section: 4,
+                ..lexical(3, 8, 1.0)
+            },
+        ];
+        let grouped = engine
+            .hybrid_search(
+                &HybridRequest {
+                    mode: HybridMode::Lexical,
+                    grouping: Some(HybridGrouping::SameSection),
+                    ..request.clone()
+                },
+                &sectioned,
+                &never(),
+            )
+            .unwrap();
+        assert_eq!(grouped.hits.len(), 1);
+        assert_eq!(grouped.hits[0].merged_count, 2);
+        assert_eq!(grouped.group_count, Some(1));
+
+        // A ranking passed with the search: RRF.
+        let rrf = engine
+            .hybrid_search(
+                &HybridRequest {
+                    ranking: Some(RankingProfile {
+                        fusion_strategy: FusionStrategy::RRF { k: 60 },
+                        ..RankingProfile::from_profile(SearchProfile::Balanced)
+                    }),
+                    ..request.clone()
+                },
+                &hits,
+                &never(),
+            )
+            .unwrap();
+        assert_eq!((rrf.hits[0].book_id, rrf.hits[0].line_index), (1, 1));
+
+        // Refusals and cancellation.
+        let bad_k = HybridRequest {
+            k: 0,
+            ..request.clone()
+        };
+        assert!(matches!(
+            engine.hybrid_search(&bad_k, &hits, &never()),
+            Err(Error::Invalid(m)) if m.contains("k must be")
+        ));
+        assert!(matches!(
+            engine.hybrid_search(&request, &[lexical(1, 0, f32::NAN)], &never()),
+            Err(Error::Invalid(m)) if m.contains("finite")
+        ));
+        let cancelled = CancellationToken::new();
+        cancelled.cancel();
+        assert!(matches!(
+            engine.hybrid_search(&request, &hits, &cancelled),
+            Err(Error::Cancelled)
+        ));
+
+        // No set open: the lexical hits alone, with the reason.
+        let fallback = Engine::hybrid_search_without_vectors(&request, &hits, &never()).unwrap();
+        assert_eq!(fallback.mode, HybridMode::Lexical);
+        assert!(!fallback.semantic_available && fallback.fallback_reason.is_some());
+        assert_eq!(
+            fallback
+                .hits
+                .iter()
+                .map(|h| (h.book_id, h.line_index))
+                .collect::<Vec<_>>(),
+            [(1, 1), far, farther]
+        );
+    }
+
     #[test]
     fn searches_page_filter_and_find_similar_lines() {
         let (_scratch, _fixture, _vectors, engine) = installed("resolver");

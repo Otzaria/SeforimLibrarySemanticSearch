@@ -1,0 +1,407 @@
+//! Hybrid search: the host's word-search hits and this set's semantic hits, ranked as one
+//! list by the engine's own hybrid coordinator (fusion, ranking profile, grouping).
+//!
+//! The engine runs no word search (requirement 8): the host passes its lexical hits, each
+//! named by `(book.id, lineIndex)`, the key the semantic hits carry too, and the coordinator
+//! merges the two on it.
+
+use crate::engine::{book_keys, cancel_check, check_k, CancellationToken, Engine, MAX_K};
+use crate::error::{Error, Result};
+use crate::resolver::{book_id_of, book_key, RecordingResolver};
+pub use otzaria_semantic_search::config::profiles::{
+    FusionStrategy, QueryTypeAlphas, RankingProfile, SearchProfile,
+};
+use otzaria_semantic_search::hybrid::coordinator::{HybridCoordinator, HybridSearchParams};
+use otzaria_semantic_search::semantic::resolve::{CandidateResolver, NoResolver};
+use otzaria_semantic_search::semantic::types::{
+    GroupingMode, HybridSearchResult, LexicalCandidate, ResultSource, SearchFilters, SearchMode,
+};
+use serde::{Deserialize, Serialize};
+
+/// Where a hybrid search takes its candidates from.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HybridMode {
+    /// Both, fused (the default). Without a usable semantic side the lexical hits alone,
+    /// reported as `lexical`.
+    #[default]
+    Hybrid,
+    /// The lexical hits only, ranked as the coordinator ranks a single source.
+    Lexical,
+    /// The semantic hits only; the lexical hits are ignored.
+    Semantic,
+}
+
+impl From<HybridMode> for SearchMode {
+    fn from(mode: HybridMode) -> Self {
+        match mode {
+            HybridMode::Hybrid => SearchMode::Hybrid,
+            HybridMode::Lexical => SearchMode::LexicalOnly,
+            HybridMode::Semantic => SearchMode::SemanticOnly,
+        }
+    }
+}
+
+impl From<SearchMode> for HybridMode {
+    fn from(mode: SearchMode) -> Self {
+        match mode {
+            SearchMode::Hybrid => HybridMode::Hybrid,
+            SearchMode::LexicalOnly => HybridMode::Lexical,
+            SearchMode::SemanticOnly => HybridMode::Semantic,
+        }
+    }
+}
+
+/// How the ranked lines are grouped after fusion.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HybridGrouping {
+    /// Lines of one section of one book (the hosts' `section`) become one hit.
+    SameSection,
+    /// Lines with the same text (the hosts' `line_hash`) become one hit.
+    IdenticalText,
+}
+
+impl From<HybridGrouping> for GroupingMode {
+    fn from(grouping: HybridGrouping) -> Self {
+        match grouping {
+            HybridGrouping::SameSection => GroupingMode::SameSection,
+            HybridGrouping::IdenticalText => GroupingMode::IdenticalText,
+        }
+    }
+}
+
+/// A line the host's word search found.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LexicalHit {
+    /// The line's `book.id`, 0..=2^32-1 (the key the semantic lines are merged on).
+    pub book_id: u64,
+    /// The line's `lineIndex` in its book, 0..=2^32-1.
+    pub line_index: u64,
+    /// The word search's score (BM25 or the host's relevance); higher is better.
+    pub score: f32,
+    /// The line's text: read by the phrase and rare-word bonuses; empty gives none.
+    #[serde(default)]
+    pub text: String,
+    /// The line's section in its book, for the section bonus and same-section grouping
+    /// (a line only the semantic side found has section 0).
+    #[serde(default)]
+    pub section: u64,
+    /// A hash of the line's text, for the duplicate penalty and identical-text grouping;
+    /// 0 = none. A line only the semantic side found carries its window-0 vector key here.
+    #[serde(default)]
+    pub line_hash: u64,
+    /// The book's facet paths, for the foundational-books bonus.
+    #[serde(default)]
+    pub facets: Vec<String>,
+}
+
+/// A hybrid search: see [`Engine::hybrid_search`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HybridRequest {
+    /// The query text the semantic side embeds; the query type the ranking weighs by is
+    /// read from it too.
+    pub query: String,
+    /// Hits to return, 1..=[`MAX_K`].
+    pub k: usize,
+    /// Hits to skip, for the next page.
+    pub offset: usize,
+    /// `book.id`s the semantic hits may come from; `None` searches every book. The host
+    /// limits its own lexical hits the same way.
+    pub books: Option<Vec<u64>>,
+    /// Where the candidates come from.
+    pub mode: HybridMode,
+    /// Grouping after fusion; `None` keeps one hit per line.
+    pub grouping: Option<HybridGrouping>,
+    /// The preset ranking (`Fast`, `Balanced`, `Best`); `None` = `Balanced`.
+    pub profile: Option<SearchProfile>,
+    /// Every ranking parameter, in place of the preset; validated, a value out of range
+    /// fails the search naming it.
+    pub ranking: Option<RankingProfile>,
+}
+
+impl Default for HybridRequest {
+    fn default() -> Self {
+        Self {
+            query: String::new(),
+            k: crate::engine::DEFAULT_K,
+            offset: 0,
+            books: None,
+            mode: HybridMode::Hybrid,
+            grouping: None,
+            profile: None,
+            ranking: None,
+        }
+    }
+}
+
+impl HybridRequest {
+    /// `query`, hybrid, every book, the default page.
+    pub fn new(query: impl Into<String>) -> Self {
+        Self {
+            query: query.into(),
+            ..Self::default()
+        }
+    }
+}
+
+/// Which side found a hit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HitSource {
+    /// Both sides.
+    Both,
+    /// The host's word search only.
+    Lexical,
+    /// The semantic side only.
+    Semantic,
+}
+
+impl From<ResultSource> for HitSource {
+    fn from(source: ResultSource) -> Self {
+        match source {
+            ResultSource::Both => HitSource::Both,
+            ResultSource::Lexical => HitSource::Lexical,
+            ResultSource::Semantic => HitSource::Semantic,
+        }
+    }
+}
+
+/// A line grouped under a hit.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GroupedLine {
+    /// The line's `book.id`.
+    pub book_id: u64,
+    /// The line's `lineIndex` in its book.
+    pub line_index: u64,
+}
+
+/// One line of the ranked list.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HybridHit {
+    /// The line's `book.id`.
+    pub book_id: u64,
+    /// The line's `lineIndex` in its book.
+    pub line_index: u64,
+    /// Which side found it.
+    pub source: HitSource,
+    /// The fused score the list is ranked by; higher is better.
+    pub score: f32,
+    /// The host's lexical score, when the word search found it.
+    pub lexical_score: Option<f32>,
+    /// The semantic similarity, when the semantic side found it.
+    pub semantic_score: Option<f32>,
+    /// The window of the line whose vector matched, when the semantic side found it.
+    pub window: Option<u8>,
+    /// Lines the hit stands for under grouping, itself included; 1 without grouping.
+    pub merged_count: u32,
+    /// The other lines grouped under it.
+    pub merged: Vec<GroupedLine>,
+}
+
+/// What a hybrid search found.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HybridResult {
+    /// The page of the ranked list.
+    pub hits: Vec<HybridHit>,
+    /// Lines in the whole ranked list (the candidates both sides handed to fusion; under
+    /// grouping, the grouped lines): not the library's number of matches.
+    pub total: u32,
+    /// Groups in the whole list, under grouping.
+    pub group_count: Option<u32>,
+    /// The mode that ran: `lexical` when a hybrid search had no usable semantic side.
+    pub mode: HybridMode,
+    /// `false` when the semantic side could not serve the search; `fallback_reason` says why.
+    pub semantic_available: bool,
+    /// Why the semantic side could not serve it, when it could not.
+    pub fallback_reason: Option<String>,
+    /// The set generation searched; 0 with no set.
+    pub generation: u64,
+    /// How long the search took, in milliseconds.
+    pub latency_ms: u64,
+}
+
+fn candidates(lexical: &[LexicalHit]) -> Result<Vec<LexicalCandidate>> {
+    lexical
+        .iter()
+        .map(|hit| {
+            if !hit.score.is_finite() {
+                return Err(Error::Invalid(format!(
+                    "lexical hit book {} line {}: the score must be a finite number",
+                    hit.book_id, hit.line_index
+                )));
+            }
+            if hit.book_id > u64::from(u32::MAX) || hit.line_index > u64::from(u32::MAX) {
+                return Err(Error::Invalid(format!(
+                    "lexical hit book {} line {}: a book id and a line index are 0..=2^32-1",
+                    hit.book_id, hit.line_index
+                )));
+            }
+            Ok(LexicalCandidate {
+                title: String::new(),
+                reference: String::new(),
+                text: hit.text.clone(),
+                // The key the resolver gives a semantic line (line-keys `describe`), so a line
+                // both sides found is merged.
+                line_id: hit.book_id << 32 | hit.line_index,
+                section_id: hit.section,
+                line_hash: hit.line_hash,
+                segment: hit.line_index,
+                is_pdf: false,
+                file_path: book_key(hit.book_id),
+                bm25_score: hit.score,
+                facets: hit.facets.clone(),
+            })
+        })
+        .collect()
+}
+
+fn params(request: &HybridRequest) -> Result<HybridSearchParams> {
+    check_k(request.k)?;
+    if request.offset > MAX_K {
+        return Err(Error::Invalid(format!("offset must be at most {MAX_K}")));
+    }
+    let filters = request
+        .books
+        .as_deref()
+        .map(|ids| -> Result<SearchFilters> {
+            Ok(SearchFilters {
+                book_paths: Some(book_keys(ids)?),
+                ..Default::default()
+            })
+        })
+        .transpose()?;
+    Ok(HybridSearchParams {
+        limit: request.k,
+        offset: request.offset,
+        grouping: request.grouping.map(Into::into),
+        filters,
+        force_mode: Some(request.mode.into()),
+        profile: request.profile,
+        ranking: request.ranking.clone(),
+        ..Default::default()
+    })
+}
+
+fn run(
+    coordinator: &HybridCoordinator,
+    request: &HybridRequest,
+    lexical: &[LexicalHit],
+    resolver: &dyn CandidateResolver,
+    generation: u64,
+    cancel: &CancellationToken,
+) -> Result<HybridResult> {
+    cancel_check(cancel)?;
+    let params = params(request)?;
+    let lexical = candidates(lexical)?;
+    // An empty `books` leaves the semantic side nothing to search (the coordinator reads an
+    // empty filter list as no filter): a hybrid search ranks the lexical hits alone.
+    let mut params = params;
+    if request.books.as_ref().is_some_and(Vec::is_empty) {
+        match request.mode {
+            HybridMode::Hybrid => params.force_mode = Some(SearchMode::LexicalOnly),
+            HybridMode::Semantic => {
+                return Ok(HybridResult {
+                    hits: Vec::new(),
+                    total: 0,
+                    group_count: None,
+                    mode: HybridMode::Semantic,
+                    semantic_available: true,
+                    fallback_reason: None,
+                    generation,
+                    latency_ms: 0,
+                })
+            }
+            HybridMode::Lexical => {}
+        }
+    }
+    let recording = RecordingResolver::new(resolver);
+    let result: HybridSearchResult =
+        coordinator.search_cancellable(&request.query, lexical, &params, &recording, cancel)?;
+    let hit = |item: &otzaria_semantic_search::semantic::types::HybridResultItem| {
+        let book_id = book_id_of(&item.file_path)?;
+        let semantic = item.semantic_score.is_some();
+        Some(HybridHit {
+            book_id,
+            line_index: item.segment,
+            source: item.source.into(),
+            score: item.fused_score,
+            lexical_score: item.lexical_score,
+            semantic_score: item.semantic_score,
+            window: semantic.then(|| {
+                recording
+                    .window_of(&item.file_path, item.segment)
+                    .unwrap_or(0)
+            }),
+            merged_count: item.merged_count,
+            merged: item
+                .merged
+                .iter()
+                .filter_map(|line| {
+                    Some(GroupedLine {
+                        book_id: book_id_of(&line.file_path)?,
+                        line_index: line.segment,
+                    })
+                })
+                .collect(),
+        })
+    };
+    Ok(HybridResult {
+        hits: result.results.iter().filter_map(hit).collect(),
+        total: result.total_count,
+        group_count: result.group_count,
+        mode: result.search_mode.into(),
+        semantic_available: result.semantic_available,
+        fallback_reason: result.fallback_reason,
+        generation,
+        latency_ms: result.latency_ms,
+    })
+}
+
+impl Engine {
+    /// `lexical` (the host's word-search hits, best first) and this set's hits for
+    /// `request.query`, ranked as one list by the coordinator, `request.k` hits from
+    /// `request.offset`. Refused when `k` is not 1..=[`MAX_K`], the offset is past it, an id
+    /// is out of range or a score is not a number; a semantic side that cannot serve (no key
+    /// file for the set's library version, a failed scan) leaves the lexical hits, with the
+    /// reason.
+    pub fn hybrid_search(
+        &self,
+        request: &HybridRequest,
+        lexical: &[LexicalHit],
+        cancel: &CancellationToken,
+    ) -> Result<HybridResult> {
+        let resolver = self.current_resolver().ok();
+        let resolver: &dyn CandidateResolver = match &resolver {
+            Some(resolver) => resolver.as_ref(),
+            None => &NoResolver,
+        };
+        run(
+            &self.coordinator,
+            request,
+            lexical,
+            resolver,
+            self.generation(),
+            cancel,
+        )
+    }
+
+    /// [`Self::hybrid_search`] for a host with no vector set open: the lexical hits ranked
+    /// by the same coordinator as a single source, with the reason the semantic side is
+    /// missing.
+    pub fn hybrid_search_without_vectors(
+        request: &HybridRequest,
+        lexical: &[LexicalHit],
+        cancel: &CancellationToken,
+    ) -> Result<HybridResult> {
+        run(
+            &HybridCoordinator::new(None),
+            request,
+            lexical,
+            &NoResolver,
+            0,
+            cancel,
+        )
+    }
+}

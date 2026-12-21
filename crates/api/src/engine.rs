@@ -321,7 +321,7 @@ struct OpenedModel {
     license: Vec<String>,
 }
 
-fn check_id(id: u64) -> Result<u64> {
+pub(crate) fn check_id(id: u64) -> Result<u64> {
     if id > i64::MAX as u64 {
         Err(Error::Invalid(format!(
             "book id {id} is out of range: ids are 0..=i64::MAX"
@@ -331,7 +331,7 @@ fn check_id(id: u64) -> Result<u64> {
     }
 }
 
-fn check_k(k: usize) -> Result<()> {
+pub(crate) fn check_k(k: usize) -> Result<()> {
     if k == 0 || k > MAX_K {
         return Err(Error::Invalid(format!("k must be 1..={MAX_K}, not {k}")));
     }

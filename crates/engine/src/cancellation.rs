@@ -80,6 +80,12 @@ impl CancellationToken {
         Self::default()
     }
 
+    /// A token over a flag the caller already shares with other work, so one cancel stops
+    /// a search that runs part here and part elsewhere.
+    pub fn from_flag(cancelled: Arc<AtomicBool>) -> Self {
+        Self { cancelled }
+    }
+
     /// Ask every search holding this token, or a clone of it, to stop.
     ///
     /// Returns at once. A search notices at its next checkpoint — see the module
