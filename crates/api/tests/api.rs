@@ -78,6 +78,8 @@ mod fixture;
 #[cfg(all(feature = "mock-embedding", not(feature = "onnx-backend")))]
 mod with_fixture {
     use super::{fixture, github};
+    use otzaria_semantic_search::semantic::ivf::layout::IvfLayout;
+    use otzaria_semantic_search::semantic::keyed_set::KeyedSet;
     use seforim_semantic::update::check_for_updates;
     use seforim_semantic::*;
     use std::path::{Path, PathBuf};
@@ -1222,5 +1224,256 @@ mod with_fixture {
             .filter(|l| l.contains("catalog.test/"))
             .count();
         assert!(catalogue_reads >= 2, "{catalogue_reads}");
+    }
+
+    /// Each list's codes over a set's indexes, by key.
+    fn lists(vectors: &Path) -> Vec<std::collections::BTreeSet<i64>> {
+        let set = KeyedSet::open(vectors).unwrap();
+        (0..set.layout(0).nlist())
+            .map(|list| {
+                (0..set.segment_ids().count())
+                    .flat_map(|seg| set.layout(seg).ids(list).iter().collect::<Vec<i64>>())
+                    .collect()
+            })
+            .collect()
+    }
+
+    /// Whether every index of the set at `vectors` is on the quantizer at `quantizer`.
+    fn on_quantizer(vectors: &Path, quantizer: &Path) -> bool {
+        let set = KeyedSet::open(vectors).unwrap();
+        let q = IvfLayout::open(quantizer).unwrap();
+        (0..set.segment_ids().count()).all(|seg| set.layout(seg).same_quantizer(&q))
+    }
+
+    fn hits(engine: &Engine, text: &str) -> Vec<(u64, u64, f32)> {
+        let request = SearchRequest {
+            k: 10,
+            ..SearchRequest::new(text)
+        };
+        let result = engine.search(&request, &never()).unwrap();
+        result
+            .hits
+            .iter()
+            .map(|h| (h.book_id, h.line_index, h.score))
+            .collect()
+    }
+
+    /// The assets of `tag` a device downloads, by name: all but the manifest.
+    fn asset_bytes(fixture: &fixture::Fixture, tag: &str) -> u64 {
+        let releases: serde_json::Value =
+            serde_json::from_str(&fixture.github.releases_json()).unwrap();
+        releases
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["tag_name"] == tag)
+            .unwrap()["assets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|a| !a["name"].as_str().unwrap().ends_with(".manifest.json"))
+            .map(|a| a["size"].as_u64().unwrap())
+            .sum()
+    }
+
+    /// A delta that carries a retrain: installed with it in one step, its files counted in the
+    /// plan, leaving the set as a fresh install of the base built on the retrain's quantizer
+    /// holds it; the next delta, built on that quantizer, applies.
+    #[test]
+    fn a_delta_s_retrain_leaves_the_set_as_its_base_on_the_new_quantizer() {
+        let (scratch, fixture, vectors, engine) = installed("retrain");
+        let quantizer = fixture.retrain_quantizer(30, 31);
+        fixture.publish_base_on(31, &quantizer);
+        let retrain = fixture.publish_delta_with_retrain(30, 31, &quantizer, |_| {});
+        let progress = snapshot();
+        let outcome =
+            check_for_updates(&request(&vectors, &fixture, 31), &progress, &never()).unwrap();
+        let tag = fixture::delta_tag(31);
+        assert_eq!(outcome.packages.len(), 1);
+        let package = &outcome.packages[0];
+        assert_eq!(
+            (package.release_tag.as_str(), package.from),
+            (tag.as_str(), Some(30))
+        );
+        assert_eq!(package.retrain.as_deref(), retrain["retrainId"].as_str());
+        let bytes = asset_bytes(&fixture, &tag);
+        let progress = progress.into_inner().unwrap();
+        assert_eq!(
+            (package.bytes, progress.bytes_total, progress.bytes_done),
+            (bytes, bytes, bytes)
+        );
+        assert!(on_quantizer(&vectors, &quantizer));
+        assert_eq!(
+            std::fs::read_dir(vectors.join("incoming")).unwrap().count(),
+            0
+        );
+
+        let fresh = scratch.0.join("fresh");
+        run(&request(&fresh, &fixture, 31)).unwrap();
+        assert!(on_quantizer(&fresh, &quantizer));
+        assert_eq!(lists(&vectors), lists(&fresh));
+        assert!(engine.reload().unwrap().reloaded);
+        let fresh_engine = open(&fresh).unwrap();
+        let mut texts = vec![fixture::ADDED.1.to_string(), query().query];
+        texts.extend(fixture::filler().into_iter().step_by(7).map(|(_, t)| t));
+        for text in &texts {
+            let (device, fresh) = (hits(&engine, text), hits(&fresh_engine, text));
+            assert_eq!(device.len(), fresh.len(), "{text}");
+            for (a, b) in device.iter().zip(&fresh) {
+                assert_eq!((a.0, a.1), (b.0, b.1), "{text}");
+                assert!((a.2 - b.2).abs() < 1e-5, "{text}");
+            }
+        }
+        assert_eq!(hits(&engine, fixture::ADDED.1)[0].0, 2);
+
+        fixture.publish_base_on(32, &quantizer);
+        fixture.publish_delta_on(31, 32, &quantizer);
+        let next = run(&request(&vectors, &fixture, 32)).unwrap();
+        let tags: Vec<(&str, Option<u32>, Option<&str>)> = next
+            .packages
+            .iter()
+            .map(|p| (p.release_tag.as_str(), p.from, p.retrain.as_deref()))
+            .collect();
+        assert_eq!(tags, [(fixture::delta_tag(32).as_str(), Some(31), None)]);
+        assert!(on_quantizer(&vectors, &quantizer));
+        assert!(engine.reload().unwrap().reloaded);
+        let added = hits(&engine, fixture::ADDED_V32.1);
+        assert_eq!((added[0].0, added[0].1), (1, 3));
+    }
+
+    /// A retrain that does not install gives way to the base, as a broken delta does: its file
+    /// not what the notes vouch for (found on download), or vouched for and not for the set's
+    /// quantizer (found once the delta installed).
+    #[test]
+    fn a_broken_retrain_falls_back_to_the_base() {
+        for damage in ["digest", "inside"] {
+            let (_scratch, fixture, vectors, engine) = installed(&format!("retrain-{damage}"));
+            let quantizer = fixture.retrain_quantizer(30, 31);
+            fixture.publish_base_on(31, &quantizer);
+            let retrain = fixture.publish_delta_with_retrain(30, 31, &quantizer, |m| {
+                if damage == "inside" {
+                    m["sqSha256"] = "0".repeat(64).into();
+                }
+            });
+            if damage == "digest" {
+                let name = retrain["centroids"]["file"].as_str().unwrap();
+                let tag = fixture::delta_tag(31);
+                let path = fixture.out.join("delta-v31").join(name);
+                let mut bytes = std::fs::read(path).unwrap();
+                bytes[0] ^= 1;
+                fixture.github.corrupt_asset(&tag, name, bytes);
+            }
+            fixture.github.clear_log();
+            let outcome = run(&request(&vectors, &fixture, 31)).unwrap();
+            let tags: Vec<(&str, Option<u32>)> = outcome
+                .packages
+                .iter()
+                .map(|p| (p.release_tag.as_str(), p.from))
+                .collect();
+            assert_eq!(
+                tags,
+                [(fixture::release_tag(31).as_str(), None)],
+                "{damage}"
+            );
+            let index = format!("/releases/download/{}/", fixture::delta_tag(31));
+            assert!(
+                fixture
+                    .github
+                    .log()
+                    .iter()
+                    .any(|l| l.contains(&index) && l.ends_with(".ivf.faiss.zst")),
+                "{damage}: the delta was not tried"
+            );
+            assert!(on_quantizer(&vectors, &quantizer), "{damage}");
+            assert_eq!(
+                std::fs::read_dir(vectors.join("incoming")).unwrap().count(),
+                0,
+                "{damage}"
+            );
+            assert!(engine.reload().unwrap().reloaded);
+            assert_eq!(engine.info().unwrap().segments, 1);
+            assert_eq!(hits(&engine, fixture::ADDED.1)[0].0, 2, "{damage}");
+        }
+    }
+
+    /// A chain within half the base by its indexes, past it with its retrain: the base.
+    #[test]
+    fn a_retrain_counts_in_the_chain_s_share_of_the_base() {
+        let (_scratch, fixture, vectors, _engine) = installed("retrain-share");
+        let quantizer = fixture.retrain_quantizer(30, 31);
+        let base = fixture.publish_base_on(31, &quantizer);
+        let base_bytes: u64 = base.files.iter().map(|f| f.size).sum();
+        fixture.publish_delta_with_retrain(30, 31, &quantizer, |m| {
+            m["notes"] = "x".repeat(base_bytes as usize).into();
+        });
+        fixture.github.clear_log();
+        let outcome = run(&request(&vectors, &fixture, 31)).unwrap();
+        assert_eq!(outcome.packages[0].release_tag, fixture::release_tag(31));
+        let delta = format!("/releases/download/{}/", fixture::delta_tag(31));
+        let fetched: Vec<String> = fixture
+            .github
+            .log()
+            .into_iter()
+            .filter(|l| l.contains(&delta) && !l.ends_with(".manifest.json"))
+            .collect();
+        assert!(fetched.is_empty(), "{fetched:?}");
+    }
+
+    /// A retrain its delta left behind (a cancel or a crash after the delta's flip) installs
+    /// at the next check, before anything else, with no download.
+    #[test]
+    fn a_retrain_left_pending_installs_at_the_next_check() {
+        let (_scratch, fixture, vectors, engine) = installed("retrain-pending");
+        let quantizer = fixture.retrain_quantizer(30, 31);
+        fixture.publish_base_on(31, &quantizer);
+        let retrain = fixture.publish_delta_with_retrain(30, 31, &quantizer, |_| {});
+        let dir = fixture.out.join("delta-v31");
+        let read = |name: &str| std::fs::read(dir.join(name)).unwrap();
+        let files: Vec<(String, Vec<u8>)> = ["centroids", "assignment"]
+            .iter()
+            .map(|file| {
+                let entry = &retrain[*file];
+                (
+                    format!("dl-{}", entry["sha256"].as_str().unwrap()),
+                    read(entry["file"].as_str().unwrap()),
+                )
+            })
+            .collect();
+        let manifest = read(&format!(
+            "{}.retrain.json",
+            retrain["retrainId"].as_str().unwrap()
+        ));
+        // The delta alone, as a cancel right after its flip leaves the set.
+        fixture.publish_delta(30, 31);
+        run(&request(&vectors, &fixture, 31)).unwrap();
+        assert!(!on_quantizer(&vectors, &quantizer));
+        let incoming = vectors.join("incoming");
+        std::fs::create_dir_all(&incoming).unwrap();
+        let mut names = Vec::new();
+        for (name, bytes) in files {
+            std::fs::write(incoming.join(&name), bytes).unwrap();
+            names.push(name);
+        }
+        let pending = serde_json::json!({
+            "library_version": 31,
+            "published_sha256": github::sha256_hex(&manifest),
+            "manifest_json": String::from_utf8(manifest).unwrap(),
+            "centroids": names[0],
+            "assignment": names[1],
+        });
+        std::fs::write(incoming.join("retrain-pending.json"), pending.to_string()).unwrap();
+
+        fixture.github.clear_log();
+        let outcome = run(&request(&vectors, &fixture, 31)).unwrap();
+        assert!(outcome.packages.is_empty());
+        assert!(on_quantizer(&vectors, &quantizer));
+        assert_eq!(std::fs::read_dir(&incoming).unwrap().count(), 0);
+        assert!(!fixture
+            .github
+            .log()
+            .iter()
+            .any(|l| l.contains("/releases/download/")));
+        assert!(engine.reload().unwrap().reloaded);
+        assert_eq!(hits(&engine, fixture::ADDED.1)[0].0, 2);
     }
 }

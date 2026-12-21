@@ -179,8 +179,9 @@ and the IVF layout it reads ids from.
 - **Deltas** (`findDeltaChain`): from the target back to the installed version, each delta the
   release `<vectorReleasePrefix>delta-<library tag>` (the pipeline's naming; the app's
   catalogue families name no delta prefix), of the target's identity and chunking; at most 8,
-  of at most half the base's bytes, else the base. A delta that fails for anything but the
-  network or a cancel gives way to the base (`_isBrokenDelta`, `_installRelease`).
+  of at most half the base's bytes (the retrains they carry counted), else the base. A delta
+  that fails for anything but the network or a cancel gives way to the base (`_isBrokenDelta`,
+  `_installRelease`).
 - **What a release carries** (`crates/api/src/release_assets.rs`): the manifest, the IVF index
   as the files its manifest lists (compressed with zstd, split by GitHub's 2 GiB asset limit,
   joined in order), the rotation when the manifest names one (`*.ivf.rot`), and the key file
@@ -189,6 +190,19 @@ and the IVF layout it reads ids from.
   is, to the SHA-256 published outside it (its asset `digest`, or the notes' value after its
   name) and to its `size`, then to its own header and SHA-256 checks when staged. A base
   without its key assets is refused; a delta without them is a broken delta.
+- **A retrain rides in its version's delta.** The delta to v`N` may also carry
+  `<id>.retrain.json`, `<id>.centroids.f32` and `<id>.assign.u16` (uncompressed,
+  `retrain_ivf.py release`), each held as the key assets are (the notes' line
+  `` `<file>`, SHA-256 `<hex>` ``, or the asset's `digest`). They download with the delta and
+  count in its bytes, the chain's share of the base and the space check (the retrain writes the
+  set's indexes again). Once the delta has installed, `keyed_set::install_retrain` relists the
+  set on the new centroids in the same step. Before the delta installs, the retrain is checked
+  against the set the delta makes (identity, version, key file, its files). A retrain that does
+  not install is a broken delta: the base of v`N`, built on the retrain's quantizer as every
+  release after it is, replaces the set. So a fresh install and a device that took the delta
+  end on one quantizer, and the later deltas apply to both. A retrain the delta left behind (a
+  cancel, a crash or the disk after the delta's flip) is recorded in `incoming/` before the
+  delta installs and installed first at the next check, with no download.
 - **Download** into the set's `incoming/` directory over HTTPS only, resumable (HTTP ranges),
   each file checked against its SHA-256, then the install path and the usual generation flip,
   so a crash or a lost connection leaves the old data in use. Progress is reported; the app may

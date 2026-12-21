@@ -1,7 +1,8 @@
 //! A device against real GitHub, through the public API only: an empty vectors directory
 //! updated to a library version's published keyed base, then to the next version, which must
 //! arrive as its delta chain. Search is checked after each step against the text of a
-//! `seforim.db` of the newer version (the device itself reads no text).
+//! `seforim.db` of the newer version (the device itself reads no text). A delta that carries a
+//! retrain must have it applied in the same step; the step reports whether one was.
 //!
 //! The catalogue is a test copy of Otzaria's, served to the engine at a URL of its own: the
 //! recommended profile as published (same model files and digests), with its
@@ -794,6 +795,24 @@ fn delta(setup: &Setup) -> Res<()> {
         sum(&base_assets),
         100.0 * downloaded as f64 / sum(&base_assets).max(1) as f64
     );
+    // A delta that carries a retrain installs it in the same step; search below runs on it.
+    let carried = delta_assets
+        .keys()
+        .find(|name| name.ends_with(release_assets::RETRAIN_MANIFEST_SUFFIX));
+    match (carried, &outcome.packages[0].retrain) {
+        (Some(name), None) => {
+            return Err(format!(
+                "FAIL: {delta_tag} carries {name}, and no retrain was applied"
+            ))
+        }
+        (None, Some(id)) => {
+            return Err(format!(
+                "FAIL: retrain {id} applied, and {delta_tag} carries none"
+            ))
+        }
+        (_, Some(id)) => println!("PASS retrain: {id} applied after the delta"),
+        (None, None) => println!("retrain: none in {delta_tag}"),
+    }
 
     let old = KeyFile::open(&copy_of_keys(setup, from)).map_err(|e| e.to_string())?;
     let new = KeyFile::open(&key_file_path(&setup.dir, version)).map_err(|e| e.to_string())?;

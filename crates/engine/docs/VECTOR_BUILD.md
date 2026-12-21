@@ -378,9 +378,13 @@ drifts. After each delta, run `tools/ivf/retrain_ivf.py check` on the set's inde
 asks for a retrain, `retrain_ivf.py release --segments <base> <deltas…> --index <current
 quantizer> --keys <key file> --extras <key extras> --warehouse <dir>` trains new centroids,
 keeps the SQ8 ranges, and writes the retrain release (`docs/ARTIFACT_CONTRACT.md` §3.9) and
-`<id>.quantizer.ivf.faiss` — the `--base-index` of every delta built after it. Devices install
-it with `keyed_set::install_retrain`, which relists each index on its own in bounded memory and
-publishes the new indexes with a new generation in one flip.
+`<id>.quantizer.ivf.faiss` — the `--base-index` of every delta built after it, and of the base
+of that version and every base after it. The retrain is published in that version's delta
+release, its three files uncompressed, each named in the notes as
+`` `<file>`, SHA-256 `<hex>` ``; a device installs it right after the delta with
+`keyed_set::install_retrain`, which relists each index on its own in bounded memory and
+publishes the new indexes with a new generation in one flip (`docs/DESIGN.md` S2a). A device
+on which it does not install takes the base, which is on the same quantizer.
 
 A removed book's codes go dead on a device when no line of the new key file holds their keys,
 and a compaction or retrain leaves them out.

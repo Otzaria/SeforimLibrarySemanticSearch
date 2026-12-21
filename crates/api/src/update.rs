@@ -4,20 +4,25 @@
 //! the installed version taken instead when it is cheap enough, the profile's model
 //! downloaded, then each release (its IVF index, key file and key extras, or their deltas)
 //! downloaded into the set's `incoming/` (resumable, every file checked by SHA-256) and
-//! installed through the engine's install path. A delta that fails is
-//! replaced by the base (`_installRelease`, `_isBrokenDelta`). A crash or a lost connection
-//! leaves the old generation in use.
+//! installed through the engine's install path. A delta that carries a retrain has it
+//! installed right after it, in the same step. A delta that fails is replaced by the base
+//! (`_installRelease`, `_isBrokenDelta`). A crash or a lost connection leaves the old
+//! generation in use.
 
 use crate::catalog::{self, CatalogFile, CatalogProfile};
 use crate::engine::{install, InstallFiles, ModelSpec, LINE_TEXT_VERSION};
 use crate::error::{Error, Result};
 use crate::http::{rate_limited, upd, HttpClient, HttpRequest, HttpResponse, HttpsClient};
-use crate::locator::{Candidate, Locator, VectorsFamily, VectorsFile, VectorsRelease};
+use crate::locator::{
+    Candidate, Locator, VectorsFamily, VectorsFile, VectorsRelease, DELTA_CHAIN_MAX_BASE_SIZE_RATIO,
+};
 use crate::model::{self, Installed};
-use crate::release_assets::{self, Extras};
+use crate::release_assets::{self, Extras, Retrain};
 use otzaria_semantic_search::cancellation::CancellationToken;
 use otzaria_semantic_search::errors::{SemanticSearchError, VectorStoreError};
-use otzaria_semantic_search::semantic::keyed_set::{self, KeyedSet};
+use otzaria_semantic_search::semantic::keyed_set::{
+    self, KeyedSet, RetrainFiles, RetrainManifest, RETRAIN_FORMAT, RETRAIN_FORMAT_VERSION,
+};
 use otzaria_semantic_search::semantic::official_index::readable_store_for;
 use otzaria_semantic_search::semantic::segment_set::{self, ReleaseManifest, SetInfo};
 use otzaria_semantic_search::semantic::versioning::{IndexVersion, TextIdentity};
@@ -167,6 +172,8 @@ pub struct PlannedRelease {
     pub to: u32,
     /// The bytes of its files.
     pub bytes: u64,
+    /// The id of the retrain installed after it (a delta's); `None` when it carried none.
+    pub retrain: Option<String>,
 }
 
 /// What a check did: see [`Update::wait`].
@@ -505,6 +512,156 @@ impl Fetcher<'_> {
         }
         Ok(out)
     }
+
+    /// The retrain a delta to `library_version` carries, in `incoming`.
+    fn retrain(&self, retrain: &Retrain, library_version: u32) -> Result<PendingRetrain> {
+        let manifest = self.verified((&retrain.manifest).into())?;
+        let bytes = fs::read(&manifest).map_err(local)?;
+        let _ = fs::remove_file(&manifest);
+        let manifest_json = String::from_utf8(bytes)
+            .map_err(|_| upd(format!("{} is not UTF-8", retrain.manifest.name)))?;
+        let name = |path: PathBuf| path.file_name().map(|n| n.to_string_lossy().into_owned());
+        Ok(PendingRetrain {
+            library_version,
+            published_sha256: retrain.manifest.sha256.clone(),
+            manifest_json,
+            centroids: name(self.verified((&retrain.centroids).into())?).unwrap_or_default(),
+            assignment: name(self.verified((&retrain.assignment).into())?).unwrap_or_default(),
+        })
+    }
+}
+
+/// A retrain downloaded into `incoming/`. Written there as [`PENDING_RETRAIN`] before its
+/// delta installs, and removed once it is installed: one its delta left behind (a cancel, a
+/// crash, the disk) installs at the next check.
+#[derive(Serialize, Deserialize)]
+struct PendingRetrain {
+    /// The library version of the set it relists.
+    library_version: u32,
+    published_sha256: String,
+    manifest_json: String,
+    /// File names in `incoming/`.
+    centroids: String,
+    assignment: String,
+}
+
+const PENDING_RETRAIN: &str = "retrain-pending.json";
+
+impl PendingRetrain {
+    /// Refused before the delta installs when it is not for the set the delta makes: its key
+    /// file `keys`, identity and version, or files other than those downloaded.
+    fn check(&self, release: &VectorsRelease, keys: &Path) -> Result<()> {
+        let manifest: RetrainManifest = serde_json::from_str(&self.manifest_json)
+            .map_err(|e| upd(format!("the retrain of {}: {e}", release.release_tag)))?;
+        let keys = line_keys::KeyFile::open(keys).map_err(|e| keys_error("the key file", e))?;
+        let keys_sha256: String = keys.sha256().iter().map(|b| format!("{b:02x}")).collect();
+        let fits = manifest.format == RETRAIN_FORMAT
+            && manifest.format_version == RETRAIN_FORMAT_VERSION
+            && manifest.identity_digest == release.identity_digest
+            && manifest.library_version == release.to_library_version
+            && format!("dl-{}", manifest.centroids.sha256) == self.centroids
+            && format!("dl-{}", manifest.assignment.sha256) == self.assignment
+            && manifest.keys_sha256 == keys_sha256
+            && manifest.windows == keys.windows();
+        if fits {
+            Ok(())
+        } else {
+            Err(upd(format!(
+                "the retrain of {} is not for the set it makes",
+                release.release_tag
+            )))
+        }
+    }
+
+    fn pend(&self, incoming: &Path) -> Result<()> {
+        let path = incoming.join(PENDING_RETRAIN);
+        let partial = incoming.join(format!("{PENDING_RETRAIN}.part"));
+        fs::write(&partial, serde_json::to_vec(self).expect("serializes")).map_err(local)?;
+        fs::rename(&partial, &path).map_err(local)
+    }
+
+    /// Installed on the set; its files are removed once it is, the record too when it is
+    /// broken.
+    fn install(
+        &self,
+        vectors_dir: &Path,
+        incoming: &Path,
+        cancel: &CancellationToken,
+    ) -> Result<String> {
+        let (centroids, assignment) = (
+            incoming.join(&self.centroids),
+            incoming.join(&self.assignment),
+        );
+        let installed = keyed_set::install_retrain(
+            vectors_dir,
+            &RetrainFiles {
+                manifest_json: &self.manifest_json,
+                centroids: &centroids,
+                assignment: &assignment,
+            },
+            Some(&self.published_sha256),
+            &line_keys::DirectorySource::new(),
+            cancel,
+        )
+        .map_err(Error::from);
+        match &installed {
+            Ok(_) => {
+                for path in [centroids, assignment, incoming.join(PENDING_RETRAIN)] {
+                    let _ = fs::remove_file(path);
+                }
+            }
+            Err(error) if is_broken_delta(error) => {
+                let _ = fs::remove_file(incoming.join(PENDING_RETRAIN));
+            }
+            Err(_) => {}
+        }
+        installed.map(|report| report.retrain_id)
+    }
+}
+
+/// The retrain a delta left pending, installed; `true` when it does not install for anything
+/// but a cancel, the disk or another install, and the set is to be replaced by its base. One
+/// for a version the set does not stand at (its delta did not install) is dropped.
+fn resume_retrain(vectors_dir: &Path, incoming: &Path, cancel: &CancellationToken) -> Result<bool> {
+    let path = incoming.join(PENDING_RETRAIN);
+    let Ok(bytes) = fs::read(&path) else {
+        return Ok(false);
+    };
+    let at = keyed_set::info(vectors_dir)
+        .ok()
+        .flatten()
+        .map(|info| info.library_version);
+    let pending = match serde_json::from_slice::<PendingRetrain>(&bytes) {
+        Ok(pending) if Some(pending.library_version) == at => pending,
+        read => {
+            let _ = fs::remove_file(&path);
+            return Ok(read.is_err() && at.is_some());
+        }
+    };
+    log::info!(
+        "Installing the retrain of library {}",
+        pending.library_version
+    );
+    match pending.install(vectors_dir, incoming, cancel) {
+        Ok(_) => {
+            build_directory(vectors_dir);
+            Ok(false)
+        }
+        Err(error) if is_broken_delta(&error) => {
+            log::warn!("The set is replaced by a base: its retrain does not install: {error}");
+            Ok(true)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// The new generation's key directory, built now rather than at the next open.
+fn build_directory(vectors_dir: &Path) {
+    if let Ok(set) = KeyedSet::open_without_recovery(vectors_dir) {
+        if let Err(error) = line_keys::DirectorySource::new().directory(&set) {
+            log::warn!("The key directory is built at the next open: {}", error.0);
+        }
+    }
 }
 
 /// `pieces` in order into `out`, decompressed when `zstd`.
@@ -712,6 +869,18 @@ fn release_bytes(release: &VectorsRelease) -> u64 {
     release.download_size() + release_assets::extras(release).map_or(0, |e| e.bytes())
 }
 
+/// Whether `chain` stays within the share of `base`'s bytes with the retrains its deltas
+/// carry, which the locator, weighing only the indexes, does not see.
+fn retrains_fit(chain: &[VectorsRelease], base: &VectorsRelease) -> bool {
+    let retrains: u64 = chain
+        .iter()
+        .filter_map(|delta| release_assets::extras(delta).ok()?.retrain)
+        .map(|retrain| retrain.bytes())
+        .sum();
+    let indexes: u64 = chain.iter().map(VectorsRelease::download_size).sum();
+    (indexes + retrains) as f64 <= base.download_size() as f64 * DELTA_CHAIN_MAX_BASE_SIZE_RATIO
+}
+
 /// The candidate for `profile`: its family's releases, deltas by the pipeline's
 /// `<prefix>delta-<tag>`.
 fn candidate(profile: &CatalogProfile) -> Candidate {
@@ -779,25 +948,32 @@ fn still_to_download<'a>(incoming: &Path, files: impl Iterator<Item = &'a Vector
 }
 
 /// What `plan` writes, beyond what is on disk: its downloads still to come (the manifest's
-/// files, the key assets and the rotation), each release's uncompressed index, and the key file
-/// and key extras each writes into `keys/`. A key delta's result is taken as the key file it
-/// applies to and the delta together; a base's key file is moved into place, not copied.
+/// files, the key assets, the rotation and a retrain's files), each release's uncompressed
+/// index, and the key file and key extras each writes into `keys/`. A key delta's result is
+/// taken as the key file it applies to and the delta together; a base's key file is moved into
+/// place, not copied. A retrain writes the set's indexes again beside the ones it relists:
+/// `set_bytes`, the set's before the plan, and those the plan adds.
 fn space_needed(
     vectors_dir: &Path,
     incoming: &Path,
     plan: &[(&VectorsRelease, Option<Extras>)],
+    set_bytes: u64,
 ) -> u64 {
     let len = |path: PathBuf| fs::metadata(path).map_or(0, |m| m.len());
     let mut keys = None;
     let mut extras_len = None;
+    let mut indexes = set_bytes;
     plan.iter()
         .map(|(release, extras)| {
-            let assets = extras.iter().flat_map(|e| {
-                [Some(&e.keys), Some(&e.key_extras), e.ivf_rotation.as_ref()]
-                    .into_iter()
-                    .flatten()
-            });
+            let assets = extras.iter().flat_map(Extras::files);
             let downloads = still_to_download(incoming, release.files.iter().chain(assets));
+            indexes =
+                release.segment_uncompressed_size + if release.is_delta() { indexes } else { 0 };
+            let relisted = if extras.as_ref().is_some_and(|e| e.retrain.is_some()) {
+                indexes
+            } else {
+                0
+            };
             let (keys_asset, extras_asset) = extras
                 .as_ref()
                 .map_or((0, 0), |e| (e.keys.size, e.key_extras.size));
@@ -817,7 +993,7 @@ fn space_needed(
                 extras_len = Some(extras_asset);
                 extras_asset
             };
-            downloads + release.segment_uncompressed_size + written
+            downloads + release.segment_uncompressed_size + written + relisted
         })
         .sum()
 }
@@ -832,22 +1008,22 @@ fn ensure_disk_space(vectors_dir: &Path, incoming: &Path, plan: &[&VectorsReleas
         .iter()
         .map(|release| (*release, release_assets::extras(release).ok()))
         .collect();
-    let needed = space_needed(vectors_dir, incoming, &plan);
+    let set_bytes = keyed_set::info(vectors_dir)
+        .ok()
+        .flatten()
+        .map_or(0, |info| info.bytes_on_disk);
+    let needed = space_needed(vectors_dir, incoming, &plan, set_bytes);
     if available < needed {
         return Err(Error::InsufficientSpace { needed, available });
     }
     Ok(())
 }
 
-/// What `release` downloads into `incoming` begins so: its files, its key assets and
-/// rotation, and the joined index and manifest named for its manifest.
+/// What `release` downloads into `incoming` begins so: its files, its key assets, rotation
+/// and retrain, and the joined index and manifest named for its manifest.
 fn download_stems(release: &VectorsRelease) -> Vec<String> {
     let extras = release_assets::extras(release).ok();
-    let assets = extras.iter().flat_map(|e| {
-        [Some(&e.keys), Some(&e.key_extras), e.ivf_rotation.as_ref()]
-            .into_iter()
-            .flatten()
-    });
+    let assets = extras.iter().flat_map(Extras::files);
     release
         .files
         .iter()
@@ -912,8 +1088,13 @@ impl Job<'_> {
             .unwrap_or_else(|e| e.into_inner()));
     }
 
-    /// One release downloaded and installed; the version it reached.
-    fn install_step(&self, release: &VectorsRelease, version: Option<u32>) -> Result<u32> {
+    /// One release downloaded and installed, then the retrain it carries; the version it
+    /// reached and the retrain's id.
+    fn install_step(
+        &self,
+        release: &VectorsRelease,
+        version: Option<u32>,
+    ) -> Result<(u32, Option<String>)> {
         let vectors_dir = &self.request.vectors_dir;
         let extras: Extras = release_assets::extras(release)?;
         let manifest: ReleaseManifest = serde_json::from_str(&release.manifest_json)
@@ -927,6 +1108,12 @@ impl Job<'_> {
             .as_ref()
             .map(|f| self.fetcher.verified(f.into()))
             .transpose()?;
+        let retrain = extras
+            .retrain
+            .as_ref()
+            .map(|r| self.fetcher.retrain(r, release.to_library_version))
+            .transpose()?;
+        let incoming = self.fetcher.incoming;
         if self.fetcher.cancel.is_cancelled() {
             return Err(Error::Cancelled);
         }
@@ -942,6 +1129,10 @@ impl Job<'_> {
         let written = (|| {
             staged.push(stage_keys(vectors_dir, release, &keys)?);
             staged.push(stage_extras(vectors_dir, release, &key_extras)?);
+            if let Some(retrain) = &retrain {
+                retrain.check(release, &staged[0].path)?;
+                retrain.pend(incoming)?;
+            }
             install(&InstallFiles {
                 vectors_dir,
                 model: self.spec,
@@ -961,16 +1152,11 @@ impl Job<'_> {
                         let _ = fs::remove_file(path);
                     }
                 }
+                let _ = fs::remove_file(incoming.join(PENDING_RETRAIN));
                 return Err(error);
             }
         };
         prune_keys(vectors_dir, &[Some(release.to_library_version), version]);
-        // The new generation's key directory, built now rather than at the next open.
-        if let Ok(set) = KeyedSet::open_without_recovery(vectors_dir) {
-            if let Err(error) = line_keys::DirectorySource::new().directory(&set) {
-                log::warn!("The key directory is built at the next open: {}", error.0);
-            }
-        }
         // The install took the IVF files; the rest is ours to remove.
         for leftover in [
             Some(manifest_path),
@@ -984,7 +1170,12 @@ impl Job<'_> {
         {
             let _ = fs::remove_file(leftover);
         }
-        Ok(reached)
+        let retrained = match &retrain {
+            Some(retrain) => Some(retrain.install(vectors_dir, incoming, self.fetcher.cancel)?),
+            None => None,
+        };
+        build_directory(vectors_dir);
+        Ok((reached, retrained))
     }
 
     /// `base`, or the deltas of `chain` to it; a broken delta falls back to `base`, and the
@@ -1005,13 +1196,14 @@ impl Job<'_> {
         ensure_disk_space(&self.request.vectors_dir, incoming, &plan)?;
         for (step, release) in plan.iter().enumerate() {
             match self.install_step(release, version) {
-                Ok(reached) => {
+                Ok((reached, retrain)) => {
                     version = Some(reached);
                     installed.push(PlannedRelease {
                         release_tag: release.release_tag.clone(),
                         from: release.is_delta().then_some(release.from_library_version),
                         to: release.to_library_version,
                         bytes: release_bytes(release),
+                        retrain,
                     });
                     self.set(|p| {
                         p.packages_done += 1;
@@ -1127,6 +1319,8 @@ pub fn check_for_updates(
     if cancel.is_cancelled() {
         return Err(Error::Cancelled);
     }
+    let incoming = segment_set::incoming_dir(vectors_dir);
+    let retrain_broken = resume_retrain(vectors_dir, &incoming, cancel)?;
     // `_needsRepair`: a set this build does not open is replaced by a base, never patched or
     // kept as up to date; a damaged one counts as absent.
     let (set_info, repair) = match keyed_set::info(vectors_dir) {
@@ -1140,6 +1334,7 @@ pub fn check_for_updates(
         }
         Err(error) => return Err(error.into()),
     };
+    let repair = repair || retrain_broken;
     let current = set_info.as_ref().map(|info| info.library_version);
     let version = request.library_version;
     let installed_family = set_info
@@ -1204,7 +1399,9 @@ pub fn check_for_updates(
                 && info.identity_digest == release.identity_digest
                 && !chain_failed_for(vectors_dir, &release.release_tag) =>
         {
-            locator.find_delta_chain(release, info.library_version)?
+            locator
+                .find_delta_chain(release, info.library_version)?
+                .filter(|chain| retrains_fit(chain, release))
         }
         _ => None,
     };
@@ -1220,7 +1417,6 @@ pub fn check_for_updates(
             .map_or(usize::from(release.is_some()), Vec::len);
     });
 
-    let incoming = segment_set::incoming_dir(vectors_dir);
     fs::create_dir_all(&incoming)
         .map_err(|e| local(format!("cannot create {}: {e}", incoming.display())))?;
     let fetcher = Fetcher {
@@ -1507,6 +1703,7 @@ mod tests {
             keys: file("1", keys),
             key_extras: file("2", key_extras),
             ivf_rotation: None,
+            retrain: None,
         })
     }
 
@@ -1526,13 +1723,13 @@ mod tests {
         let incoming = dir.join("incoming");
         let base = release("base", 0, &[("a", 10)], 100);
         assert_eq!(
-            space_needed(&dir, &incoming, &[(&base, extras(300, 7))]),
+            space_needed(&dir, &incoming, &[(&base, extras(300, 7))], 0),
             10 + 100 + 300 + 7 + 7
         );
         // Half the index downloaded already.
         fs::write(incoming.join(format!("dl-{}.part", "a".repeat(64))), [0; 4]).unwrap();
         assert_eq!(
-            space_needed(&dir, &incoming, &[(&base, extras(300, 7))]),
+            space_needed(&dir, &incoming, &[(&base, extras(300, 7))], 0),
             6 + 100 + 300 + 7 + 7
         );
 
@@ -1545,9 +1742,27 @@ mod tests {
             space_needed(
                 &dir,
                 &incoming,
-                &[(&first, extras(3, 2)), (&second, extras(1, 1))]
+                &[(&first, extras(3, 2)), (&second, extras(1, 1))],
+                0
             ),
             (4 + 3 + 2 + 20 + (50 + 3) + (5 + 2)) + (6 + 1 + 1 + 30 + (53 + 1) + (7 + 1))
+        );
+        // A retrain's files, and the set's indexes written again: the set's and the plan's.
+        let mut retrained = extras(1, 1);
+        retrained.as_mut().unwrap().retrain = Some(Retrain {
+            manifest: file("3", 5),
+            centroids: file("4", 6),
+            assignment: file("5", 7),
+        });
+        assert_eq!(
+            space_needed(
+                &dir,
+                &incoming,
+                &[(&first, extras(3, 2)), (&second, retrained)],
+                1000
+            ),
+            (4 + 3 + 2 + 20 + (50 + 3) + (5 + 2))
+                + (6 + 1 + 1 + (5 + 6 + 7) + 30 + (53 + 1) + (7 + 1) + (1000 + 20 + 30))
         );
         let _ = fs::remove_dir_all(&dir);
     }

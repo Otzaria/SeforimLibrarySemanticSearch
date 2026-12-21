@@ -80,7 +80,9 @@ vectors, keeps the index's SQ8 ranges, assigns every live slot as `add_with_ids`
 each window of the key file the list of the code it uses (its key's, or a short line's alias
 owner's, from `--extras`; a window with neither is refused), and writes `<id>.retrain.json`, `<id>.centroids.f32`,
 `<id>.assign.u16` (one `u16` per window; `docs/ARTIFACT_CONTRACT.md` §3.9) and
-`<id>.quantizer.ivf.faiss`, the `--base-index` for the deltas after it. Non-residual SQ8 only.
+`<id>.quantizer.ivf.faiss`, the `--base-index` for the deltas after it and for that version's
+base and every base after it. The three files ship in that version's delta release, each named
+in the notes with its SHA-256; a device installs them right after the delta. Non-residual SQ8 only.
 Each window's list is the one `build_ivf.py --base-index <id>.quantizer.ivf.faiss` puts its
 code in.
 

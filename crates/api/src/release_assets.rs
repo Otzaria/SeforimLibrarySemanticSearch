@@ -1,13 +1,14 @@
 //! What a vectors release carries beside the IVF index its manifest lists, by asset name: the
-//! key file and key extras of a base, their deltas in a delta, and the IVF rotation the
-//! manifest names. The only place these names live; the locator itself is the app's and
-//! knows none of them.
+//! key file and key extras of a base, their deltas in a delta, the IVF rotation the manifest
+//! names, and a retrain a delta may carry. The only place these names live; the locator itself
+//! is the app's and knows none of them.
 //!
 //! The manifest does not list the key assets, so each is held, as the app holds the manifest,
 //! to a SHA-256 published outside it: the release notes' value after its name or the GitHub
 //! asset's `digest`, both when both are given; and to the asset's `size`. Their own headers
 //! (library versions, and the SHA-256 a delta names for its result) are checked when they are
-//! staged. The rotation is held to the size and SHA-256 the verified manifest states.
+//! staged. The rotation is held to the size and SHA-256 the verified manifest states. A
+//! retrain's three files are held as the key assets are.
 
 use crate::locator::{asset_sha256, published_after_name, Failure, VectorsFile, VectorsRelease};
 use otzaria_semantic_search::semantic::segment_set::ReleaseManifest;
@@ -23,6 +24,36 @@ pub const KEY_DELTA_ASSET: &str = line_keys::DELTA_FILE_NAME;
 pub const KEY_EXTRAS_DELTA_ASSET: &str = line_keys::extras::DELTA_FILE_NAME;
 /// The IVF rotation's asset ends so.
 pub const IVF_ROTATION_SUFFIX: &str = ".ivf.rot";
+/// A delta's retrain (`tools/ivf/retrain_ivf.py release`): `<id>.retrain.json`, its manifest.
+pub const RETRAIN_MANIFEST_SUFFIX: &str = ".retrain.json";
+/// The retrain's centroids, `<id>.centroids.f32`.
+pub const RETRAIN_CENTROIDS_SUFFIX: &str = ".centroids.f32";
+/// The retrain's list per window of the key file, `<id>.assign.u16`.
+pub const RETRAIN_ASSIGNMENT_SUFFIX: &str = ".assign.u16";
+
+/// A retrain a delta carries, installed after it: its quantizer is the one later releases are
+/// built on.
+#[derive(Debug, Clone)]
+pub struct Retrain {
+    /// `<id>.retrain.json`.
+    pub manifest: VectorsFile,
+    /// `<id>.centroids.f32`.
+    pub centroids: VectorsFile,
+    /// `<id>.assign.u16`.
+    pub assignment: VectorsFile,
+}
+
+impl Retrain {
+    /// Its files, as downloaded.
+    pub fn files(&self) -> [&VectorsFile; 3] {
+        [&self.manifest, &self.centroids, &self.assignment]
+    }
+
+    /// Their bytes.
+    pub fn bytes(&self) -> u64 {
+        self.files().iter().map(|f| f.size).sum()
+    }
+}
 
 /// The release's files beyond the manifest's.
 #[derive(Debug, Clone)]
@@ -33,11 +64,13 @@ pub struct Extras {
     pub key_extras: VectorsFile,
     /// The IVF rotation the manifest names; `None` when it names none.
     pub ivf_rotation: Option<VectorsFile>,
+    /// The retrain a delta carries; `None` when it carries none.
+    pub retrain: Option<Retrain>,
 }
 
 impl Extras {
-    /// Their bytes, as downloaded.
-    pub fn bytes(&self) -> u64 {
+    /// Every file, as downloaded.
+    pub fn files(&self) -> impl Iterator<Item = &VectorsFile> {
         [
             Some(&self.keys),
             Some(&self.key_extras),
@@ -45,8 +78,12 @@ impl Extras {
         ]
         .into_iter()
         .flatten()
-        .map(|f| f.size)
-        .sum()
+        .chain(self.retrain.iter().flat_map(Retrain::files))
+    }
+
+    /// Their bytes, as downloaded.
+    pub fn bytes(&self) -> u64 {
+        self.files().map(|f| f.size).sum()
     }
 }
 
@@ -110,8 +147,36 @@ fn published(release: &VectorsRelease, name: &str) -> Result<VectorsFile, Failur
     asset_file(name, asset, size, sha256)
 }
 
-/// What `release` carries beyond its manifest's files; refused when a key asset is missing or
-/// unverified, or the rotation the manifest names is not there once.
+/// The retrain a delta carries: one `<id>.retrain.json` and its two files, each published.
+fn retrain(release: &VectorsRelease) -> Result<Option<Retrain>, Failure> {
+    if !release.is_delta() {
+        return Ok(None);
+    }
+    let manifests: Vec<&str> = release
+        .assets
+        .iter()
+        .filter_map(|(n, _)| n.strip_suffix(RETRAIN_MANIFEST_SUFFIX))
+        .collect();
+    let id = match manifests.as_slice() {
+        [] => return Ok(None),
+        [id] => *id,
+        _ => {
+            return Err(malformed(format!(
+                "{}: {} {RETRAIN_MANIFEST_SUFFIX} assets",
+                release.release_tag,
+                manifests.len()
+            )))
+        }
+    };
+    Ok(Some(Retrain {
+        manifest: published(release, &format!("{id}{RETRAIN_MANIFEST_SUFFIX}"))?,
+        centroids: published(release, &format!("{id}{RETRAIN_CENTROIDS_SUFFIX}"))?,
+        assignment: published(release, &format!("{id}{RETRAIN_ASSIGNMENT_SUFFIX}"))?,
+    }))
+}
+
+/// What `release` carries beyond its manifest's files; refused when a key asset or a retrain
+/// file is missing or unverified, or the rotation the manifest names is not there once.
 pub fn extras(release: &VectorsRelease) -> Result<Extras, Failure> {
     let (keys, key_extras) = if release.is_delta() {
         (KEY_DELTA_ASSET, KEY_EXTRAS_DELTA_ASSET)
@@ -151,5 +216,6 @@ pub fn extras(release: &VectorsRelease) -> Result<Extras, Failure> {
         keys: published(release, keys)?,
         key_extras: published(release, key_extras)?,
         ivf_rotation,
+        retrain: retrain(release)?,
     })
 }

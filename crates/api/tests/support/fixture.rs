@@ -13,13 +13,14 @@ use otzaria_semantic_search::distribution::corpus::{
 use otzaria_semantic_search::distribution::package::PackageKind;
 use otzaria_semantic_search::semantic::chunker::ChunkerConfig;
 use otzaria_semantic_search::semantic::embedding::mock;
-use otzaria_semantic_search::semantic::ivf::fixture::index_of_segment;
+use otzaria_semantic_search::semantic::ivf::fixture::{index_of_segment, keyed_vectors, Quantizer};
 use otzaria_semantic_search::semantic::ivf::layout::IvfLayout;
 use otzaria_semantic_search::semantic::model_package::validate_model;
 use otzaria_semantic_search::semantic::oxv::reader::Segment;
 use otzaria_semantic_search::semantic::segment_set::ReleaseManifest;
 use otzaria_semantic_search::semantic::versioning::{ModelIdentity, ModelPackage, TextIdentity};
 use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 pub const LIBRARY_VERSION: u32 = 30;
@@ -47,12 +48,15 @@ pub const ADDED: (u64, &str) = (
     "וחכמים אומרים עד חצות רבן גמליאל אומר עד שיעלה עמוד השחר",
 );
 
+/// A line v32 adds to book 1.
+pub const ADDED_V32: (u64, &str) = (1, "ויקרא אלהים לאור יום ולחשך קרא לילה");
+
 /// Book 3: lines enough that a delta of one line is a small share of a base.
 pub fn filler() -> Vec<(u64, String)> {
     const WORDS: [&str; 10] = [
         "אבן", "בית", "גן", "דלת", "הר", "ורד", "זית", "חלון", "טל", "ים",
     ];
-    (0..60)
+    (0..200)
         .map(|n| {
             let w = |d: usize| WORDS[(n / d) % 10];
             (
@@ -63,11 +67,15 @@ pub fn filler() -> Vec<(u64, String)> {
         .collect()
 }
 
-/// The library of `version`: v30's lines, and from v31 on, [`ADDED`] too.
+/// The library of `version`: v30's lines, from v31 on [`ADDED`] too, and from v32 on
+/// [`ADDED_V32`].
 pub fn library(version: u32) -> Vec<(u64, String)> {
     let mut lines: Vec<(u64, String)> = LINES.iter().map(|(b, t)| (*b, t.to_string())).collect();
     if version > LIBRARY_VERSION {
         lines.insert(5, (ADDED.0, ADDED.1.to_string()));
+    }
+    if version > LIBRARY_VERSION + 1 {
+        lines.insert(3, (ADDED_V32.0, ADDED_V32.1.to_string()));
     }
     lines.extend(filler());
     lines
@@ -239,13 +247,23 @@ impl Fixture {
 
     /// v`version`'s library release and its vectors base, published as the pipeline does.
     pub fn publish_base(&self, version: u32) -> ReleaseManifest {
+        self.publish_base_with(version, None)
+    }
+
+    /// [`Self::publish_base`], the index built on the quantizer at `quantizer`.
+    pub fn publish_base_on(&self, version: u32, quantizer: &Path) -> ReleaseManifest {
+        self.publish_base_with(version, Some(quantizer))
+    }
+
+    fn publish_base_with(&self, version: u32, quantizer: Option<&Path>) -> ReleaseManifest {
         let lines = library(version);
-        build_release(
+        build_release_on(
             &self.out,
             &self.model_path,
             self.identity(),
             version,
             &lines,
+            quantizer,
         );
         keys(&self.out, version, &lines, None);
         self.github.publish_library(&library_tag(version));
@@ -272,6 +290,154 @@ impl Fixture {
     /// lines v`version` adds, indexed on v`from`'s quantizer, with the key file's and extras'
     /// deltas.
     pub fn publish_delta(&self, from: u32, version: u32) -> ReleaseManifest {
+        self.publish_delta_with(from, version, None)
+    }
+
+    /// [`Self::publish_delta`], the index built on the quantizer at `quantizer`.
+    pub fn publish_delta_on(&self, from: u32, version: u32, quantizer: &Path) -> ReleaseManifest {
+        self.publish_delta_with(from, version, Some(quantizer))
+    }
+
+    /// The quantizer a retrain of v`version`'s set moves to, as `retrain_ivf.py release`
+    /// writes `<id>.quantizer.ivf.faiss`: centroids fitted again to v`version`'s vectors, the
+    /// SQ ranges and encoding of v`from`'s base index kept. At
+    /// `out/quantizer-v<version>.ivf.faiss`.
+    pub fn retrain_quantizer(&self, from: u32, version: u32) -> PathBuf {
+        let dir = self.out.join(format!("release-v{version}"));
+        if !dir.exists() {
+            build_release(
+                &self.out,
+                &self.model_path,
+                self.identity(),
+                version,
+                &library(version),
+            );
+        }
+        let segment = Segment::open(&dir.join("segment.oxv")).unwrap();
+        let vectors: Vec<Vec<f32>> = keyed_vectors(&segment)
+            .into_iter()
+            .rev()
+            .map(|(_, v)| v)
+            .collect();
+        let base_dir = self.out.join(format!("release-v{from}"));
+        let base: ReleaseManifest = read_json(&base_dir.join("release.json"));
+        let old =
+            IvfLayout::open(&base_dir.join(format!("{}.ivf.faiss", base.segment_id))).unwrap();
+        let quantizer = Quantizer {
+            centroids: Quantizer::fit(&vectors, old.nlist()).centroids,
+            ..Quantizer::of(&old)
+        };
+        let path = self.out.join(format!("quantizer-v{version}.ivf.faiss"));
+        quantizer.write(&[], &path).unwrap();
+        path
+    }
+
+    /// [`Self::publish_delta`], carrying a retrain of v`version`'s set to the quantizer at
+    /// `quantizer` as the pipeline publishes one: its centroids, and each window of
+    /// v`version`'s key file given the list the quantizer files its code in. `edit` changes the
+    /// retrain's manifest first. Its three files are vouched for by the notes alone. Returns
+    /// the retrain's manifest.
+    pub fn publish_delta_with_retrain(
+        &self,
+        from: u32,
+        version: u32,
+        quantizer: &Path,
+        edit: impl FnOnce(&mut Value),
+    ) -> Value {
+        let delta = self.publish_delta(from, version);
+        let q = Quantizer::of(&IvfLayout::open(quantizer).unwrap());
+        let segment =
+            Segment::open(&self.out.join(format!("release-v{version}/segment.oxv"))).unwrap();
+        let vectors: HashMap<u64, Vec<f32>> = keyed_vectors(&segment)
+            .into_iter()
+            .map(|(key, v)| (key as u64, v))
+            .collect();
+        let keys =
+            line_keys::KeyFile::open(&self.out.join(format!("keys-v{version}.olk"))).unwrap();
+        let mut assignment = Vec::new();
+        for book in 0..keys.books().len() {
+            keys.block(book).for_each(|_, _, key| {
+                assignment.extend((nearest(&q, &vectors[&key]) as u16).to_le_bytes());
+            });
+        }
+        let centroids: Vec<u8> = q.centroids.iter().flat_map(|x| x.to_le_bytes()).collect();
+        let sq: Vec<u8> = q
+            .vmin
+            .iter()
+            .chain(&q.vdiff)
+            .flat_map(|x| x.to_le_bytes())
+            .collect();
+        let id = sha256_hex(&centroids)[..32].to_string();
+        let file = |suffix: &str, bytes: &[u8]| json!({"file": format!("{id}{suffix}"), "sha256": sha256_hex(bytes), "size": bytes.len()});
+        let mut manifest = json!({
+            "format": "otzaria-ivf-retrain",
+            "formatVersion": 2,
+            "retrainId": id,
+            "identityDigest": delta.identity_digest,
+            "libraryVersion": version,
+            "keysSha256": hex(&keys.sha256()),
+            "windows": keys.windows(),
+            "d": q.d,
+            "nlist": q.centroids.len() / q.d,
+            "codes": "sq8",
+            "byResidual": false,
+            "rotated": false,
+            "sqSha256": sha256_hex(&sq),
+            "centroids": file(".centroids.f32", &centroids),
+            "assignment": file(".assign.u16", &assignment),
+        });
+        edit(&mut manifest);
+        let files = [
+            (
+                format!("{id}.retrain.json"),
+                serde_json::to_vec_pretty(&manifest).unwrap(),
+            ),
+            (format!("{id}.centroids.f32"), centroids),
+            (format!("{id}.assign.u16"), assignment),
+        ];
+        let dir = self.out.join(format!("delta-v{version}"));
+        let mut extra = self.delta_assets(version);
+        for (name, bytes) in &files {
+            std::fs::write(dir.join(name), bytes).unwrap();
+            extra.push((name.clone(), dir.join(name)));
+        }
+        let tag = self.delta_tag(version);
+        let extra: Vec<(&str, PathBuf)> =
+            extra.iter().map(|(n, p)| (n.as_str(), p.clone())).collect();
+        publish(&self.github, &tag, &dir.join("release.json"), &extra, true);
+        self.github.edit_release(&tag, |release| {
+            let mut notes = release["body"].as_str().unwrap().to_string();
+            for asset in release["assets"].as_array_mut().unwrap() {
+                if let Some((name, bytes)) = files.iter().find(|(n, _)| asset["name"] == **n) {
+                    asset.as_object_mut().unwrap().remove("digest");
+                    notes += &format!("\n`{name}`, SHA-256 `{}`", sha256_hex(bytes));
+                }
+            }
+            release["body"] = notes.into();
+        });
+        manifest
+    }
+
+    /// A delta release's key delta and extras delta.
+    fn delta_assets(&self, version: u32) -> Vec<(String, PathBuf)> {
+        vec![
+            (
+                line_keys::DELTA_FILE_NAME.to_string(),
+                self.out.join(format!("keys-v{version}.kdelta")),
+            ),
+            (
+                line_keys::extras::DELTA_FILE_NAME.to_string(),
+                self.out.join(format!("keys-v{version}.okadelta")),
+            ),
+        ]
+    }
+
+    fn publish_delta_with(
+        &self,
+        from: u32,
+        version: u32,
+        quantizer: Option<&Path>,
+    ) -> ReleaseManifest {
         let lines = library(version);
         if !self.out.join(format!("release-v{version}")).exists() {
             build_release(
@@ -287,6 +453,7 @@ impl Fixture {
         let added: Vec<(u64, String)> =
             lines.iter().filter(|l| !old.contains(l)).cloned().collect();
         let dir = self.out.join(format!("delta-v{version}"));
+        let _ = std::fs::remove_dir_all(&dir);
         build_package(
             &self.out,
             &dir,
@@ -297,8 +464,11 @@ impl Fixture {
         );
         let base_dir = self.out.join(format!("release-v{from}"));
         let base: ReleaseManifest = read_json(&base_dir.join("release.json"));
-        let base_layout =
-            IvfLayout::open(&base_dir.join(format!("{}.ivf.faiss", base.segment_id))).unwrap();
+        let base_layout = IvfLayout::open(&quantizer.map_or_else(
+            || base_dir.join(format!("{}.ivf.faiss", base.segment_id)),
+            Path::to_path_buf,
+        ))
+        .unwrap();
         let segment = Segment::open(&dir.join("segment.oxv")).unwrap();
         let index = dir.join(format!("{}.ivf.faiss", hex(&segment.segment_id())));
         index_of_segment(&segment, Some(&base_layout), 2, &index).unwrap();
@@ -309,23 +479,31 @@ impl Fixture {
         manifest.from_library_version = from;
         manifest.package_digest = manifest.package().digest();
         std::fs::write(&release, manifest.to_json()).unwrap();
+        let extra = self.delta_assets(version);
+        let extra: Vec<(&str, PathBuf)> =
+            extra.iter().map(|(n, p)| (n.as_str(), p.clone())).collect();
         publish(
             &self.github,
             &self.delta_tag(version),
             &release,
-            &[
-                (
-                    line_keys::DELTA_FILE_NAME,
-                    self.out.join(format!("keys-v{version}.kdelta")),
-                ),
-                (
-                    line_keys::extras::DELTA_FILE_NAME,
-                    self.out.join(format!("keys-v{version}.okadelta")),
-                ),
-            ],
+            &extra,
             true,
         )
     }
+}
+
+/// The list `quantizer` files `x` in: the nearest centroid by inner product, the first of
+/// equals, as [`Quantizer::write`] picks it.
+fn nearest(quantizer: &Quantizer, x: &[f32]) -> usize {
+    let d = quantizer.d;
+    let mut best = (0, f32::NEG_INFINITY);
+    for (list, centroid) in quantizer.centroids.chunks(d).enumerate() {
+        let score: f32 = centroid.iter().zip(x).map(|(c, v)| c * v).sum();
+        if score > best.1 {
+            best = (list, score);
+        }
+    }
+    best.0
 }
 
 /// The manifest published for v`version`'s base.
@@ -391,11 +569,25 @@ pub fn build_release(
     version: u32,
     lines: &[(u64, String)],
 ) -> PathBuf {
+    build_release_on(out, model_path, model, version, lines, None)
+}
+
+/// [`build_release`], the index built on the quantizer at `quantizer` when given.
+pub fn build_release_on(
+    out: &Path,
+    model_path: &Path,
+    model: ModelIdentity,
+    version: u32,
+    lines: &[(u64, String)],
+    quantizer: Option<&Path>,
+) -> PathBuf {
     let package_dir = out.join(format!("release-v{version}"));
+    let _ = std::fs::remove_dir_all(&package_dir);
     build_package(out, &package_dir, model_path, model, version, lines);
     let segment = Segment::open(&package_dir.join("segment.oxv")).unwrap();
     let index = package_dir.join(format!("{}.ivf.faiss", hex(&segment.segment_id())));
-    index_of_segment(&segment, None, 2, &index).unwrap();
+    let on = quantizer.map(|path| IvfLayout::open(path).unwrap());
+    index_of_segment(&segment, on.as_ref(), 2, &index).unwrap();
     let release = package_dir.join("release.json");
     release_with_ivf(&release, &index, None, &release).unwrap();
     package_dir
