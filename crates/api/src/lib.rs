@@ -29,7 +29,8 @@ pub use engine::{
 };
 pub use error::{Error, Result};
 pub use highlight::{
-    Highlight, HighlightRequest, QuickHighlights, HIGHLIGHT_MIN_MARGIN, HIGHLIGHT_MIN_SCORE,
+    window_span, Highlight, HighlightRequest, QuickHighlights, HIGHLIGHT_MIN_MARGIN,
+    HIGHLIGHT_MIN_SCORE,
 };
 pub use http::{HttpClient, HttpRequest, HttpResponse, HttpsClient};
 pub use model::LicenseText;

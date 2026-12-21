@@ -5,6 +5,7 @@
 //! / `build_context_text`, specialised to this one recipe (no other versions, prefixes or notes).
 
 use crate::daas_clean::clean;
+use crate::normalize::is_attached_mark;
 
 const MIN_EMBEDDABLE: usize = 5;
 const MIN_MEANINGFUL: usize = 20;
@@ -47,6 +48,30 @@ pub fn windows(lines: &[Line<'_>], i: usize) -> Vec<(u8, String)> {
         out.push((ordinal as u8, normalized));
     }
     out
+}
+
+/// Where window `window` of a line is, in characters of `text`: the span [`windows`] cuts it
+/// from, counted past the points and accents normalization drops, so `text` may be the line
+/// as shown. `None` for a line that is one window, and for a window it does not have.
+pub fn window_chars(text: &str, window: u8) -> Option<std::ops::Range<usize>> {
+    let kept: Vec<(usize, char)> = text
+        .chars()
+        .enumerate()
+        .filter(|&(_, c)| !is_attached_mark(c))
+        .collect();
+    let first = kept.iter().position(|(_, c)| !c.is_whitespace())?;
+    let last = kept.iter().rposition(|(_, c)| !c.is_whitespace())?;
+    let kept = &kept[first..=last];
+    let chars: Vec<char> = kept.iter().map(|&(_, c)| c).collect();
+    if chars.len() < MIN_MEANINGFUL || chars.len() <= CAP {
+        return None;
+    }
+    let (start, end) = *complete_window_spans(&chars, CAP, WINDOW, OVERLAP, MAX_WINDOWS)
+        .get(usize::from(window))?;
+    let end = kept
+        .get(end)
+        .map_or_else(|| text.trim_end().chars().count(), |&(at, _)| at);
+    Some(kept[start].0..end)
 }
 
 /// A line too short to stand alone: its first window takes its neighbours' context.

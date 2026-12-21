@@ -21,6 +21,8 @@ test-support = []
 [dependencies]
 otzaria-semantic-search = { path = "../engine" }
 line-keys = { path = "../line-keys" }
+# Where a long line's windows are, by the recipe the set was built under.
+seforim-text = { path = "../seforim-text" }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 thiserror = "2.0"

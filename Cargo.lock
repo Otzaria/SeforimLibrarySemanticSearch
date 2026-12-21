@@ -1157,6 +1157,7 @@ dependencies = [
  "lru",
  "otzaria-semantic-search",
  "rustls",
+ "seforim-text",
  "serde",
  "serde_json",
  "sha2",

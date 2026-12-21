@@ -327,8 +327,12 @@ clauses in padded runs, shortest together (`EmbeddingRuntime::embed_padded`, nev
 an LRU of 1,024 results keyed by model, query (and vector) and text. A screen of 10 long lines takes
 ~0.3 s on the M4 and ~0.7 s on two x86 CPUs (was 1.5 s and 4.6 s), so `Engine::highlights_now` gives
 in under a millisecond, without the model, every line it settles and the indices still pending; the
-host shows those as lines scroll in and asks `highlights` for the pending ones. The hit's window is not used:
-its span is in the recipe's normalized text, not the host's.
+host shows those as lines scroll in and asks `highlights` for the pending ones. Search returns only
+metadata (book, line, window, score), so a host renders a window of results: it reads the text and asks
+for highlights only for the lines on screen (a page of 30 long lines costs ~1.1 s of model time on the
+M4, a screen of 10 ~0.36 s). For a long line, `window_span(text, window)` gives the UTF-16 span of the
+hit's window in the line as shown, cut as the recipe cuts it (`seforim_text::window_chars`, points and
+accents not counted), so the host shows and highlights that part alone.
 
 ## S5. Kept as it is
 

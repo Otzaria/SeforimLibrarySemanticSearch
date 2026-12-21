@@ -12,7 +12,7 @@ mod inline_notes;
 mod normalize;
 mod source;
 
-pub use chunker::Line;
+pub use chunker::{window_chars, Line};
 pub use source::{Error, Note};
 
 /// One embedded window of a book.

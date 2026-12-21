@@ -343,6 +343,17 @@ fn cosine(a: &[f32], b: &[f32]) -> f32 {
     }
 }
 
+/// Where window `window` of a line is, `start..end` in UTF-16 code units of `text`: the part
+/// of a long line a hit's [`window`](crate::SearchHit::window) was found in, cut as the
+/// recipe cuts the line it embeds, for the host to show instead of the whole line. `text` is
+/// the line as shown, without tags: points and accents are not counted, as the recipe drops
+/// them. `None` for a line that is one window, shown whole, and for a window it does not have.
+pub fn window_span(text: &str, window: u8) -> Option<Range<usize>> {
+    let chars = seforim_text::window_chars(text, window)?;
+    let utf16 = |chars: usize| text.chars().take(chars).map(char::len_utf16).sum();
+    Some(utf16(chars.start)..utf16(chars.end))
+}
+
 fn utf16_len(text: &str) -> usize {
     text.chars().map(char::len_utf16).sum()
 }
@@ -539,6 +550,36 @@ mod tests {
             .into_iter()
             .map(|(clause, _)| &text[clause])
             .collect()
+    }
+
+    #[test]
+    fn a_window_span_is_the_text_the_recipe_embeds_for_that_window() {
+        let words: Vec<String> = (1..=400).map(|n| format!("מילה{n}")).collect();
+        let line = format!("  {}", words.join(" "));
+        let utf16: Vec<u16> = line.encode_utf16().collect();
+        let mut windows = Vec::new();
+        seforim_text::for_each_window([line.as_bytes()], [], |w| windows.push((w.window, w.text)))
+            .unwrap();
+        assert!(windows.len() > 3, "{}", windows.len());
+        for (window, text) in &windows {
+            let span = window_span(&line, *window).unwrap();
+            assert_eq!(
+                String::from_utf16(&utf16[span]).unwrap().trim(),
+                text,
+                "{window}"
+            );
+        }
+        let last = windows.last().unwrap().0;
+        assert_eq!(window_span(&line, last + 1), None);
+        // Pointed, the same words: the points are not counted.
+        let pointed = line.replace('מ', "מְ").replace('ל', "לָ");
+        let units: Vec<u16> = pointed.encode_utf16().collect();
+        for (window, text) in &windows {
+            let span = window_span(&pointed, *window).unwrap();
+            let shown = String::from_utf16(&units[span]).unwrap();
+            assert_eq!(shown.replace(['\u{05B0}', '\u{05B8}'], "").trim(), text);
+        }
+        assert_eq!(window_span(&words[..20].join(" "), 0), None, "one window");
     }
 
     #[test]
