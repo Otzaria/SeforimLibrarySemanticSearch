@@ -181,6 +181,8 @@ struct Setup {
     base_tag: String,
     delta_tag: String,
     queries: usize,
+    /// The model graph's size, as the catalogue states it.
+    graph_size: u64,
     client: Arc<Client>,
 }
 
@@ -192,7 +194,7 @@ fn version_of(tag: &str) -> Res<u32> {
 }
 
 /// The catalogue at `path` with its recommended profile alone, under `prefix`.
-fn test_catalogue(path: &str, prefix: &str) -> Res<Vec<u8>> {
+fn test_catalogue(path: &str, prefix: &str) -> Res<(Vec<u8>, u64)> {
     let text = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
     let mut catalogue: Value = serde_json::from_str(&text).map_err(|e| e.to_string())?;
     let recommended = catalogue["recommended"]
@@ -211,7 +213,10 @@ fn test_catalogue(path: &str, prefix: &str) -> Res<Vec<u8>> {
         profile["vectorReleasePrefix"], profile["baseUrl"]
     );
     profile["vectorReleasePrefix"] = prefix.into();
-    Ok(serde_json::to_vec(&catalogue).unwrap())
+    let graph_size = profile["graph"]["size"]
+        .as_u64()
+        .ok_or("the profile's graph has no size")?;
+    Ok((serde_json::to_vec(&catalogue).unwrap(), graph_size))
 }
 
 impl Setup {
@@ -224,6 +229,7 @@ impl Setup {
                 "/../../crates/api/tests/data/otzaria_catalog.json"
             ),
         );
+        let (catalog, graph_size) = test_catalogue(&catalog, &prefix)?;
         Ok(Self {
             dir: required("E2E_DIR")?.into(),
             ort: required("OTZARIA_ONNX_RUNTIME")?.into(),
@@ -231,11 +237,12 @@ impl Setup {
             repo: env_or("E2E_REPO", "Otzaria/SeforimLibrary"),
             base_tag: env_or("E2E_BASE_TAG", "v43-20261212161059"),
             delta_tag: env_or("E2E_DELTA_TAG", "v44-20261218123905"),
+            graph_size,
             queries: env_or("E2E_QUERIES", "24")
                 .parse()
                 .map_err(|_| "E2E_QUERIES")?,
             client: Arc::new(Client {
-                catalog: test_catalogue(&catalog, &prefix)?,
+                catalog,
                 log: Default::default(),
                 fault: Mutex::new(Fault::None),
             }),
@@ -504,22 +511,46 @@ fn faults(setup: &Setup) -> Res<()> {
         return Err(format!("{} is not empty", setup.dir.display()));
     }
     std::fs::create_dir_all(&setup.dir).map_err(|e| e.to_string())?;
+    const CUT: u64 = 40 << 20;
     must_fail(setup, "no network", Fault::Offline)?;
+    must_fail(setup, "interrupted download", Fault::Cut("model.onnx", CUT))?;
+    // The next attempt resumes the cut file, then fails on another.
     must_fail(setup, "missing asset", Fault::Missing("tokenizer.json"))?;
+    let resumed = fetched(setup, "model.onnx");
+    println!("model.onnx after the cut (Range, bytes): {resumed:?}");
+    let expected = (Some(format!("bytes={CUT}-")), setup.graph_size - CUT);
+    if resumed != [expected.clone()] {
+        return Err(format!(
+            "FAIL resume: model.onnx should resume at {CUT} for {} B, got {resumed:?}",
+            expected.1
+        ));
+    }
+    println!("PASS resume: the cut model.onnx resumed at {CUT} B");
     must_fail(setup, "bad checksum", Fault::Corrupt("tokenizer.json"))?;
-    must_fail(
-        setup,
-        "interrupted download",
-        Fault::Cut("model.onnx", 40 << 20),
-    )?;
+    no_refetch(setup, "after the bad checksum")?;
     base(setup, false)?;
+    no_refetch(setup, "on the retry that installed")?;
+    Ok(())
+}
+
+/// The requests for `name` the last update made: their Range and the bytes they gave.
+fn fetched(setup: &Setup, name: &str) -> Vec<(Option<String>, u64)> {
     let log = setup.client.log.lock().unwrap();
-    let resumed = log
-        .iter()
-        .filter(|e| e.url.ends_with("/model.onnx"))
+    log.iter()
+        .filter(|e| e.method == "GET" && e.url.ends_with(&format!("/{name}")))
         .map(|e| (e.range.clone(), *e.bytes.lock().unwrap()))
-        .collect::<Vec<_>>();
-    println!("model.onnx on the retry (Range, bytes): {resumed:?}");
+        .collect()
+}
+
+/// The verified model graph is not downloaded again.
+fn no_refetch(setup: &Setup, when: &str) -> Res<()> {
+    let again = fetched(setup, "model.onnx");
+    if !again.is_empty() {
+        return Err(format!(
+            "FAIL: model.onnx downloaded again {when}: {again:?}"
+        ));
+    }
+    println!("PASS: model.onnx not downloaded again {when}");
     Ok(())
 }
 
