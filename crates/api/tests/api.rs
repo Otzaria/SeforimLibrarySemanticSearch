@@ -502,6 +502,68 @@ mod with_fixture {
             Err(Error::Cancelled)
         ));
 
+        // Votes: the semantic side searches with the query moved toward the lines marked
+        // relevant (Otzaria's Rocchio), so a marked line rises.
+        let filler = fixture::filler();
+        let voted_request = HybridRequest {
+            k: 100,
+            mode: HybridMode::Semantic,
+            books: Some(vec![2, 3]),
+            ..HybridRequest::new(fixture::LINES[4].1)
+        };
+        let rank_of = |result: &HybridResult, line: (u64, u64)| {
+            result
+                .hits
+                .iter()
+                .position(|h| (h.book_id, h.line_index) == line)
+        };
+        let unvoted = engine.hybrid_search(&voted_request, &[], &never()).unwrap();
+        let marked = (3, 150);
+        let before = rank_of(&unvoted, marked);
+        let voted = engine
+            .hybrid_search(
+                &HybridRequest {
+                    votes: vec![
+                        Vote {
+                            text: filler[150].1.clone(),
+                            relevant: true,
+                        },
+                        Vote {
+                            text: fixture::LINES[3].1.into(),
+                            relevant: false,
+                        },
+                    ],
+                    ..voted_request.clone()
+                },
+                &[],
+                &never(),
+            )
+            .unwrap();
+        let after = rank_of(&voted, marked).expect("the marked line is found");
+        assert!(
+            before.is_none_or(|before| after < before),
+            "{before:?} -> {after}"
+        );
+        // A lexical search ignores votes.
+        let lexical_voted = engine
+            .hybrid_search(
+                &HybridRequest {
+                    mode: HybridMode::Lexical,
+                    votes: vec![Vote {
+                        text: "x".into(),
+                        relevant: true,
+                    }],
+                    ..request.clone()
+                },
+                &hits,
+                &never(),
+            )
+            .unwrap();
+        assert_eq!(lexical_voted.hits, lexical_only.hits);
+        let q = [3.0, 4.0];
+        assert_eq!(moved_query(&q, &[], &[]), None);
+        assert_eq!(moved_query(&q, &[&q], &[]), Some(vec![0.6, 0.8]));
+
         // No set open: the lexical hits alone, with the reason.
         let fallback = Engine::hybrid_search_without_vectors(&request, &hits, &never()).unwrap();
         assert_eq!(fallback.mode, HybridMode::Lexical);

@@ -37,8 +37,9 @@ pub use highlight::{
 };
 pub use http::{HttpClient, HttpRequest, HttpResponse, HttpsClient};
 pub use hybrid::{
-    FusionStrategy, GroupedLine, HitSource, HybridGrouping, HybridHit, HybridMode, HybridRequest,
-    HybridResult, LexicalHit, QueryTypeAlphas, RankingProfile, SearchProfile,
+    moved_query, FusionStrategy, GroupedLine, HitSource, HybridGrouping, HybridHit, HybridMode,
+    HybridRequest, HybridResult, LexicalHit, QueryTypeAlphas, RankingProfile, SearchProfile, Vote,
+    VOTE_IRRELEVANT_WEIGHT, VOTE_RELEVANT_WEIGHT,
 };
 pub use model::LicenseText;
 pub use nearest::{

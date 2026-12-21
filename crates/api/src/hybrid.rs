@@ -96,6 +96,53 @@ pub struct LexicalHit {
     pub facets: Vec<String>,
 }
 
+/// A user's mark on a line of the results: relevant or not. The text is the line's, as the
+/// host shows it; the engine embeds it as a stored line.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Vote {
+    /// The marked line's text.
+    pub text: String,
+    /// Marked relevant (`true`) or not.
+    pub relevant: bool,
+}
+
+/// How far the votes move the query (Otzaria's Rocchio weights): the query, plus this times
+/// the mean of the lines marked relevant.
+pub const VOTE_RELEVANT_WEIGHT: f32 = 1.0;
+/// ... minus this times the mean of the lines marked not relevant.
+pub const VOTE_IRRELEVANT_WEIGHT: f32 = 0.3;
+
+/// `query` plus [`VOTE_RELEVANT_WEIGHT`] times the mean of `relevant`, minus
+/// [`VOTE_IRRELEVANT_WEIGHT`] times the mean of `irrelevant`, each vector at unit length and
+/// the sum too; `None` with neither, or for a sum of zero length.
+pub fn moved_query(query: &[f32], relevant: &[&[f32]], irrelevant: &[&[f32]]) -> Option<Vec<f32>> {
+    if relevant.is_empty() && irrelevant.is_empty() {
+        return None;
+    }
+    let norm = |vector: &[f32]| vector.iter().map(|x| x * x).sum::<f32>().sqrt();
+    let query_norm = norm(query).max(f32::EPSILON);
+    let mut moved: Vec<f32> = query.iter().map(|x| x / query_norm).collect();
+    for (weight, group) in [
+        (VOTE_RELEVANT_WEIGHT, relevant),
+        (-VOTE_IRRELEVANT_WEIGHT, irrelevant),
+    ] {
+        let share = weight / group.len().max(1) as f32;
+        for vector in group {
+            let scale = share / norm(vector).max(f32::EPSILON);
+            for (sum, x) in moved.iter_mut().zip(*vector) {
+                *sum += scale * x;
+            }
+        }
+    }
+    let moved_norm = norm(&moved);
+    (moved_norm > f32::EPSILON).then(|| {
+        for value in &mut moved {
+            *value /= moved_norm;
+        }
+        moved
+    })
+}
+
 /// A hybrid search: see [`Engine::hybrid_search`].
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -119,6 +166,10 @@ pub struct HybridRequest {
     /// Every ranking parameter, in place of the preset; validated, a value out of range
     /// fails the search naming it.
     pub ranking: Option<RankingProfile>,
+    /// The user's marks on lines of the results: the semantic side searches with the query
+    /// moved toward the lines marked relevant and away from the others (Otzaria's votes).
+    /// Ignored in `lexical` mode.
+    pub votes: Vec<Vote>,
 }
 
 impl Default for HybridRequest {
@@ -132,6 +183,7 @@ impl Default for HybridRequest {
             grouping: None,
             profile: None,
             ranking: None,
+            votes: Vec::new(),
         }
     }
 }
@@ -293,11 +345,11 @@ fn run(
     cancel: &CancellationToken,
 ) -> Result<HybridResult> {
     cancel_check(cancel)?;
-    let params = params(request)?;
+    let mut params = params(request)?;
+    params.query_vector = voted_query(coordinator, request, cancel)?;
     let lexical = candidates(lexical)?;
     // An empty `books` leaves the semantic side nothing to search (the coordinator reads an
     // empty filter list as no filter): a hybrid search ranks the lexical hits alone.
-    let mut params = params;
     if request.books.as_ref().is_some_and(Vec::is_empty) {
         match request.mode {
             HybridMode::Hybrid => params.force_mode = Some(SearchMode::LexicalOnly),
@@ -357,6 +409,34 @@ fn run(
         generation,
         latency_ms: result.latency_ms,
     })
+}
+
+/// The query vector the votes move, or `None` without votes (or in `lexical` mode, or with
+/// no semantic side to embed them).
+fn voted_query(
+    coordinator: &HybridCoordinator,
+    request: &HybridRequest,
+    cancel: &CancellationToken,
+) -> Result<Option<Vec<f32>>> {
+    if request.votes.is_empty()
+        || request.mode == HybridMode::Lexical
+        || !coordinator.has_semantic_index()
+    {
+        return Ok(None);
+    }
+    let texts: Vec<&str> = request.votes.iter().map(|v| v.text.as_str()).collect();
+    let lines = coordinator.embed_passages(&texts, cancel)?;
+    let query = coordinator.embed_query_cached(&request.query, cancel)?;
+    let mut relevant = Vec::new();
+    let mut irrelevant = Vec::new();
+    for (vote, vector) in request.votes.iter().zip(&lines) {
+        if vote.relevant {
+            relevant.push(vector.as_slice());
+        } else {
+            irrelevant.push(vector.as_slice());
+        }
+    }
+    Ok(moved_query(&query, &relevant, &irrelevant))
 }
 
 impl Engine {
