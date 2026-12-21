@@ -53,7 +53,7 @@ compiling FAISS:
 ```sh
 tag=faiss-v1.16.1-<hash>   # the release for the script version it builds against
 target=aarch64-linux-android
-base=https://github.com/Otzaria/SeforimLibrarySemanticSearch/releases/download/$tag
+base=https://github.com/Otzaria/SeforimSemanticSearch/releases/download/$tag
 curl -fsSLO "$base/faiss-$target.tar.zst" -O "$base/SHA256SUMS"
 grep " faiss-$target.tar.zst\$" SHA256SUMS | sha256sum -c -   # macOS: shasum -a 256 -c -
 mkdir -p faiss && zstd -dc "faiss-$target.tar.zst" | tar -xf - -C faiss

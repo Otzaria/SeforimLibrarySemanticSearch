@@ -71,7 +71,7 @@ jobs:
           # The script's hash as committed (LF), whatever line endings the checkout gave it
           tag="faiss-v1.16.1-$(tr -d '\r' < crates/engine/tools/faiss/build_faiss.sh | sha256sum | cut -c1-12)"
           cd "$TMPU"
-          gh release download "$tag" --repo Otzaria/SeforimLibrarySemanticSearch \
+          gh release download "$tag" --repo Otzaria/SeforimSemanticSearch \
             --pattern "faiss-${{ matrix.target }}.tar.zst" --pattern SHA256SUMS
           grep " faiss-${{ matrix.target }}.tar.zst\$" SHA256SUMS | sha256sum -c -
           mkdir -p faiss && zstd -dc "faiss-${{ matrix.target }}.tar.zst" | tar -xf - -C faiss

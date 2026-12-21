@@ -1,4 +1,4 @@
-# SeforimLibrarySemanticSearch
+# SeforimSemanticSearch
 
 On-device semantic (vector) search over the books database `seforim.db`: self-contained,
 reusable by any program that ships `seforim.db`, with small incremental updates published by

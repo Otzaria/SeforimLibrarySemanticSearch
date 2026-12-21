@@ -1,4 +1,4 @@
-# SeforimLibrarySemanticSearch: design
+# SeforimSemanticSearch: design
 
 Status: separation in progress (2026-12-20). Scope and binding requirements:
 [`docs/REQUIREMENTS.md`](REQUIREMENTS.md); "R7" below means its requirement 7.
