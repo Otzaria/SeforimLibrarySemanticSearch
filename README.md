@@ -51,7 +51,7 @@ Created by pcinfogmach for use with the Otzaria and Kitvei HaKodesh programs.
 - ✅ IVF ids as text keys, with no `.oxv` on the device
 - ✅ The engine downloads the embedding model that matches its index
 - ✅ Switching to a new model family: new model and full new base, swapped in together
-- ⬜ Retrain in the vector build
+- ✅ Retrain in the vector build: shipped inside its version's delta release, the base and later deltas built on its quantizer (proven end to end from a fork on Windows and Linux)
 - ⬜ Instant highlights for the visible window on weak devices
 - ✅ ONNX Runtime comes from the host: Otzaria ships Microsoft's official 1.28.0 and passes its path (`OpenRequest::onnx_runtime`); without it the engine reports `OnnxRuntimeUnavailable`
 - ✅ Publish test to a prerelease, installed end to end through the engine's update check (real pipeline publishing to a fork; a device on Windows and Linux downloads the model, installs the base, searches, then takes only the delta)
