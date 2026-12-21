@@ -11,22 +11,35 @@
 use crate::catalog::{self, CatalogFile, CatalogProfile};
 use crate::engine::{install, InstallFiles, ModelSpec, LINE_TEXT_VERSION};
 use crate::error::{Error, Result};
-use crate::http::{upd, HttpClient, HttpRequest, HttpResponse, HttpsClient};
+use crate::http::{rate_limited, upd, HttpClient, HttpRequest, HttpResponse, HttpsClient};
 use crate::locator::{Candidate, Locator, VectorsFamily, VectorsFile, VectorsRelease};
 use crate::model::{self, Installed};
 use crate::release_assets::{self, Extras};
 use otzaria_semantic_search::cancellation::CancellationToken;
-use otzaria_semantic_search::errors::{ArtifactError, SemanticSearchError, VectorStoreError};
+use otzaria_semantic_search::errors::{SemanticSearchError, VectorStoreError};
 use otzaria_semantic_search::semantic::keyed_set::{self, KeyedSet};
 use otzaria_semantic_search::semantic::official_index::readable_store_for;
 use otzaria_semantic_search::semantic::segment_set::{self, ReleaseManifest, SetInfo};
 use otzaria_semantic_search::semantic::versioning::{IndexVersion, TextIdentity};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, LazyLock, Mutex};
+use std::time::{Duration, SystemTime};
+
+/// `PatchDownloader.defaultNetworkRetryDelays`: the waits before each new try of a download the
+/// network cut off.
+pub const NETWORK_RETRY_DELAYS: [Duration; 3] = [
+    Duration::from_secs(2),
+    Duration::from_secs(5),
+    Duration::from_secs(15),
+];
+/// The app's `_busyRetryDelay`: when another install holds the set, the check runs again after
+/// this.
+pub const BUSY_RETRY_DELAY: Duration = Duration::from_secs(120);
 
 /// Where the vectors releases are published: a GitHub repository's API and web bases (the
 /// app's `defaultApiBase` and `defaultWebBase` are what Otzaria passes).
@@ -54,6 +67,12 @@ pub struct UpdateRequest {
     /// The client every request goes through; `None` is HTTPS on the network. A mirror
     /// answers the same URLs from elsewhere.
     pub client: Option<Arc<dyn HttpClient>>,
+    /// The waits before each new try of a download the network cut off; empty tries once. A
+    /// local source is never tried again (`retryDelays`).
+    pub network_retry_delays: Vec<Duration>,
+    /// [`Update`] runs the check again after this while another install holds the set
+    /// (`_scheduleBusyRetry`); `None` fails with [`Error::Busy`] instead.
+    pub busy_retry_delay: Option<Duration>,
 }
 
 impl UpdateRequest {
@@ -70,6 +89,8 @@ impl UpdateRequest {
             catalog_url: catalog_url.into(),
             releases,
             client: None,
+            network_retry_delays: NETWORK_RETRY_DELAYS.to_vec(),
+            busy_retry_delay: Some(BUSY_RETRY_DELAY),
         }
     }
 
@@ -165,6 +186,19 @@ fn net(e: impl std::fmt::Display) -> Error {
     Error::Network(e.to_string())
 }
 
+/// Why a download stopped: cut off by the network (`isTransientNetworkError`), worth another
+/// try from where it got to, or failed for good.
+enum Fetch {
+    Interrupted(String),
+    Failed(Error),
+}
+
+impl From<Error> for Fetch {
+    fn from(error: Error) -> Self {
+        Self::Failed(error)
+    }
+}
+
 /// Appends `url`'s bytes from `part`'s current length on (an HTTP range).
 fn fetch_into(
     client: &dyn HttpClient,
@@ -172,7 +206,7 @@ fn fetch_into(
     part: &Path,
     on_bytes: &mut dyn FnMut(u64),
     cancel: &CancellationToken,
-) -> Result<()> {
+) -> std::result::Result<(), Fetch> {
     let mut offset = fs::metadata(part).map(|m| m.len()).unwrap_or(0);
     let mut request = HttpRequest::get(url);
     if offset > 0 {
@@ -180,14 +214,9 @@ fn fetch_into(
     }
     let response = client
         .send(&request)
-        .map_err(|e| net(format!("GET {url}: {e}")))?;
+        .map_err(|e| Fetch::Interrupted(format!("GET {url}: {e}")))?;
     if !(200..300).contains(&response.status) {
-        let message = format!("GET {url}: HTTP {}", response.status);
-        return Err(if is_transient(&response) {
-            net(message)
-        } else {
-            upd(message)
-        });
+        return Err(status_error(&response, url).into());
     }
     if offset > 0 && response.status != 206 {
         offset = 0; // the server sent the whole file
@@ -204,18 +233,71 @@ fn fetch_into(
     let mut buf = vec![0u8; 1 << 20];
     loop {
         if cancel.is_cancelled() {
-            return Err(Error::Cancelled);
+            return Err(Error::Cancelled.into());
         }
         let n = reader
             .read(&mut buf)
-            .map_err(|e| net(format!("reading {url}: {e}")))?;
+            .map_err(|e| Fetch::Interrupted(format!("reading {url}: {e}")))?;
         if n == 0 {
             break;
         }
         out.write_all(&buf[..n]).map_err(local)?;
         on_bytes(n as u64);
     }
-    out.sync_all().map_err(local)
+    Ok(out.sync_all().map_err(local)?)
+}
+
+/// `_withNetworkRetry`: [`fetch_into`] again from where it got to after each wait in `delays`
+/// while the network cuts it off; then the network's error.
+fn fetch_with_retries(
+    client: &dyn HttpClient,
+    url: &str,
+    part: &Path,
+    on_bytes: &mut dyn FnMut(u64),
+    cancel: &CancellationToken,
+    delays: &[Duration],
+) -> Result<()> {
+    let delays = if client.is_local_source() {
+        &[]
+    } else {
+        delays
+    };
+    let mut attempt = 0;
+    loop {
+        match fetch_into(client, url, part, on_bytes, cancel) {
+            Ok(()) => return Ok(()),
+            Err(Fetch::Failed(error)) => return Err(error),
+            Err(Fetch::Interrupted(message)) => {
+                if cancel.is_cancelled() {
+                    return Err(Error::Cancelled);
+                }
+                let Some(&delay) = delays.get(attempt) else {
+                    return Err(net(message));
+                };
+                log::info!("{message}; trying again in {delay:?}");
+                wait(delay, cancel)?;
+                attempt += 1;
+            }
+        }
+    }
+}
+
+/// Sleeps `delay` in short slices, so a cancel ends it early (`_waitBeforeRetry`).
+fn wait(delay: Duration, cancel: &CancellationToken) -> Result<()> {
+    const SLICE: Duration = Duration::from_millis(200);
+    let mut left = delay;
+    while !left.is_zero() {
+        if cancel.is_cancelled() {
+            return Err(Error::Cancelled);
+        }
+        let step = left.min(SLICE);
+        std::thread::sleep(step);
+        left -= step;
+    }
+    if cancel.is_cancelled() {
+        return Err(Error::Cancelled);
+    }
+    Ok(())
 }
 
 fn sha256_of(path: &Path) -> Result<String> {
@@ -236,20 +318,21 @@ fn sha256_of(path: &Path) -> Result<String> {
         .collect())
 }
 
-/// `SemanticDownloadClient`: a timeout, a throttle (GitHub's rate limit included) or a server
-/// error is the network's, not the file's.
-fn is_transient(response: &HttpResponse) -> bool {
-    let header = |name: &str| {
-        response
-            .headers
-            .iter()
-            .find(|(n, _)| n.eq_ignore_ascii_case(name))
-            .map(|(_, v)| v.as_str())
-    };
-    let rate_limited = matches!(response.status, 403 | 429)
-        && (header("retry-after").is_some_and(|v| v.trim().parse::<u64>().is_ok())
-            || header("x-ratelimit-remaining") == Some("0"));
-    rate_limited || matches!(response.status, 408 | 429) || response.status >= 500
+/// `SemanticDownloadClient`: GitHub's rate limit (a bare 429 included) says when to come back;
+/// a timeout or a server error is the network's; anything else is the file's.
+fn status_error(response: &HttpResponse, url: &str) -> Error {
+    if let Some(reset_at) = response.rate_limit(SystemTime::now()) {
+        return rate_limited(reset_at, url);
+    }
+    if response.status == 429 {
+        return rate_limited(None, url);
+    }
+    let message = format!("GET {url}: HTTP {}", response.status);
+    if response.status == 408 || response.status >= 500 {
+        net(message)
+    } else {
+        upd(message)
+    }
 }
 
 /// A file to fetch: where, how big, and its SHA-256.
@@ -274,6 +357,7 @@ struct Fetcher<'a> {
     incoming: &'a Path,
     progress: &'a Mutex<Progress>,
     cancel: &'a CancellationToken,
+    retry_delays: &'a [Duration],
 }
 
 impl Fetcher<'_> {
@@ -311,12 +395,13 @@ impl Fetcher<'_> {
                 .map(|m| m.len().min(file.size))
                 .unwrap_or(0),
         );
-        fetch_into(
+        fetch_with_retries(
             self.client,
             file.url,
             &part,
             &mut |n| self.add(n),
             self.cancel,
+            self.retry_delays,
         )?;
         let actual = sha256_of(&part)?;
         if actual != sha {
@@ -639,16 +724,10 @@ fn free_space(dir: &Path) -> Option<u64> {
     otzaria_semantic_search::semantic::segment_set::space::available(dir)
 }
 
-/// `_ensureDiskSpace`: the plan's files still to download beside what is already in
-/// `incoming`, and each release's uncompressed index, must fit before anything is fetched.
-/// Where the free space cannot be told, the install finds out.
-fn ensure_disk_space(incoming: &Path, plan: &[&VectorsRelease]) -> Result<()> {
-    let Some(available) = free_space(incoming) else {
-        return Ok(());
-    };
-    let remaining: u64 = plan
-        .iter()
-        .flat_map(|release| &release.files)
+/// The bytes still to download of `files`: a whole download counts as had, a partial one for
+/// what it holds.
+fn still_to_download<'a>(incoming: &Path, files: impl Iterator<Item = &'a VectorsFile>) -> u64 {
+    files
         .map(|file| {
             let sha = file.sha256.to_ascii_lowercase();
             let have = if incoming.join(format!("dl-{sha}")).exists() {
@@ -658,37 +737,126 @@ fn ensure_disk_space(incoming: &Path, plan: &[&VectorsRelease]) -> Result<()> {
             };
             file.size.saturating_sub(have)
         })
-        .sum();
-    let needed = remaining
-        + plan
-            .iter()
-            .map(|release| release.segment_uncompressed_size)
-            .sum::<u64>();
-    if available < needed {
-        return Err(SemanticSearchError::from(ArtifactError::InsufficientSpace {
-            needed,
-            available,
+        .sum()
+}
+
+/// What `plan` writes, beyond what is on disk: its downloads still to come (the manifest's
+/// files, the key assets and the rotation), each release's uncompressed index, and the key file
+/// and key extras each writes into `keys/`. A key delta's result is taken as the key file it
+/// applies to and the delta together; a base's key file is moved into place, not copied.
+fn space_needed(
+    vectors_dir: &Path,
+    incoming: &Path,
+    plan: &[(&VectorsRelease, Option<Extras>)],
+) -> u64 {
+    let len = |path: PathBuf| fs::metadata(path).map_or(0, |m| m.len());
+    let mut keys = None;
+    let mut extras_len = None;
+    plan.iter()
+        .map(|(release, extras)| {
+            let assets = extras.iter().flat_map(|e| {
+                [Some(&e.keys), Some(&e.key_extras), e.ivf_rotation.as_ref()]
+                    .into_iter()
+                    .flatten()
+            });
+            let downloads = still_to_download(incoming, release.files.iter().chain(assets));
+            let (keys_asset, extras_asset) = extras
+                .as_ref()
+                .map_or((0, 0), |e| (e.keys.size, e.key_extras.size));
+            let from = release.from_library_version;
+            let written = if release.is_delta() {
+                let k = keys
+                    .unwrap_or_else(|| len(crate::resolver::key_file_path(vectors_dir, from)))
+                    + keys_asset;
+                let x = extras_len
+                    .unwrap_or_else(|| len(crate::resolver::extras_path(vectors_dir, from)))
+                    + extras_asset;
+                keys = Some(k);
+                extras_len = Some(x);
+                k + x
+            } else {
+                keys = Some(keys_asset);
+                extras_len = Some(extras_asset);
+                extras_asset
+            };
+            downloads + release.segment_uncompressed_size + written
         })
-        .into());
+        .sum()
+}
+
+/// `_ensureDiskSpace`: all that the plan writes ([`space_needed`]) must fit before anything is
+/// fetched. Where the free space cannot be told, the install finds out.
+fn ensure_disk_space(vectors_dir: &Path, incoming: &Path, plan: &[&VectorsRelease]) -> Result<()> {
+    let Some(available) = free_space(incoming) else {
+        return Ok(());
+    };
+    let plan: Vec<(&VectorsRelease, Option<Extras>)> = plan
+        .iter()
+        .map(|release| (*release, release_assets::extras(release).ok()))
+        .collect();
+    let needed = space_needed(vectors_dir, incoming, &plan);
+    if available < needed {
+        return Err(Error::InsufficientSpace { needed, available });
     }
     Ok(())
+}
+
+/// What `release` downloads into `incoming` begins so: its files, its key assets and
+/// rotation, and the joined index and manifest named for its manifest.
+fn download_stems(release: &VectorsRelease) -> Vec<String> {
+    let extras = release_assets::extras(release).ok();
+    let assets = extras.iter().flat_map(|e| {
+        [Some(&e.keys), Some(&e.key_extras), e.ivf_rotation.as_ref()]
+            .into_iter()
+            .flatten()
+    });
+    release
+        .files
+        .iter()
+        .chain(assets)
+        .map(|file| file.sha256.to_ascii_lowercase())
+        .chain([release.published_manifest_sha256.to_ascii_lowercase()])
+        .map(|sha| format!("dl-{sha}"))
+        .collect()
+}
+
+/// `_removeForeignDownloads`: everything in `incoming` but `plan`'s downloads, partial ones
+/// kept for resuming.
+fn remove_foreign_downloads(incoming: &Path, plan: &[&VectorsRelease]) {
+    let keep: Vec<String> = plan.iter().flat_map(|r| download_stems(r)).collect();
+    let Ok(entries) = fs::read_dir(incoming) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if keep.iter().any(|stem| name.starts_with(stem.as_str())) {
+            continue;
+        }
+        let path = entry.path();
+        let removed = if path.is_dir() {
+            fs::remove_dir_all(&path)
+        } else {
+            fs::remove_file(&path)
+        };
+        if let Err(error) = removed {
+            log::warn!("cleanup {}: {error}", path.display());
+        }
+    }
 }
 
 /// `_isBrokenDelta`: a delta is replaced by the base unless it failed for the network (offline,
 /// throttled), a cancel, a file of this device, the disk's free space, or another install
 /// holding the set.
 fn is_broken_delta(error: &Error) -> bool {
-    match error {
-        Error::Cancelled | Error::Network(_) | Error::Io(_) => false,
-        Error::Engine(SemanticSearchError::Artifact(artifact)) => {
-            !matches!(artifact, ArtifactError::InsufficientSpace { .. })
-                && !matches!(
-                    artifact,
-                    ArtifactError::Io { source, .. } if source.kind() == std::io::ErrorKind::WouldBlock
-                )
-        }
-        _ => true,
-    }
+    !matches!(
+        error,
+        Error::Cancelled
+            | Error::Network(_)
+            | Error::RateLimited { .. }
+            | Error::Io(_)
+            | Error::InsufficientSpace { .. }
+            | Error::Busy(_)
+    )
 }
 
 struct Job<'a> {
@@ -744,6 +912,7 @@ impl Job<'_> {
                 published_sha256: Some(release.published_manifest_sha256.clone()),
                 ivf_index: &ivf_index,
                 ivf_rotation: ivf_rotation.as_deref(),
+                cancel: self.fetcher.cancel,
             })
         })();
         let reached = match written {
@@ -780,7 +949,8 @@ impl Job<'_> {
         Ok(reached)
     }
 
-    /// `base`, or the deltas of `chain` to it; a broken delta falls back to `base`.
+    /// `base`, or the deltas of `chain` to it; a broken delta falls back to `base`, and the
+    /// chain to `base` is not tried again in this process (`_deltaChainFailedFor`).
     fn install_release(
         &self,
         base: &VectorsRelease,
@@ -792,8 +962,10 @@ impl Job<'_> {
             Some(chain) => chain.iter().collect(),
             None => vec![base],
         };
-        ensure_disk_space(self.fetcher.incoming, &plan)?;
-        for release in plan {
+        let incoming = self.fetcher.incoming;
+        remove_foreign_downloads(incoming, &plan);
+        ensure_disk_space(&self.request.vectors_dir, incoming, &plan)?;
+        for (step, release) in plan.iter().enumerate() {
             match self.install_step(release, version) {
                 Ok(reached) => {
                     version = Some(reached);
@@ -807,9 +979,13 @@ impl Job<'_> {
                         p.packages_done += 1;
                         p.current_version = version;
                     });
+                    if plan.len() > 1 {
+                        remove_foreign_downloads(incoming, &plan[step + 1..]);
+                    }
                 }
                 Err(error) if chain.is_some() && is_broken_delta(&error) => {
                     log::warn!("semantic delta {}: {error}", release.release_tag);
+                    remember_failed_chain(&self.request.vectors_dir, &base.release_tag);
                     let base_bytes = release_bytes(base);
                     self.set(|p| {
                         p.packages_total = p.packages_done + 1;
@@ -820,7 +996,73 @@ impl Job<'_> {
                 Err(error) => return Err(error),
             }
         }
+        remove_foreign_downloads(incoming, &[]);
         Ok(version)
+    }
+}
+
+/// Per set, the base whose chain of deltas failed, so later checks take the base (the app's
+/// `_deltaChainFailedFor`, held as long as the process).
+static FAILED_CHAINS: LazyLock<Mutex<HashMap<PathBuf, String>>> = LazyLock::new(Default::default);
+
+fn remember_failed_chain(vectors_dir: &Path, base_tag: &str) {
+    FAILED_CHAINS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(set_key(vectors_dir), base_tag.to_string());
+}
+
+fn chain_failed_for(vectors_dir: &Path, base_tag: &str) -> bool {
+    FAILED_CHAINS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&set_key(vectors_dir))
+        .is_some_and(|tag| tag == base_tag)
+}
+
+/// One name for a set however its path is spelt.
+fn set_key(vectors_dir: &Path) -> PathBuf {
+    fs::canonicalize(vectors_dir)
+        .or_else(|_| std::path::absolute(vectors_dir))
+        .unwrap_or_else(|_| vectors_dir.to_path_buf())
+}
+
+/// The sets a check is running on in this process.
+static RUNNING: LazyLock<(Mutex<HashSet<PathBuf>>, Condvar)> = LazyLock::new(Default::default);
+
+/// One check at a time on a set (the app's single `_job`): a second waits for the first to end,
+/// then runs, as the app runs a request that came in during a job once it is over.
+struct Exclusive(PathBuf);
+
+impl Exclusive {
+    fn take(vectors_dir: &Path, cancel: &CancellationToken) -> Result<Self> {
+        fs::create_dir_all(vectors_dir)
+            .map_err(|e| local(format!("cannot create {}: {e}", vectors_dir.display())))?;
+        let key = set_key(vectors_dir);
+        let (running, freed) = &*RUNNING;
+        let mut sets = running.lock().unwrap_or_else(|e| e.into_inner());
+        while sets.contains(&key) {
+            if cancel.is_cancelled() {
+                return Err(Error::Cancelled);
+            }
+            sets = freed
+                .wait_timeout(sets, Duration::from_millis(100))
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
+        }
+        sets.insert(key.clone());
+        Ok(Self(key))
+    }
+}
+
+impl Drop for Exclusive {
+    fn drop(&mut self) {
+        let (running, freed) = &*RUNNING;
+        running
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.0);
+        freed.notify_all();
     }
 }
 
@@ -830,6 +1072,7 @@ pub fn check_for_updates(
     progress: &Mutex<Progress>,
     cancel: &CancellationToken,
 ) -> Result<UpdateOutcome> {
+    let _exclusive = Exclusive::take(&request.vectors_dir, cancel)?;
     let set =
         |f: &dyn Fn(&mut Progress)| f(&mut progress.lock().unwrap_or_else(|e| e.into_inner()));
     set(&|p| p.phase = UpdatePhase::Index);
@@ -920,7 +1163,8 @@ pub fn check_for_updates(
         (Some(release), Some(info))
             if !repair
                 && installed_is_preferred
-                && info.identity_digest == release.identity_digest =>
+                && info.identity_digest == release.identity_digest
+                && !chain_failed_for(vectors_dir, &release.release_tag) =>
         {
             locator.find_delta_chain(release, info.library_version)?
         }
@@ -946,6 +1190,7 @@ pub fn check_for_updates(
         incoming: &incoming,
         progress,
         cancel,
+        retry_delays: &request.network_retry_delays,
     };
     set(&|p| p.phase = UpdatePhase::Download);
     let (installed, downloaded) = ensure_model(vectors_dir, &profile, &fetcher)?;
@@ -990,8 +1235,18 @@ impl Update {
         let thread = {
             let (progress, cancel) = (progress.clone(), cancel.clone());
             std::thread::spawn(move || {
-                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    check_for_updates(&request, &progress, &cancel)
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| loop {
+                    let result = check_for_updates(&request, &progress, &cancel);
+                    // `_scheduleBusyRetry`: no failure, the check runs again later.
+                    match (&result, request.busy_retry_delay) {
+                        (Err(Error::Busy(reason)), Some(delay)) => {
+                            log::info!("{reason}; checking again in {delay:?}");
+                            *progress.lock().unwrap_or_else(|e| e.into_inner()) =
+                                Progress::default();
+                            wait(delay, &cancel)?;
+                        }
+                        _ => break result,
+                    }
                 }))
                 .unwrap_or_else(|_| Err(upd("internal panic in the updater")));
                 let mut p = progress.lock().unwrap_or_else(|e| e.into_inner());
@@ -1049,9 +1304,11 @@ impl Drop for Update {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use otzaria_semantic_search::errors::{ArtifactError, EmbeddingError};
 
+    /// As the engine's error reaches the updater.
     fn artifact(error: ArtifactError) -> Error {
-        Error::Engine(SemanticSearchError::Artifact(error))
+        SemanticSearchError::Artifact(error).into()
     }
 
     /// `_isBrokenDelta`'s exclusions: the network, a cancel, the disk's free space and a set
@@ -1065,6 +1322,7 @@ mod tests {
         for kept in [
             Error::Cancelled,
             Error::Network("offline".into()),
+            rate_limited(None, "https://api.github.com/x"),
             artifact(ArtifactError::InsufficientSpace {
                 needed: 10,
                 available: 1,
@@ -1081,6 +1339,11 @@ mod tests {
                 field: "delta.quantizer",
                 reason: "another quantizer".into(),
             }),
+            SemanticSearchError::from(EmbeddingError::OnnxRuntimeUnavailable {
+                reason: "none".into(),
+            })
+            .into(),
+            SemanticSearchError::from(EmbeddingError::ModelNotFound { path: "m".into() }).into(),
         ] {
             assert!(is_broken_delta(&broken), "{broken}");
         }
@@ -1106,9 +1369,10 @@ mod tests {
         }
     }
 
-    /// `SemanticDownloadClient`: what a download's status says is the network's.
+    /// `SemanticDownloadClient`: GitHub's rate limit says when it lifts; a timeout or a server
+    /// error is the network's; anything else the file's.
     #[test]
-    fn a_throttle_a_timeout_or_a_server_error_is_the_network_s() {
+    fn a_throttle_a_timeout_or_a_server_error_as_the_app_tells_them() {
         let response = |status, headers: &[(&str, &str)]| HttpResponse {
             status,
             headers: headers
@@ -1117,15 +1381,41 @@ mod tests {
                 .collect(),
             body: Box::new(std::io::empty()),
         };
-        for transient in [
-            response(408, &[]),
-            response(429, &[]),
-            response(500, &[]),
-            response(503, &[]),
-            response(403, &[("Retry-After", "30")]),
-            response(403, &[("X-RateLimit-Remaining", "0")]),
+        let reset = SystemTime::UNIX_EPOCH + Duration::from_secs(1_900_000_000);
+        let before = SystemTime::now();
+        for (limited, at) in [
+            (response(429, &[]), None),
+            (
+                response(
+                    403,
+                    &[
+                        ("X-RateLimit-Remaining", "0"),
+                        ("X-RateLimit-Reset", "1900000000"),
+                    ],
+                ),
+                Some(reset),
+            ),
+            (response(403, &[("X-RateLimit-Remaining", "0")]), None),
         ] {
-            assert!(is_transient(&transient), "{}", transient.status);
+            let error = status_error(&limited, "u");
+            assert!(
+                matches!(&error, Error::RateLimited { reset_at, .. } if *reset_at == at),
+                "{} {error:?}",
+                limited.status
+            );
+        }
+        let after = status_error(&response(403, &[("Retry-After", "30")]), "u");
+        let Error::RateLimited {
+            reset_at: Some(at), ..
+        } = after
+        else {
+            panic!("{after:?}");
+        };
+        assert!(at >= before + Duration::from_secs(30));
+        assert!(at <= SystemTime::now() + Duration::from_secs(30));
+        for transient in [response(408, &[]), response(500, &[]), response(503, &[])] {
+            let error = status_error(&transient, "u");
+            assert!(matches!(error, Error::Network(_)), "{error:?}");
         }
         for refused in [
             response(404, &[]),
@@ -1133,7 +1423,235 @@ mod tests {
             response(403, &[("X-RateLimit-Remaining", "12")]),
             response(410, &[]),
         ] {
-            assert!(!is_transient(&refused), "{}", refused.status);
+            let error = status_error(&refused, "u");
+            assert!(matches!(error, Error::Update(_)), "{error:?}");
         }
+    }
+
+    fn release(kind: &str, from: u32, files: &[(&str, u64)], segment: u64) -> VectorsRelease {
+        VectorsRelease {
+            library_tag: String::new(),
+            release_tag: String::new(),
+            to_library_version: from + 1,
+            kind: kind.into(),
+            from_library_version: from,
+            manifest_json: String::new(),
+            published_manifest_sha256: "f".repeat(64),
+            files: files.iter().map(|&(sha, size)| file(sha, size)).collect(),
+            segment_uncompressed_size: segment,
+            identity_digest: String::new(),
+            model_family_id: String::new(),
+            chunking_identity: None,
+            family: VectorsFamily {
+                release_tag_prefix: String::new(),
+                delta_release_tag_prefix: None,
+            },
+            assets: Vec::new(),
+            notes: None,
+        }
+    }
+
+    fn file(sha: &str, size: u64) -> VectorsFile {
+        VectorsFile {
+            name: sha.into(),
+            download_url: String::new(),
+            size,
+            sha256: sha.repeat(64),
+            asset_id: String::new(),
+        }
+    }
+
+    fn extras(keys: u64, key_extras: u64) -> Option<Extras> {
+        Some(Extras {
+            keys: file("1", keys),
+            key_extras: file("2", key_extras),
+            ivf_rotation: None,
+        })
+    }
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("sem-update-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("incoming")).unwrap();
+        dir
+    }
+
+    /// `_ensureDiskSpace`, and every file the plan writes: a base's key assets beside its
+    /// index, its key extras written out; a delta's key file and key extras built beside the
+    /// ones they patch.
+    #[test]
+    fn the_space_a_plan_needs_counts_its_key_files() {
+        let dir = scratch("space");
+        let incoming = dir.join("incoming");
+        let base = release("base", 0, &[("a", 10)], 100);
+        assert_eq!(
+            space_needed(&dir, &incoming, &[(&base, extras(300, 7))]),
+            10 + 100 + 300 + 7 + 7
+        );
+        // Half the index downloaded already.
+        fs::write(incoming.join(format!("dl-{}.part", "a".repeat(64))), [0; 4]).unwrap();
+        assert_eq!(
+            space_needed(&dir, &incoming, &[(&base, extras(300, 7))]),
+            6 + 100 + 300 + 7 + 7
+        );
+
+        fs::create_dir_all(dir.join("keys")).unwrap();
+        fs::write(crate::resolver::key_file_path(&dir, 30), [0; 50]).unwrap();
+        fs::write(crate::resolver::extras_path(&dir, 30), [0; 5]).unwrap();
+        let first = release("delta", 30, &[("b", 4)], 20);
+        let second = release("delta", 31, &[("c", 6)], 30);
+        assert_eq!(
+            space_needed(
+                &dir,
+                &incoming,
+                &[(&first, extras(3, 2)), (&second, extras(1, 1))]
+            ),
+            (4 + 3 + 2 + 20 + (50 + 3) + (5 + 2)) + (6 + 1 + 1 + 30 + (53 + 1) + (7 + 1))
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_plan_that_does_not_fit_is_insufficient_space() {
+        let dir = scratch("no-space");
+        let base = release("base", 0, &[("a", 10)], 100);
+        set_free_space_for_tests(Some(5));
+        let error = ensure_disk_space(&dir, &dir.join("incoming"), &[&base]).unwrap_err();
+        set_free_space_for_tests(None);
+        assert!(
+            matches!(
+                error,
+                Error::InsufficientSpace {
+                    needed: 110,
+                    available: 5
+                }
+            ),
+            "{error:?}"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// `_removeForeignDownloads`: what no release of the plan downloads goes; the plan's
+    /// downloads, whole or partial, stay.
+    #[test]
+    fn abandoned_downloads_are_removed() {
+        let dir = scratch("foreign");
+        let incoming = dir.join("incoming");
+        let plan = release("base", 0, &[("a", 10)], 100);
+        let names = [
+            format!("dl-{}.part", "a".repeat(64)),
+            format!("dl-{}.ivf", "f".repeat(64)),
+            format!("dl-{}", "9".repeat(64)),
+            format!("dl-{}.part", "8".repeat(64)),
+        ];
+        for name in &names {
+            fs::write(incoming.join(name), b"x").unwrap();
+        }
+        fs::create_dir_all(incoming.join("stale-dir")).unwrap();
+        remove_foreign_downloads(&incoming, &[&plan]);
+        let mut left: Vec<String> = fs::read_dir(&incoming)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        left.sort();
+        assert_eq!(left, [names[0].clone(), names[1].clone()]);
+        remove_foreign_downloads(&incoming, &[]);
+        assert_eq!(fs::read_dir(&incoming).unwrap().count(), 0);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A client whose first `cuts` downloads drop after a few bytes, then serves whole.
+    struct Flaky {
+        body: Vec<u8>,
+        cuts: Mutex<usize>,
+        local: bool,
+        ranges: Mutex<Vec<Option<String>>>,
+    }
+
+    impl HttpClient for Flaky {
+        fn send(&self, request: &HttpRequest) -> std::io::Result<HttpResponse> {
+            let range = request
+                .headers
+                .iter()
+                .find(|(n, _)| n == "Range")
+                .map(|(_, v)| v.clone());
+            self.ranges.lock().unwrap().push(range.clone());
+            let from = range
+                .and_then(|r| r.strip_prefix("bytes=")?.strip_suffix('-')?.parse().ok())
+                .unwrap_or(0usize);
+            let rest = self.body[from..].to_vec();
+            let mut cuts = self.cuts.lock().unwrap();
+            let body: Box<dyn Read + Send> = if *cuts > 0 {
+                *cuts -= 1;
+                Box::new(std::io::Cursor::new(rest[..3].to_vec()).chain(Cut))
+            } else {
+                Box::new(std::io::Cursor::new(rest))
+            };
+            Ok(HttpResponse {
+                status: if from > 0 { 206 } else { 200 },
+                headers: Vec::new(),
+                body,
+            })
+        }
+
+        fn is_local_source(&self) -> bool {
+            self.local
+        }
+    }
+
+    struct Cut;
+
+    impl Read for Cut {
+        fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+            Err(std::io::Error::from(std::io::ErrorKind::ConnectionReset))
+        }
+    }
+
+    /// `_withNetworkRetry`: a download the network cuts off is taken up again from where it
+    /// got to after each wait, then given up as the network's; a local source never.
+    #[test]
+    fn a_cut_download_is_tried_again_from_where_it_stopped() {
+        let dir = scratch("retry");
+        let part = dir.join("incoming").join("x.part");
+        let delays = [Duration::from_millis(1); 3];
+        let flaky = |cuts, local| Flaky {
+            body: (0u8..32).collect(),
+            cuts: Mutex::new(cuts),
+            local,
+            ranges: Mutex::default(),
+        };
+        let never = CancellationToken::new();
+
+        let client = flaky(2, false);
+        let mut got = 0;
+        fetch_with_retries(&client, "u", &part, &mut |n| got += n, &never, &delays).unwrap();
+        assert_eq!(fs::read(&part).unwrap(), (0u8..32).collect::<Vec<_>>());
+        assert_eq!(got, 32);
+        assert_eq!(
+            *client.ranges.lock().unwrap(),
+            [None, Some("bytes=3-".into()), Some("bytes=6-".into())]
+        );
+
+        fs::remove_file(&part).unwrap();
+        let client = flaky(4, false);
+        let error =
+            fetch_with_retries(&client, "u", &part, &mut |_| {}, &never, &delays).unwrap_err();
+        assert!(matches!(error, Error::Network(_)), "{error:?}");
+        assert_eq!(client.ranges.lock().unwrap().len(), 4);
+
+        fs::remove_file(&part).unwrap();
+        let client = flaky(1, true);
+        let error =
+            fetch_with_retries(&client, "u", &part, &mut |_| {}, &never, &delays).unwrap_err();
+        assert!(matches!(error, Error::Network(_)), "{error:?}");
+        assert_eq!(client.ranges.lock().unwrap().len(), 1);
+
+        let cancelled = CancellationToken::new();
+        cancelled.cancel();
+        assert!(matches!(
+            wait(Duration::from_secs(60), &cancelled),
+            Err(Error::Cancelled)
+        ));
+        let _ = fs::remove_dir_all(&dir);
     }
 }

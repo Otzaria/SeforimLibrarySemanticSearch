@@ -302,7 +302,7 @@ fn installed_model(vectors_dir: &Path) -> Result<model::Installed> {
         true => "none".to_string(),
         false => packages.join(", "),
     };
-    Err(Error::Invalid(format!(
+    Err(Error::ModelMissing(format!(
         "the vectors at {} need a model of family {} ({}), and the installed models are {}; \
          check for updates to download it",
         vectors_dir.display(),
@@ -762,7 +762,11 @@ impl Engine {
     }
 
     /// Merges the set when the policy asks, then reloads.
-    pub fn compact(&self, policy: &CompactPolicy) -> Result<CompactResult> {
+    pub fn compact(
+        &self,
+        policy: &CompactPolicy,
+        cancel: &CancellationToken,
+    ) -> Result<CompactResult> {
         let default = CompactionPolicy::default();
         let policy = CompactionPolicy {
             max_delta_ratio: policy.max_delta_ratio.unwrap_or(default.max_delta_ratio),
@@ -778,7 +782,7 @@ impl Engine {
             &self.vectors_dir,
             &policy,
             self.directories.as_ref(),
-            &CancellationToken::new(),
+            cancel,
         )?;
         let reload = self.reload()?;
         Ok(CompactResult {
@@ -795,8 +799,8 @@ impl Engine {
     }
 
     /// Reads every block of the set against its checksums (the whole set).
-    pub fn verify(&self) -> Result<VerifyResult> {
-        let report = keyed_set::scrub(&self.vectors_dir, &CancellationToken::new())?;
+    pub fn verify(&self, cancel: &CancellationToken) -> Result<VerifyResult> {
+        let report = keyed_set::scrub(&self.vectors_dir, cancel)?;
         Ok(VerifyResult {
             generation: report.generation,
             segments: report.segments,
@@ -807,16 +811,12 @@ impl Engine {
     }
 
     /// Frees the fallback generation's disk, only while the open one is still current.
-    pub fn retire_previous(&self) -> Result<RetireResult> {
+    pub fn retire_previous(&self, cancel: &CancellationToken) -> Result<RetireResult> {
         let opened = self
             .coordinator
             .opened_vector_generation()
             .ok_or_else(|| Error::NotFound("no vector set is open".into()))?;
-        let report = keyed_set::retire_previous(
-            &self.vectors_dir,
-            Some(&opened),
-            &CancellationToken::new(),
-        )?;
+        let report = keyed_set::retire_previous(&self.vectors_dir, Some(&opened), cancel)?;
         Ok(RetireResult {
             generation: report.generation,
             retired: report.retired,
@@ -838,6 +838,7 @@ pub(crate) struct InstallFiles<'a> {
     pub published_sha256: Option<String>,
     pub ivf_index: &'a Path,
     pub ivf_rotation: Option<&'a Path>,
+    pub cancel: &'a CancellationToken,
 }
 
 /// Installs one release through the engine's install path, giving the library version it
@@ -870,7 +871,7 @@ pub(crate) fn install(files: &InstallFiles<'_>) -> Result<u32> {
             rotation: files.ivf_rotation,
         },
         &expect,
-        &CancellationToken::new(),
+        files.cancel,
     )?;
     Ok(report.library_version)
 }

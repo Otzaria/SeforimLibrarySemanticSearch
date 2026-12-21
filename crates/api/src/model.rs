@@ -124,12 +124,17 @@ pub(crate) fn precisions(vectors_dir: &Path, family: &ModelIdentity) -> Vec<Stri
 /// stay (`_missingModelFiles`).
 pub(crate) fn staging(vectors_dir: &Path, checksum: &str) -> Result<PathBuf> {
     let dir = models_dir(vectors_dir).join(format!("{STAGING}{checksum}"));
-    fs::create_dir_all(&dir).map_err(|e| upd(format!("cannot create {}: {e}", dir.display())))?;
+    fs::create_dir_all(&dir).map_err(|e| local(format!("cannot create {}: {e}", dir.display())))?;
     Ok(dir)
 }
 
 fn upd(e: impl std::fmt::Display) -> Error {
     Error::Update(e.to_string())
+}
+
+/// The disk's error, not the download's.
+fn local(e: impl std::fmt::Display) -> Error {
+    Error::Io(e.to_string())
 }
 
 /// Checks the files in `staging` as the package `package` (its graph `graph`) of the family
@@ -195,14 +200,14 @@ pub(crate) fn install(
         license: license.to_vec(),
     };
     let bytes = serde_json::to_vec_pretty(&record).map_err(upd)?;
-    fs::write(staging.join(RECORD), bytes).map_err(upd)?;
+    fs::write(staging.join(RECORD), bytes).map_err(local)?;
     let dir = models_dir(vectors_dir).join(&package.checksum);
     if dir.join(RECORD).exists() {
         let _ = fs::remove_dir_all(staging);
     } else {
         let _ = fs::remove_dir_all(&dir);
         fs::rename(staging, &dir)
-            .map_err(|e| upd(format!("cannot move the model into {}: {e}", dir.display())))?;
+            .map_err(|e| local(format!("cannot move the model into {}: {e}", dir.display())))?;
     }
     Ok(Installed { dir, record })
 }
@@ -236,6 +241,20 @@ pub(crate) fn license_texts(dir: &Path, names: &[String]) -> Vec<LicenseText> {
 
 #[cfg(test)]
 mod tests {
+    use crate::Error;
+
+    /// A disk that refuses the model's folder is the disk's error, not the download's.
+    #[test]
+    fn the_disk_refusing_the_model_is_an_io_error() {
+        let dir = std::env::temp_dir().join(format!("sem-model-disk-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(super::models_dir(&dir), b"a file where the folder goes").unwrap();
+        let error = super::staging(&dir, "abc").unwrap_err();
+        assert!(matches!(error, Error::Io(_)), "{error:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn names_that_climb_are_refused() {
         for name in [

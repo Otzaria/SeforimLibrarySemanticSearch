@@ -5,7 +5,7 @@
 
 use crate::error::{Error, Result};
 use std::io::Read;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Method {
@@ -49,9 +49,44 @@ pub struct HttpResponse {
 
 impl HttpResponse {
     pub fn has_header(&self, name: &str) -> bool {
+        self.header(name).is_some()
+    }
+
+    pub(crate) fn header(&self, name: &str) -> Option<&str> {
         self.headers
             .iter()
-            .any(|(n, _)| n.eq_ignore_ascii_case(name))
+            .find(|(n, _)| n.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.as_str())
+    }
+
+    /// `GithubRateLimitAwareClient.rateLimitExceptionFor`: `Some` when GitHub refused for its
+    /// rate limit, with when it lifts if the server said.
+    pub(crate) fn rate_limit(&self, now: SystemTime) -> Option<Option<SystemTime>> {
+        if !matches!(self.status, 403 | 429) {
+            return None;
+        }
+        if let Some(seconds) = self
+            .header("retry-after")
+            .and_then(|v| v.parse::<u64>().ok())
+        {
+            return Some(Some(now + Duration::from_secs(seconds)));
+        }
+        if self.header("x-ratelimit-remaining") != Some("0") {
+            return None;
+        }
+        Some(
+            self.header("x-ratelimit-reset")
+                .and_then(|v| v.parse::<u64>().ok())
+                .map(|epoch| SystemTime::UNIX_EPOCH + Duration::from_secs(epoch)),
+        )
+    }
+}
+
+/// A rate limit, as the host's error.
+pub(crate) fn rate_limited(reset_at: Option<SystemTime>, url: &str) -> Error {
+    Error::RateLimited {
+        reset_at,
+        detail: format!("GitHub's rate limit refused {url}"),
     }
 }
 

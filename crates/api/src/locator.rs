@@ -36,6 +36,11 @@ pub enum Failure {
     Format(String),
     /// The network or GitHub failed; worth retrying, never replaced by a base.
     Network(String),
+    /// GitHub's rate limit (`GithubRateLimitException`), lifting at `reset_at` when it said.
+    RateLimited {
+        reset_at: Option<std::time::SystemTime>,
+        url: String,
+    },
 }
 
 impl std::fmt::Display for Failure {
@@ -48,6 +53,7 @@ impl std::fmt::Display for Failure {
             Self::ArtifactIncompatible(d) => ("incompatible artifact", d),
             Self::Format(d) => ("format", d),
             Self::Network(d) => ("network", d),
+            Self::RateLimited { url, .. } => ("GitHub's rate limit", url),
         };
         write!(f, "{kind}: {detail}")
     }
@@ -57,12 +63,24 @@ impl From<Failure> for crate::Error {
     fn from(failure: Failure) -> Self {
         match failure {
             Failure::Network(detail) => Self::Network(detail),
+            Failure::RateLimited { reset_at, url } => crate::http::rate_limited(reset_at, &url),
             other => Self::Update(other.to_string()),
         }
     }
 }
 
 type Found<T> = Result<T, Failure>;
+
+/// Every request goes through the app's `GithubRateLimitAwareClient`.
+fn throttled(response: &crate::http::HttpResponse, url: &str) -> Found<()> {
+    match response.rate_limit(std::time::SystemTime::now()) {
+        Some(reset_at) => Err(Failure::RateLimited {
+            reset_at,
+            url: url.to_string(),
+        }),
+        None => Ok(()),
+    }
+}
 
 fn malformed(detail: impl Into<String>) -> Failure {
     Failure::ReleaseMalformed(detail.into())
@@ -345,7 +363,7 @@ impl Locator {
             return Ok(None);
         }
         match self.delta_chain(prefix, target, installed_version) {
-            Err(Failure::Network(detail)) => Err(Failure::Network(detail)),
+            Err(failure @ (Failure::Network(_) | Failure::RateLimited { .. })) => Err(failure),
             Err(Failure::ArtifactIncompatible(detail)) => {
                 Err(Failure::ArtifactIncompatible(detail))
             }
@@ -544,6 +562,7 @@ impl Locator {
             .client
             .send(&request)
             .map_err(|e| Failure::Network(format!("GET {url}: {e}")))?;
+        throttled(&response, url)?;
         if response.status == 404 {
             return Ok(None);
         }
@@ -567,6 +586,7 @@ impl Locator {
             .client
             .send(&request)
             .map_err(|e| Failure::Network(format!("GET {url}: {e}")))?;
+        throttled(&response, url)?;
         if !(200..300).contains(&response.status) {
             return Err(Failure::Network(format!(
                 "manifest download returned {} for {url}",

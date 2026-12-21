@@ -192,7 +192,13 @@ and the IVF layout it reads ids from.
 - **Download** into the set's `incoming/` directory over HTTPS only, resumable (HTTP ranges),
   each file checked against its SHA-256, then the install path and the usual generation flip,
   so a crash or a lost connection leaves the old data in use. Progress is reported; the app may
-  cancel. Every request goes through one client the host may replace: a mirror answers the same
+  cancel, the install included. As the app: a download the network cuts off is resumed after
+  2, 5 and 15 s; whatever in `incoming/` the plan does not download is removed before it
+  starts, and all of it once it is installed; the plan's downloads, index, key files and key
+  extras must fit on the disk first; one check runs on a set at a time, a second waiting for
+  it; a set another install holds is checked again 2 minutes later; a chain of deltas that
+  failed is not tried again by the process. GitHub's rate limit reaches the host with when it
+  lifts. Every request goes through one client the host may replace: a mirror answers the same
   URLs from somewhere else. No `file://` source is trusted.
 - **The model comes from the catalogue.** The profile's files are downloaded from its
   `baseUrl` and installed before the vectors into `<set>/models/<package checksum>/`: assembled
@@ -295,7 +301,7 @@ pauses or filters results. `Engine::search` takes a query, paging and optional `
 and returns `(book.id, lineIndex, window, score)`; `Engine::similar` does the same from a line's
 stored vector, so no text crosses. The host reads the text it shows and merges with its lexical
 results through `(book.id, lineIndex)` (R8). `search`, `similar`, `nearest`, `embed` and
-`highlights` take a cancel handle. Also `nearest` (the lines nearest up to 64 points, texts or
+`highlights`, `compact`, `verify` and `retire_previous` take a cancel handle. Also `nearest` (the lines nearest up to 64 points, texts or
 vectors, pooled or per point), `coverage`, `covered_books` and `covered_books_stamp` (ported from
 the engine the app uses today), `highlights` (below), `embed`, `query_tokens`, `info`,
 `vectors_info`, `reload`, `compact`, `verify` and `retire_previous`.

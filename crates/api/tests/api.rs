@@ -272,19 +272,27 @@ mod with_fixture {
             .unwrap();
         assert_eq!((added.hits[0].book_id, added.hits[0].line_index), (2, 2));
 
-        assert!(!engine.verify().unwrap().superseded);
+        assert!(!engine.verify(&never()).unwrap().superseded);
         // A role-capped identity with no FP32 package keeps no PREVIOUS to fall back to.
-        assert!(!engine.retire_previous().unwrap().retired);
+        assert!(!engine.retire_previous(&never()).unwrap().retired);
 
         let compacted = engine
-            .compact(&CompactPolicy {
-                force: Some(true),
-                ..Default::default()
-            })
+            .compact(
+                &CompactPolicy {
+                    force: Some(true),
+                    ..Default::default()
+                },
+                &never(),
+            )
             .unwrap();
         assert!(compacted.compacted && compacted.reloaded);
         assert_eq!(engine.info().unwrap().generation, compacted.generation);
-        assert!(!engine.compact(&CompactPolicy::default()).unwrap().compacted);
+        assert!(
+            !engine
+                .compact(&CompactPolicy::default(), &never())
+                .unwrap()
+                .compacted
+        );
     }
 
     /// The host's library version has no vectors yet: nothing is installed, and the outcome
@@ -882,10 +890,13 @@ mod with_fixture {
 
         // A compaction (a new generation of v31) keeps resolving through v31's key file.
         let compacted = engine
-            .compact(&CompactPolicy {
-                force: Some(true),
-                ..Default::default()
-            })
+            .compact(
+                &CompactPolicy {
+                    force: Some(true),
+                    ..Default::default()
+                },
+                &never(),
+            )
             .unwrap();
         assert!(compacted.compacted && compacted.reloaded);
         let added = engine
@@ -947,5 +958,269 @@ mod with_fixture {
                 .unwrap();
             assert_eq!((added.hits[0].book_id, added.hits[0].line_index), (2, 2));
         }
+    }
+
+    /// The engine's maintenance stops at the caller's cancel, as the app's
+    /// `compactVectors`, `verifyVectors` and `retirePreviousGeneration` do, and changes
+    /// nothing.
+    #[test]
+    fn maintenance_stops_when_cancelled() {
+        let (_scratch, _fixture, _vectors, engine) = installed("maintenance-cancel");
+        let cancelled = CancellationToken::new();
+        cancelled.cancel();
+        let generation = engine.info().unwrap().generation;
+        let forced = CompactPolicy {
+            force: Some(true),
+            ..Default::default()
+        };
+        for error in [
+            engine.compact(&forced, &cancelled).err(),
+            engine.verify(&cancelled).err(),
+            engine.retire_previous(&cancelled).err(),
+        ] {
+            assert!(matches!(error, Some(Error::Cancelled)), "{error:?}");
+        }
+        assert_eq!(engine.info().unwrap().generation, generation);
+    }
+
+    /// Without the model its vectors need, opening says so in its own variant, for the host
+    /// to offer the download.
+    #[test]
+    fn no_installed_model_is_model_missing() {
+        let (_scratch, _fixture, vectors, engine) = installed("no-model");
+        drop(engine);
+        std::fs::remove_dir_all(vectors.join("models")).unwrap();
+        let error = open(&vectors).err().unwrap();
+        assert!(
+            matches!(&error, Error::ModelMissing(m) if m.contains("need a model")),
+            "{error}"
+        );
+    }
+
+    /// `_removeForeignDownloads`: downloads abandoned in `incoming/` (another release's, a
+    /// check cut short) are removed when a release installs.
+    #[test]
+    fn abandoned_downloads_go_when_a_release_installs() {
+        let scratch = Scratch::new("abandoned");
+        let fixture = fixture::write(&scratch.0.join("fixture"));
+        let vectors = scratch.0.join("vectors");
+        let incoming = vectors.join("incoming");
+        std::fs::create_dir_all(&incoming).unwrap();
+        for name in [format!("dl-{}.part", "0".repeat(64)), "dl-x.ivf".into()] {
+            std::fs::write(incoming.join(name), vec![0u8; 1 << 16]).unwrap();
+        }
+        run(&request(&vectors, &fixture, 30)).unwrap();
+        assert_eq!(std::fs::read_dir(&incoming).unwrap().count(), 0);
+    }
+
+    /// Sends through `inner`, holding the first file download until `release`; records which
+    /// thread sent what.
+    struct Gate {
+        inner: std::sync::Arc<dyn HttpClient>,
+        held: Mutex<Option<bool>>,
+        changed: std::sync::Condvar,
+        senders: Mutex<Vec<std::thread::ThreadId>>,
+    }
+
+    impl Gate {
+        fn wait_until(&self, state: Option<bool>) {
+            let mut held = self.held.lock().unwrap();
+            while *held != state {
+                held = self.changed.wait(held).unwrap();
+            }
+        }
+
+        fn release(&self) {
+            *self.held.lock().unwrap() = Some(false);
+            self.changed.notify_all();
+        }
+    }
+
+    impl HttpClient for Gate {
+        fn send(&self, request: &HttpRequest) -> std::io::Result<HttpResponse> {
+            self.senders
+                .lock()
+                .unwrap()
+                .push(std::thread::current().id());
+            if request.url.contains("/releases/download/")
+                && !request.url.ends_with(".manifest.json")
+            {
+                let mut held = self.held.lock().unwrap();
+                if held.is_none() {
+                    *held = Some(true);
+                    self.changed.notify_all();
+                    while *held == Some(true) {
+                        held = self.changed.wait(held).unwrap();
+                    }
+                }
+            }
+            self.inner.send(request)
+        }
+    }
+
+    /// One check at a time on a set, as the app runs one job: a second waits for the first,
+    /// sending nothing meanwhile, and then finds the set up to date.
+    #[test]
+    fn two_checks_of_one_set_run_one_after_the_other() {
+        let scratch = Scratch::new("serial");
+        let fixture = fixture::write(&scratch.0.join("fixture"));
+        let vectors = scratch.0.join("vectors");
+        let gate = std::sync::Arc::new(Gate {
+            inner: fixture.github.client(),
+            held: Mutex::new(None),
+            changed: Default::default(),
+            senders: Mutex::default(),
+        });
+        let request = UpdateRequest {
+            client: Some(gate.clone()),
+            ..request(&vectors, &fixture, 30)
+        };
+        let first = std::thread::spawn({
+            let request = request.clone();
+            move || run(&request)
+        });
+        gate.wait_until(Some(true));
+        let second = std::thread::spawn({
+            let request = request.clone();
+            move || run(&request)
+        });
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let senders = gate.senders.lock().unwrap().clone();
+        assert!(
+            senders.iter().all(|t| *t == senders[0]),
+            "the second check sent while the first ran"
+        );
+        gate.release();
+        assert!(first.join().unwrap().unwrap().updated);
+        assert!(!second.join().unwrap().unwrap().updated);
+    }
+
+    /// Answers GitHub's API with its rate limit, everything else through `inner`.
+    struct Throttled(std::sync::Arc<dyn HttpClient>);
+
+    impl HttpClient for Throttled {
+        fn send(&self, request: &HttpRequest) -> std::io::Result<HttpResponse> {
+            if !request.url.starts_with("https://api.github.com/") {
+                return self.0.send(request);
+            }
+            Ok(HttpResponse {
+                status: 403,
+                headers: vec![
+                    ("X-RateLimit-Remaining".into(), "0".into()),
+                    ("X-RateLimit-Reset".into(), "1900000000".into()),
+                ],
+                body: Box::new(std::io::empty()),
+            })
+        }
+    }
+
+    /// GitHub's rate limit reaches the host with when it lifts, for "in N minutes".
+    #[test]
+    fn a_rate_limit_says_when_it_lifts() {
+        let scratch = Scratch::new("rate-limit");
+        let fixture = fixture::write(&scratch.0.join("fixture"));
+        let vectors = scratch.0.join("vectors");
+        let request = UpdateRequest {
+            client: Some(std::sync::Arc::new(Throttled(fixture.github.client()))),
+            ..request(&vectors, &fixture, 30)
+        };
+        let error = run(&request).unwrap_err();
+        let reset = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_900_000_000);
+        assert!(
+            matches!(&error, Error::RateLimited { reset_at, .. } if *reset_at == Some(reset)),
+            "{error:?}"
+        );
+        let now = reset - std::time::Duration::from_secs(90);
+        assert_eq!(error.minutes_until_reset(now), Some(2));
+    }
+
+    /// `_deltaChainFailedFor`: once a chain gave way to its base, later checks take the base
+    /// straight away, even when that base failed too.
+    #[test]
+    fn a_chain_that_failed_is_not_tried_again() {
+        let (_scratch, fixture, vectors, _engine) = installed("failed-chain");
+        fixture.publish_base(31);
+        let base_keys = std::fs::read(fixture.out.join("keys-v31.olk")).unwrap();
+        fixture.publish_delta(30, 31);
+        let delta_tag = fixture::delta_tag(31);
+        let kdelta = std::fs::read(fixture.out.join("keys-v31.kdelta")).unwrap();
+        let mut damaged = kdelta.clone();
+        damaged[0] ^= 1;
+        fixture
+            .github
+            .corrupt_asset(&delta_tag, line_keys::DELTA_FILE_NAME, damaged);
+        let base_tag = fixture::release_tag(31);
+        fixture.github.corrupt_asset(
+            &base_tag,
+            line_keys::FILE_NAME,
+            b"not the key file".to_vec(),
+        );
+        let error = run(&request(&vectors, &fixture, 31)).unwrap_err();
+        assert!(
+            matches!(&error, Error::Update(m) if m.contains("SHA-256")),
+            "{error}"
+        );
+
+        fixture
+            .github
+            .corrupt_asset(&base_tag, line_keys::FILE_NAME, base_keys);
+        fixture.github.clear_log();
+        let outcome = run(&request(&vectors, &fixture, 31)).unwrap();
+        assert_eq!(outcome.packages[0].release_tag, base_tag);
+        let delta = format!("/releases/download/{delta_tag}/");
+        let fetched: Vec<String> = fixture
+            .github
+            .log()
+            .into_iter()
+            .filter(|l| l.contains(&delta))
+            .collect();
+        assert!(fetched.is_empty(), "{fetched:?}");
+    }
+
+    /// `_scheduleBusyRetry`: a set another install holds is no failure; the check runs again
+    /// after the delay and installs once the set is free.
+    #[test]
+    fn a_busy_set_is_checked_again_later() {
+        let (_scratch, fixture, vectors, _engine) = installed("busy-retry");
+        fixture.publish_base(31);
+        fixture.publish_delta(30, 31);
+        let lock = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(vectors.join(".lock"))
+            .unwrap();
+        lock.try_lock().unwrap();
+        fixture.github.clear_log();
+        let update = Engine::check_for_updates(UpdateRequest {
+            busy_retry_delay: Some(std::time::Duration::from_millis(200)),
+            ..request(&vectors, &fixture, 31)
+        });
+        let index = format!("/releases/download/{}/", fixture::delta_tag(31));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while !fixture
+            .github
+            .log()
+            .iter()
+            .any(|l| l.contains(&index) && !l.ends_with(".manifest.json"))
+        {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the delta was never fetched"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        assert_eq!(update.progress().state, UpdateState::Running);
+        lock.unlock().unwrap();
+        let outcome = update.wait().unwrap();
+        assert_eq!(outcome.packages[0].release_tag, fixture::delta_tag(31));
+        let catalogue_reads = fixture
+            .github
+            .log()
+            .iter()
+            .filter(|l| l.contains("catalog.test/"))
+            .count();
+        assert!(catalogue_reads >= 2, "{catalogue_reads}");
     }
 }
