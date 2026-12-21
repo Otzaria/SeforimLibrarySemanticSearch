@@ -15,6 +15,10 @@
 //! key-delta delta <old> <new> <out>              the key delta from old to new
 //! key-delta apply <old> <delta> <out>            the device's side: old + delta -> new
 //! key-delta verify <file>
+//! key-delta simulate-device <new set> <release dir>...
+//!                                                install releases (release.json and
+//!                                                segment.oxv each), oldest first, into a
+//!                                                new segment set: what a device holds
 //! key-delta extras --set <segment set> --version <n> --out <file>
 //!                                                the key extras of the server's set: alias
 //!                                                pairs and book hashes
@@ -226,6 +230,23 @@ fn run(args: &[String]) -> Result<()> {
                 let size = std::fs::metadata(&out).map_err(|e| e.to_string())?.len();
                 println!("{}: {size} bytes", out.display());
             }
+        }
+        "simulate-device" => {
+            let dir = arg(1)?;
+            let chain: Vec<&Path> = args[2..].iter().map(Path::new).collect();
+            if chain.is_empty() {
+                return Err("at least one release directory is required".to_string());
+            }
+            let set = otzaria_semantic_search::distribution::gates::simulate_device(
+                Path::new(dir),
+                &chain,
+            )
+            .map_err(|e| e.to_string())?;
+            println!(
+                "{dir}: {} segment(s) from {} release(s)",
+                set.segments().len(),
+                chain.len()
+            );
         }
         "extras" => {
             let need = |n: &str| flag(args, n).ok_or_else(|| format!("{n} is required"));

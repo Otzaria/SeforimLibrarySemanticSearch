@@ -406,7 +406,8 @@ G2–G4 and G6 need the release index and belong to the plugin's validator. The 
 gives it these pieces in `distribution::gates`:
 
 * `simulate_device(dir, chain)` installs releases, oldest first, into a new set and
-  opens it with the runtime reader.
+  opens it with the runtime reader; `key-delta simulate-device <dir> <release dir>…` keeps
+  that set, for `key-delta extras --set <dir>`.
 * `coverage(set, plan)` counts the plan's records whose (book, key) a scan reaches (G3).
 * `book_records(set, book, out)` lists a book's reachable records with their hints, for
   resolving (G4).
