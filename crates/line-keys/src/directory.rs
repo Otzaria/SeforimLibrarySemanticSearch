@@ -23,7 +23,7 @@ use crate::book_id;
 use crate::extras::Extras;
 use crate::file::{bad, Error, KeyFile};
 use memmap2::Mmap;
-use otzaria_semantic_search::semantic::ivf::layout::IvfLayout;
+use otzaria_semantic_search::semantic::ivf::layout::{IvfLayout, Run};
 use otzaria_semantic_search::semantic::keyed_set::{Admitted, KeyCatalog};
 use otzaria_semantic_search::semantic::oxv::occurrence::ALIAS_WINDOW;
 use otzaria_semantic_search::semantic::resolve::BookSet;
@@ -43,7 +43,10 @@ pub const NONE: u32 = u32::MAX;
 pub const ALIAS: u32 = 1 << 31;
 /// Memory a build holds for one pass's keys, by default.
 pub const DEFAULT_BUDGET: usize = 32 << 20;
+/// Filters kept for reuse, least recently used dropped first.
 const ADMITTED_CACHE: usize = 8;
+/// Bytes those may hold beyond the newest, which is kept whatever its size.
+const ADMITTED_BUDGET: usize = 64 << 20;
 /// Positions whose first windows are worked out at once, for a compaction or a retrain that
 /// asks in position order.
 const ORDINAL_CHUNK: u32 = 1 << 20;
@@ -463,7 +466,9 @@ pub struct KeyDirectory {
     at: [usize; 6],
     /// The first windows of one chunk of positions: its first position, and theirs.
     ordinals: Mutex<(u32, Vec<u32>)>,
+    /// Recent filters, least recently used first.
     admitted: Mutex<Vec<(Vec<u32>, Arc<Admitted>)>>,
+    admitted_budget: usize,
 }
 
 impl std::fmt::Debug for KeyDirectory {
@@ -474,6 +479,12 @@ impl std::fmt::Debug for KeyDirectory {
             .field("aliases", &self.aliases)
             .finish_non_exhaustive()
     }
+}
+
+/// What a cached filter may hold: its books, each position's code and role, and at most
+/// one run per position, which a search derives into it.
+fn weight(books: &[u32], admitted: &Admitted) -> usize {
+    4 * books.len() + admitted.positions().len() * (4 + 1 + std::mem::size_of::<(Run, u32)>())
 }
 
 fn word(b: &[u8], at: usize) -> u64 {
@@ -583,6 +594,7 @@ impl KeyDirectory {
             at: at[..6].try_into().expect("6 offsets"),
             ordinals: Mutex::new((0, Vec::new())),
             admitted: Mutex::default(),
+            admitted_budget: ADMITTED_BUDGET,
         };
         if directory.buckets()[1 << BUCKET_BITS] as usize != windows {
             return Err(bad("the key directory's buckets do not count its entries"));
@@ -742,9 +754,10 @@ impl KeyDirectory {
 
     fn admitted_of(&self, books: Vec<u32>) -> Arc<Admitted> {
         {
-            let cache = self.admitted.lock().unwrap_or_else(PoisonError::into_inner);
-            if let Some((_, admitted)) = cache.iter().find(|(b, _)| *b == books) {
-                return Arc::clone(admitted);
+            let mut cache = self.admitted.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(at) = cache.iter().position(|(b, _)| *b == books) {
+                cache[at..].rotate_left(1);
+                return Arc::clone(&cache[cache.len() - 1].1);
             }
         }
         let codes = self.codes();
@@ -801,10 +814,13 @@ impl KeyDirectory {
         };
         let admitted = Arc::new(admitted);
         let mut cache = self.admitted.lock().unwrap_or_else(PoisonError::into_inner);
-        if cache.len() == ADMITTED_CACHE {
-            cache.remove(0);
-        }
+        cache.retain(|(b, _)| *b != books);
         cache.push((books, Arc::clone(&admitted)));
+        let mut held: usize = cache.iter().map(|(b, a)| weight(b, a)).sum();
+        while cache.len() > ADMITTED_CACHE || cache.len() > 1 && held > self.admitted_budget {
+            let (b, a) = cache.remove(0);
+            held -= weight(&b, &a);
+        }
         admitted
     }
 }
@@ -854,5 +870,107 @@ impl KeyCatalog for KeyDirectory {
 
     fn books(&self) -> u32 {
         self.keys.books().len() as u32
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::KeyFileWriter;
+    use otzaria_semantic_search::semantic::ivf::fixture::Quantizer;
+
+    /// Books 1..=6, book `b` of `100 * b` one-window lines, and the directory over them.
+    fn fixture(dir: &Path) -> KeyDirectory {
+        let path = dir.join("keys.olk");
+        let mut writer = KeyFileWriter::create(&path, 1).unwrap();
+        let mut ids = Vec::new();
+        for book in 1..=6u64 {
+            let keys: Vec<u64> = (0..100 * book).map(|i| book << 32 | i).collect();
+            let n = keys.len();
+            writer
+                .add_book(book as i64, 1, &vec![1; n], &keys, &vec![0; n])
+                .unwrap();
+            ids.extend(keys);
+        }
+        writer.finish().unwrap();
+        let items: Vec<(i64, Vec<f32>)> = ids
+            .iter()
+            .map(|&id| {
+                let x = (id % 89) as f32 / 89.0;
+                (id as i64, vec![x, 1.0 - x])
+            })
+            .collect();
+        let vectors: Vec<Vec<f32>> = items.iter().map(|(_, v)| v.clone()).collect();
+        let index = dir.join("base.ivf.faiss");
+        Quantizer::fit(&vectors, 4).write(&items, &index).unwrap();
+        let layout = IvfLayout::open(&index).unwrap();
+        let id = format!("{:032x}", 1);
+        let sources = [Source {
+            id: &id,
+            layout: &layout,
+        }];
+        let keys = Arc::new(KeyFile::open(&path).unwrap());
+        let extras = Extras::new(1, Vec::new(), Vec::new());
+        KeyDirectory::open_or_build(&dir.join("keys.okd"), keys, &extras, &sources).unwrap()
+    }
+
+    fn books(ids: &[u32]) -> BookSet {
+        ids.iter().map(|id| format!("id:{id}")).collect()
+    }
+
+    fn cached(d: &KeyDirectory) -> Vec<Vec<u32>> {
+        d.admitted
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(b, _)| b.clone())
+            .collect()
+    }
+
+    #[test]
+    fn the_filter_cache_keeps_to_its_budget_and_its_answers_stay_the_same() {
+        let dir = std::env::temp_dir().join(format!("line-keys-cache-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut d = fixture(&dir);
+        let filters: Vec<BookSet> = (1..=6).map(|b| books(&[b])).collect();
+        let fresh: Vec<(Vec<u32>, Vec<u8>)> = filters
+            .iter()
+            .map(|f| {
+                let a = d.admit(f);
+                (a.positions().to_vec(), a.roles().to_vec())
+            })
+            .collect();
+        assert_eq!(cached(&d).len(), 6);
+
+        // Room for books 1 and 2, not for 3 and 6.
+        let weights: Vec<usize> = (0..6)
+            .map(|b| weight(&[b], &d.admit(&filters[b as usize])))
+            .collect();
+        d.admitted_budget = weights[0] + weights[1];
+        d.admitted.lock().unwrap().clear();
+        d.admit(&filters[0]);
+        d.admit(&filters[1]);
+        assert_eq!(cached(&d), [vec![0], vec![1]]);
+        d.admit(&filters[0]);
+        assert_eq!(cached(&d), [vec![1], vec![0]], "a hit is the most recent");
+        d.admit(&filters[5]);
+        assert_eq!(cached(&d), [vec![5]], "the newest stays, whatever its size");
+        d.admit(&filters[2]);
+        assert_eq!(cached(&d), [vec![2]], "book 3 and book 6 exceed the budget");
+
+        for (b, (positions, roles)) in fresh.iter().enumerate().rev() {
+            let a = d.admit(&filters[b]);
+            assert_eq!((a.positions(), a.roles()), (&positions[..], &roles[..]));
+            let held: usize = d
+                .admitted
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|(b, a)| weight(b, a))
+                .sum();
+            assert!(held <= d.admitted_budget.max(weights[b]));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
