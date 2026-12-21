@@ -220,18 +220,6 @@ pub struct QueryTokens {
     pub overhead_tokens: u32,
 }
 
-/// What an install did (inside [`crate::update`]).
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct InstallReport {
-    pub kind: String,
-    pub library_version: u32,
-    pub generation: u64,
-    pub segments: u32,
-    pub slots_added: u64,
-    pub already_applied: bool,
-    pub needs_compaction: bool,
-}
-
 /// An installed vector set, open for search. Every method takes `&self`, so one engine
 /// serves many threads.
 pub struct Engine {
@@ -850,8 +838,9 @@ pub(crate) struct InstallFiles<'a> {
     pub ivf_rotation: Option<&'a Path>,
 }
 
-/// Installs one release through the engine's install path; what the updater runs.
-pub(crate) fn install(files: &InstallFiles<'_>) -> Result<InstallReport> {
+/// Installs one release through the engine's install path, giving the library version it
+/// reaches; what the updater runs.
+pub(crate) fn install(files: &InstallFiles<'_>) -> Result<u32> {
     let manifest_json = std::fs::read_to_string(files.manifest)
         .map_err(|e| Error::Update(format!("cannot read {}: {e}", files.manifest.display())))?;
     let manifest: ReleaseManifest = serde_json::from_str(&manifest_json).map_err(|e| {
@@ -881,16 +870,5 @@ pub(crate) fn install(files: &InstallFiles<'_>) -> Result<InstallReport> {
         &expect,
         &CancellationToken::new(),
     )?;
-    Ok(InstallReport {
-        kind: serde_json::to_value(report.kind)
-            .ok()
-            .and_then(|v| v.as_str().map(str::to_string))
-            .unwrap_or_default(),
-        library_version: report.library_version,
-        generation: report.generation,
-        segments: report.segments,
-        slots_added: report.slots_added,
-        already_applied: report.already_applied,
-        needs_compaction: report.needs_compaction,
-    })
+    Ok(report.library_version)
 }

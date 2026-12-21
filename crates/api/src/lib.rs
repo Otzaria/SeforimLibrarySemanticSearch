@@ -23,8 +23,8 @@ pub mod update;
 
 pub use coverage::{Coverage, CoveredBooks};
 pub use engine::{
-    CancellationToken, CompactPolicy, CompactResult, Engine, Info, InstallReport, ModelInfo,
-    OpenRequest, QueryTokens, ReloadResult, RetireResult, SearchHit, SearchRequest, SearchResult,
+    CancellationToken, CompactPolicy, CompactResult, Engine, Info, ModelInfo, OpenRequest,
+    QueryTokens, ReloadResult, RetireResult, SearchHit, SearchRequest, SearchResult,
     SimilarRequest, VectorsInfo, VerifyResult, DEFAULT_K, LINE_TEXT_VERSION, MAX_K,
 };
 pub use error::{Error, Result};

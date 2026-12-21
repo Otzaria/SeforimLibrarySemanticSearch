@@ -736,8 +736,8 @@ impl Job<'_> {
                 ivf_rotation: ivf_rotation.as_deref(),
             })
         })();
-        let report = match written {
-            Ok(report) => report,
+        let reached = match written {
+            Ok(reached) => reached,
             Err(error) => {
                 for Staged { path, new } in &staged {
                     if *new {
@@ -767,7 +767,7 @@ impl Job<'_> {
         {
             let _ = fs::remove_file(leftover);
         }
-        Ok(report.library_version)
+        Ok(reached)
     }
 
     /// `base`, or the deltas of `chain` to it; a broken delta falls back to `base`.
