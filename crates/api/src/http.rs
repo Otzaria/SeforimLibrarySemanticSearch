@@ -19,7 +19,8 @@ pub struct HttpRequest {
     pub url: String,
     pub headers: Vec<(String, String)>,
     pub follow_redirects: bool,
-    /// The whole call's ceiling; `None` for a download, which runs as long as it moves.
+    /// The whole call's ceiling; `None` for a download, which runs as long as it moves
+    /// (the built-in client gives up after 30 s without a byte, as the app's downloader).
     pub timeout: Option<Duration>,
 }
 
@@ -64,6 +65,11 @@ pub trait HttpClient: Send + Sync {
     }
 }
 
+/// The app's downloader's: how long the built-in client waits to connect.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
+/// The app's downloader's: how long the built-in client waits for the next bytes.
+const STALL_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// HTTPS through rustls with the ring provider, installed once for the process.
 pub struct HttpsClient;
 
@@ -89,6 +95,8 @@ impl HttpClient for HttpsClient {
                 .max_redirects(if request.follow_redirects { 10 } else { 0 })
                 .max_redirects_will_error(false)
                 .timeout_global(request.timeout)
+                .timeout_connect(Some(CONNECT_TIMEOUT))
+                .timeout_per_read(Some(STALL_TIMEOUT))
                 .build(),
         );
         let call = |mut builder: ureq::RequestBuilder<ureq::typestate::WithoutBody>| {
