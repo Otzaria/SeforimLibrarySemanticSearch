@@ -1,0 +1,136 @@
+# A fresh device on a hosted runner, through the public API only: the model downloaded by
+# the catalogue's path (what can go wrong there played first, each to fail cleanly and
+# recover), the library's keyed vectors base installed and searched, then the next library
+# version taken as its delta alone and searched again. The releases are read from
+# E2E_REPO; the model from its real release. See tools/e2e-github.
+name: E2E device
+
+on:
+  push:
+    branches: [e2e-small]
+    paths:
+      - tools/e2e-github/**
+      - .github/workflows/e2e-device.yml
+      - .github/e2e-trigger
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: e2e-device-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  E2E_REPO: Y-PLONI/SeforimLibrary_test
+  E2E_PREFIX: vectors-daas-p256-windows-
+  E2E_BASE_TAG: v43-20261212161059
+  E2E_DELTA_TAG: v44-20261218123905
+
+jobs:
+  device:
+    name: Device (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: windows-latest, target: x86_64-pc-windows-msvc, ort: windows-x64 }
+          - { os: ubuntu-latest, target: x86_64-unknown-linux-gnu, ort: linux-x64 }
+    defaults:
+      run:
+        shell: bash
+    env:
+      GH_TOKEN: ${{ github.token }}
+      # The harness's API calls only: the runner's shared address exhausts GitHub's anonymous limit
+      E2E_GITHUB_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4 # stable
+      - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
+        with:
+          key: e2e-device-${{ matrix.target }}
+      - name: Paths
+        run: |
+          tmp="$RUNNER_TEMP"
+          if command -v cygpath >/dev/null; then tmp="$(cygpath -u "$tmp")"; fi
+          echo "TMPU=$tmp" >> "$GITHUB_ENV"
+      - name: FAISS (prebuilt prefix)
+        run: |
+          # The script's hash as committed (LF), whatever line endings the checkout gave it
+          tag="faiss-v1.16.1-$(tr -d '\r' < crates/engine/tools/faiss/build_faiss.sh | sha256sum | cut -c1-12)"
+          cd "$TMPU"
+          gh release download "$tag" --repo Otzaria/SeforimLibrarySemanticSearch \
+            --pattern "faiss-${{ matrix.target }}.tar.zst" --pattern SHA256SUMS
+          grep " faiss-${{ matrix.target }}.tar.zst\$" SHA256SUMS | sha256sum -c -
+          mkdir -p faiss && zstd -dc "faiss-${{ matrix.target }}.tar.zst" | tar -xf - -C faiss
+          dir="$RUNNER_TEMP/faiss/faiss-${{ matrix.target }}"
+          echo "OTZARIA_FAISS_DIR=$dir" >> "$GITHUB_ENV"
+      - name: ONNX Runtime 1.28.0 (official)
+        run: python crates/engine/tools/fetch_onnx_runtime.py --version 1.28.0 --platform ${{ matrix.ort }} --out "$RUNNER_TEMP/ort"
+      - name: Build
+        run: cargo build --release --locked -p e2e-github --features faiss-ivf
+      - name: What the repository has published
+        run: |
+          for tag in "${E2E_PREFIX}$E2E_BASE_TAG" "${E2E_PREFIX}$E2E_DELTA_TAG" "${E2E_PREFIX}delta-$E2E_DELTA_TAG"; do
+            echo "$tag: $(gh release view "$tag" --repo "$E2E_REPO" --json assets --jq '[.assets[]|"\(.name) \(.size)"]|join(", ")' 2>&1)"
+          done
+          if gh release view "${E2E_PREFIX}$E2E_BASE_TAG" --repo "$E2E_REPO" >/dev/null 2>&1; then
+            echo "HAS_BASE=1" >> "$GITHUB_ENV"
+          else
+            echo "::warning::${E2E_PREFIX}$E2E_BASE_TAG is not published in $E2E_REPO yet: built only"
+          fi
+      - name: The newer library's text (skeleton seforim.db)
+        if: env.HAS_BASE == '1'
+        run: |
+          cd "$TMPU"
+          gh release download "$E2E_DELTA_TAG" --repo "$E2E_REPO" --pattern seforim.db.zst
+          zstd -d --rm seforim.db.zst -o seforim.db
+          echo "E2E_SEFORIM_DB=$RUNNER_TEMP/seforim.db" >> "$GITHUB_ENV"
+          if gh release view "${E2E_PREFIX}delta-$E2E_DELTA_TAG" --repo "$E2E_REPO" >/dev/null 2>&1; then
+            echo "HAS_DELTA=1" >> "$GITHUB_ENV"
+          fi
+      - name: Model download faults, then the base (v43) and its search
+        if: env.HAS_BASE == '1'
+        env:
+          E2E_DIR: ${{ runner.temp }}/device
+        run: target/release/e2e-github faults
+      - name: Disk full during the model download (Linux, tmpfs)
+        if: runner.os == 'Linux' && env.HAS_BASE == '1'
+        run: |
+          small="$RUNNER_TEMP/small"
+          mkdir -p "$small"
+          sudo mount -t tmpfs -o size=400m,uid=$(id -u),gid=$(id -g) tmpfs "$small"
+          fallocate -l 330m "$small/filler"
+          df -h "$small"
+          E2E_DIR="$small/device" target/release/e2e-github disk-full
+          rm "$small/filler"
+          E2E_DIR="$small/device" target/release/e2e-github retry
+      - name: Disk full during the model download (Windows, VHD)
+        if: runner.os == 'Windows' && env.HAS_BASE == '1'
+        shell: pwsh
+        run: |
+          $vhd = Join-Path $env:RUNNER_TEMP 'small.vhdx'
+          @"
+          create vdisk file="$vhd" maximum=400 type=expandable
+          select vdisk file="$vhd"
+          attach vdisk
+          create partition primary
+          format fs=ntfs quick label=small
+          assign letter=R
+          "@ | Set-Content "$env:RUNNER_TEMP\dp.txt"
+          diskpart /s "$env:RUNNER_TEMP\dp.txt" | Out-Host
+          fsutil file createnew R:\filler 340000000 | Out-Host
+          Get-PSDrive R | Out-Host
+          $env:E2E_DIR = 'R:\device'
+          & target\release\e2e-github.exe disk-full
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          Remove-Item R:\filler
+          & target\release\e2e-github.exe retry
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+      - name: Update to v44 (the delta alone) and search again
+        if: env.HAS_BASE == '1' && env.HAS_DELTA == '1'
+        env:
+          E2E_DIR: ${{ runner.temp }}/device
+        run: target/release/e2e-github delta
