@@ -305,7 +305,7 @@ def release(args) -> dict:
     if args.extras:
         for short, owner in read_extras(args.extras):
             owners.setdefault(int(short), int(owner))
-    every = np.zeros(len(window_keys), np.int64)
+    every = np.full(len(window_keys), -1, np.int64)
     for ordinal, key in enumerate(window_keys.tolist()):
         own = by_key.get(key)
         if own is None and key in owners:
@@ -313,7 +313,11 @@ def release(args) -> dict:
         if own is not None:
             every[ordinal] = own
     assign_s = time.time() - t
-    if len(every) and (every.min() < 0 or every.max() >= nlist):
+    orphans = int((every < 0).sum())
+    if orphans:
+        raise BuildError(f"{orphans} of {len(every)} windows have no live slot and no known alias owner"
+                         + ("" if args.extras else "; a set with aliases needs --extras"))
+    if len(every) and every.max() >= nlist:
         raise BuildError("a window was assigned to no list")
 
     # The lists before, when every segment's index lies beside it.

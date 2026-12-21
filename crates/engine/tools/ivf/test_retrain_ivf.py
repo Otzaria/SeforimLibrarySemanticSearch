@@ -192,6 +192,14 @@ def test_a_short_line_takes_its_owner_s_list(tmp_path):
     assert manifest["windows"] == 4501 and lists[-1] == lists[7]
 
 
+def test_a_window_with_no_slot_and_no_owner_is_refused(tmp_path):
+    wh, base, delta, _ = indexed(tmp_path)
+    books = window_keys([base, delta]) + [(9, [0xABCDEF, 0xABCDF0])]
+    with pytest.raises(ivf.BuildError, match="2 of 4502 windows .*needs --extras"):
+        release(tmp_path, wh, base, delta, books=books)
+    assert not (tmp_path / "release").exists()
+
+
 def test_a_release_names_what_it_applies_to(tmp_path):
     wh, base, delta, _ = indexed(tmp_path)
     before = check(tmp_path / "base.ivf.faiss", tmp_path / "delta.ivf.faiss")["lists"]
