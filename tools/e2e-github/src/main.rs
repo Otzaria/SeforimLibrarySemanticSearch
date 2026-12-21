@@ -390,12 +390,13 @@ fn book_lines(lib: &mut host_sim::Library, book: i64) -> Res<Vec<Option<(String,
     Ok(lines)
 }
 
-/// Up to `per_book` probes of `book`: lines `want` accepts (by line and newer key), long
-/// enough to query, spread through the book.
+/// Up to `per_book` probes of `book`: lines `want` accepts (by line and newer key), of
+/// `min_chars` or more, spread through the book.
 fn probes_of(
     lib: &mut host_sim::Library,
     book: i64,
     per_book: usize,
+    min_chars: usize,
     want: &dyn Fn(usize, u64) -> bool,
 ) -> Res<Vec<Probe>> {
     let lines = book_lines(lib, book)?;
@@ -404,7 +405,7 @@ fn probes_of(
         .enumerate()
         .filter_map(|(line, l)| {
             let (text, key) = l?;
-            (text.chars().count() >= MIN_QUERY_CHARS && want(line, key)).then_some(Probe {
+            (text.chars().count() >= min_chars && want(line, key)).then_some(Probe {
                 book,
                 line,
                 text,
@@ -658,12 +659,16 @@ fn base(setup: &Setup, fresh: bool) -> Res<()> {
         }
         let id = keys.books()[i].id;
         let block = keys.block(i);
-        probes.extend(probes_of(&mut lib, id, 1, &|line, key| {
-            line < block.lines() && block.first_key(line) == Some(key)
-        })?);
+        probes.extend(probes_of(
+            &mut lib,
+            id,
+            1,
+            MIN_QUERY_CHARS,
+            &|line, key| line < block.lines() && block.first_key(line) == Some(key),
+        )?);
     }
     let found = search_probes(&engine, &keys, "base search", &probes)?;
-    if found * 10 < probes.len() * 9 {
+    if probes.is_empty() || found * 10 < probes.len() * 9 {
         return Err(format!("base search found {found}/{}", probes.len()));
     }
     println!("PASS base search");
@@ -792,7 +797,8 @@ fn delta(setup: &Setup) -> Res<()> {
         }
         let i = old.find(id).expect("in the old file");
         let block = old.block(i);
-        changed.extend(probes_of(&mut lib, id, per, &|line, key| {
+        // Every changed line, however short: these are what the delta must get right.
+        changed.extend(probes_of(&mut lib, id, per, 1, &|line, key| {
             line >= block.lines() || block.first_key(line) != Some(key)
         })?);
     }
@@ -805,7 +811,7 @@ fn delta(setup: &Setup) -> Res<()> {
         if added.len() >= setup.queries {
             break;
         }
-        added.extend(probes_of(&mut lib, id, per, &|_, _| true)?);
+        added.extend(probes_of(&mut lib, id, per, 1, &|_, _| true)?);
     }
     let found_added = search_probes(&engine, &new, "added books", &added)?;
 
@@ -841,6 +847,12 @@ fn delta(setup: &Setup) -> Res<()> {
     );
 
     let mut failures = Vec::new();
+    if !d.changed.is_empty() && changed.is_empty() {
+        failures.push("changed books, but no changed line to query".into());
+    }
+    if !d.added.is_empty() && added.is_empty() {
+        failures.push("added books, but no line of theirs to query".into());
+    }
     if found_changed * 10 < changed.len() * 9 {
         failures.push(format!(
             "changed lines found {found_changed}/{}",
