@@ -966,10 +966,6 @@ fn a_line_whose_text_changed_is_not_shown_for_the_old_vector() {
     assert_eq!(telemetry.semantic_unresolved, 1);
 }
 
-/// A semantic-only query has no lexical input to change when the index commits, so the
-/// query cache has to key on the resolver's generation: without it, a cached result would
-/// carry the ids from before the commit. And a reloaded vector set is a new generation of
-/// its own.
 /// [`FakeResolver`] that resolves every line as the alias of its neighbour's vector (a short line).
 struct Aliased(FakeResolver);
 
@@ -1037,6 +1033,10 @@ fn the_window_scored_is_in_the_result_and_the_cache_keeps_it() {
     assert_eq!(window(&cached), window(&first));
 }
 
+/// A semantic-only query has no lexical input to change when the index commits, so the
+/// query cache has to key on the resolver's generation: without it, a cached result would
+/// carry the ids from before the commit. And a reloaded vector set is a new generation of
+/// its own.
 #[test]
 fn the_query_cache_follows_the_index_and_the_vector_set() {
     let dir = TempDir::new("cache");
