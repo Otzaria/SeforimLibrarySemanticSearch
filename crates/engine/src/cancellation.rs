@@ -72,6 +72,8 @@ pub const SCAN_CHECK_INTERVAL: usize = 1024;
 #[derive(Clone, Default)]
 pub struct CancellationToken {
     cancelled: Arc<AtomicBool>,
+    /// The token this one was made from ([`Self::child`]): its cancel stops this one too.
+    parent: Option<Arc<AtomicBool>>,
 }
 
 impl CancellationToken {
@@ -83,7 +85,20 @@ impl CancellationToken {
     /// A token over a flag the caller already shares with other work, so one cancel stops
     /// a search that runs part here and part elsewhere.
     pub fn from_flag(cancelled: Arc<AtomicBool>) -> Self {
-        Self { cancelled }
+        Self {
+            cancelled,
+            parent: None,
+        }
+    }
+
+    /// A token that is cancelled when this one is, and can also be cancelled on its own
+    /// (cancelling it leaves this one as it was): for one part of a search that may have to
+    /// stop while the rest goes on.
+    pub fn child(&self) -> Self {
+        Self {
+            cancelled: Arc::new(AtomicBool::new(false)),
+            parent: Some(self.cancelled.clone()),
+        }
     }
 
     /// Ask every search holding this token, or a clone of it, to stop.
@@ -97,9 +112,14 @@ impl CancellationToken {
         self.cancelled.store(true, Ordering::Relaxed);
     }
 
-    /// Whether [`Self::cancel`] has been called on this token or any of its clones.
+    /// Whether [`Self::cancel`] has been called on this token or any of its clones (or on the
+    /// token it is a [`Self::child`] of).
     pub fn is_cancelled(&self) -> bool {
         self.cancelled.load(Ordering::Relaxed)
+            || self
+                .parent
+                .as_ref()
+                .is_some_and(|p| p.load(Ordering::Relaxed))
     }
 
     /// A checkpoint between two stages of a query.
@@ -309,5 +329,16 @@ mod tests {
         assert_eq!(results, [true, false, false]);
         assert_eq!(seen, vec![0, SCAN_CHECK_INTERVAL, 2 * SCAN_CHECK_INTERVAL]);
         assert!(token.is_cancelled());
+    }
+
+    #[test]
+    fn a_child_stops_with_its_parent_and_alone() {
+        let parent = CancellationToken::new();
+        let child = parent.child();
+        child.cancel();
+        assert!(child.is_cancelled() && !parent.is_cancelled());
+        let other = parent.child();
+        parent.cancel();
+        assert!(other.is_cancelled() && other.clone().checkpoint().is_err());
     }
 }

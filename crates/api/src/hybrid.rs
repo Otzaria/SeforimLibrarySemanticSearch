@@ -423,12 +423,18 @@ fn run_parallel<E>(
     }
     let recording = RecordingResolver::new(resolver);
     let shared = &recording;
+    // The semantic side stops with the search, and at once when the word search fails.
+    let semantic_cancel = cancel.child();
+    let semantic_token = &semantic_cancel;
     let (hits, prepared) = std::thread::scope(|scope| {
         let semantic = scope.spawn(move || {
-            let prepared = prepare(coordinator, request, &mut params, shared, cancel);
+            let prepared = prepare(coordinator, request, &mut params, shared, semantic_token);
             (prepared, params)
         });
         let hits = lexical();
+        if hits.is_err() {
+            semantic_cancel.cancel();
+        }
         let (prepared, params) = semantic
             .join()
             .unwrap_or_else(|panic| std::panic::resume_unwind(panic));

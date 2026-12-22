@@ -537,7 +537,8 @@ impl Engine {
         }))
     }
 
-    pub(crate) fn generation(&self) -> u64 {
+    /// The generation of the installed set this engine searches now (it changes on a reload).
+    pub fn generation(&self) -> u64 {
         self.coordinator
             .vector_set_info()
             .map_or(0, |info| info.generation)
