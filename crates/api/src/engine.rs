@@ -690,6 +690,31 @@ impl Engine {
         Ok(result)
     }
 
+    /// Each `(book_id, line_index)` line's identical-text key as the semantic side gives it
+    /// (`line_hash` of a line it finds: its first window's key in the open generation's key
+    /// file), so a host's full-text line groups with the copies the semantic side finds; `None`
+    /// for a line the set holds no window of, or with no key directory open.
+    pub fn line_hashes(&self, lines: &[(u64, u64)]) -> Vec<Option<u64>> {
+        let generation = self.generation();
+        let Some(directory) = self
+            .directories
+            .cached(&self.vectors_dir.join(format!("gen-{generation:06}")))
+        else {
+            return vec![None; lines.len()];
+        };
+        let file = directory.key_file();
+        lines
+            .iter()
+            .map(|&(book_id, line_index)| {
+                let book = i64::try_from(book_id).ok().and_then(|id| file.find(id))?;
+                let line = usize::try_from(line_index).ok()?;
+                (line < file.books()[book].lines as usize)
+                    .then(|| file.block(book).first_key(line))
+                    .flatten()
+            })
+            .collect()
+    }
+
     /// The stored vector of a line: the code its first window with one uses, through the
     /// key directory of the open generation.
     fn line_vector(&self, book_id: u64, line_index: u64) -> Result<Vec<f32>> {
