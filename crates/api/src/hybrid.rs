@@ -229,6 +229,12 @@ pub struct GroupedLine {
     pub book_id: u64,
     /// The line's `lineIndex` in its book.
     pub line_index: u64,
+    /// The line's best vector score, when the semantic side found it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub semantic_score: Option<f32>,
+    /// The window of that vector, when the semantic side found it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window: Option<u8>,
 }
 
 /// One line of the ranked list.
@@ -480,9 +486,12 @@ fn finish(
                 .merged
                 .iter()
                 .filter_map(|line| {
+                    let found = recording.semantic_of(&line.file_path, line.segment);
                     Some(GroupedLine {
                         book_id: book_id_of(&line.file_path)?,
                         line_index: line.segment,
+                        semantic_score: found.map(|(_, score)| score),
+                        window: found.map(|(window, _)| window),
                     })
                 })
                 .collect(),

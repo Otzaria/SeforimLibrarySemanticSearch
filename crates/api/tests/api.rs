@@ -507,6 +507,37 @@ mod with_fixture {
         assert_eq!(grouped.hits.len(), 1);
         assert_eq!(grouped.hits[0].merged_count, 2);
         assert_eq!(grouped.group_count, Some(1));
+        // Lexical only: the grouped line carries no semantic score or window.
+        assert_eq!(
+            (
+                grouped.hits[0].merged[0].semantic_score,
+                grouped.hits[0].merged[0].window
+            ),
+            (None, None)
+        );
+        // Semantic grouping: every grouped line the semantic side found carries its own best
+        // vector score and window.
+        let semantic_grouped = engine
+            .hybrid_search(
+                &HybridRequest {
+                    mode: HybridMode::Semantic,
+                    grouping: Some(HybridGrouping::SameSection),
+                    k: 50,
+                    ..request.clone()
+                },
+                &[],
+                &never(),
+            )
+            .unwrap();
+        let members: Vec<_> = semantic_grouped
+            .hits
+            .iter()
+            .flat_map(|h| h.merged.iter())
+            .collect();
+        assert!(!members.is_empty(), "{:?}", semantic_grouped.hits);
+        assert!(members
+            .iter()
+            .all(|m| m.semantic_score.is_some() && m.window.is_some()));
 
         // A ranking passed with the search: RRF.
         let rrf = engine
