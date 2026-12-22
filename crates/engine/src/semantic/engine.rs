@@ -1005,9 +1005,9 @@ mod tests {
             "otzaria/tanach/genesis.txt",
             111,
             &[
-                (1, 100, "בראשית ברא אלהים את השמים ואת הארץ"),
+                (1, 100, "בראשית ברא אלקים את השמים ואת הארץ"),
                 (2, 100, "והארץ היתה תהו ובהו וחשך על פני תהום"),
-                (3, 101, "ויאמר אלהים יהי אור ויהי אור מאיר"),
+                (3, 101, "ויאמר אלקים יהי אור ויהי אור מאיר"),
             ],
         )
     }
@@ -1397,7 +1397,7 @@ mod tests {
             "otzaria/tanach/genesis.txt",
             222,
             &[
-                (1, 100, "בראשית ברא אלהים את השמים ואת הארץ"),
+                (1, 100, "בראשית ברא אלקים את השמים ואת הארץ"),
                 (2, 100, "והארץ היתה תהו ובהו וחשך על פני תהום"),
             ],
         );
@@ -1737,7 +1737,7 @@ mod tests {
         let shrunk = book(
             "otzaria/tanach/genesis.txt",
             222,
-            &[(1, 100, "בראשית ברא אלהים את השמים ואת הארץ")],
+            &[(1, 100, "בראשית ברא אלקים את השמים ואת הארץ")],
         );
         engine.index_book(&shrunk).unwrap();
 
@@ -1829,7 +1829,7 @@ mod tests {
         let mut engine = SemanticEngine::open(config_at(&dir)).unwrap();
         engine.index_book(&three_line_book()).unwrap();
 
-        let query = "בראשית ברא אלהים את השמים ואת הארץ";
+        let query = "בראשית ברא אלקים את השמים ואת הארץ";
         assert_eq!(engine.search(query, 10, None).unwrap().len(), 3);
 
         let other_book = SearchFilters {

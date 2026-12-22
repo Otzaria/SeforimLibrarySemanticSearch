@@ -1283,7 +1283,7 @@ mod tests {
         let dir = TempDir::new("normalized");
         let rt = loaded_runtime(&dir, 64);
 
-        let v = rt.embed_one("בראשית ברא אלהים את השמים ואת הארץ").unwrap();
+        let v = rt.embed_one("בראשית ברא אלקים את השמים ואת הארץ").unwrap();
         assert_eq!(v.len(), 64);
         let norm = v.iter().map(|x| x * x).sum::<f32>().sqrt();
         assert!((norm - 1.0).abs() < 1e-5, "norm was {norm}");
@@ -1296,11 +1296,11 @@ mod tests {
 
         // More texts than batch_size (4), so several backend calls are made.
         let texts = [
-            "בראשית ברא אלהים",
+            "בראשית ברא אלקים",
             "והארץ היתה תהו ובהו",
-            "ויאמר אלהים יהי אור",
+            "ויאמר אלקים יהי אור",
             "ויהי אור",
-            "ויקרא אלהים לאור יום",
+            "ויקרא אלקים לאור יום",
             "ולחשך קרא לילה",
         ];
         let batched = rt.embed_batch(&texts).unwrap();

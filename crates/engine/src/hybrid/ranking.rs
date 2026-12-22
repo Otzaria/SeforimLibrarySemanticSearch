@@ -369,7 +369,7 @@ mod tests {
 
     #[test]
     fn test_compute_phrase_match_bonus() {
-        let text = "בראשית ברא אלהים את השמים ואת הארץ";
+        let text = "בראשית ברא אלקים את השמים ואת הארץ";
         let phrases = vec!["בראשית ברא".to_string(), "השמים ואת".to_string()];
         let bonus = compute_phrase_match_bonus(text, &phrases);
         assert_eq!(bonus, 1.0);

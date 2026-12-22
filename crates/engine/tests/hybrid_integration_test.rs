@@ -35,9 +35,9 @@ use std::path::{Path, PathBuf};
 const GENESIS: &str = "otzaria/tanach/genesis.txt";
 const BERACHOT: &str = "otzaria/mishna/berachot.txt";
 
-const LINE_ONE: &str = "בראשית ברא אלהים את השמים ואת הארץ";
+const LINE_ONE: &str = "בראשית ברא אלקים את השמים ואת הארץ";
 const LINE_TWO: &str = "והארץ היתה תהו ובהו וחשך על פני תהום";
-const LINE_THREE: &str = "ויאמר אלהים יהי אור ויהי אור מאיר";
+const LINE_THREE: &str = "ויאמר אלקים יהי אור ויהי אור מאיר";
 const BERACHOT_LINE: &str = "מאימתי קורין את שמע בערבית משעה שהכהנים נכנסין לאכול בתרומתן";
 
 struct TempDir(PathBuf);

@@ -11,12 +11,12 @@ const A: &str = "otzaria/a.txt";
 const B: &str = "otzaria/b.txt";
 const C: &str = "otzaria/c.txt";
 /// Each long enough to be embedded as itself under the default recipe.
-const L1: &str = "בראשית ברא אלהים את השמים ואת הארץ";
+const L1: &str = "בראשית ברא אלקים את השמים ואת הארץ";
 const L2: &str = "והארץ היתה תהו ובהו וחשך על פני תהום רבה";
-const L3: &str = "ויאמר אלהים יהי אור ויהי אור וירא אלהים";
+const L3: &str = "ויאמר אלקים יהי אור ויהי אור וירא אלקים";
 const L4: &str = "מאימתי קורין את שמע בערבית משעה שהכהנים";
 const L5: &str = "אשרי יושבי ביתך עוד יהללוך סלה אשרי העם";
-const L6: &str = "שיר המעלות בשוב יהוה את שיבת ציון היינו";
+const L6: &str = "שיר המעלות בשוב השם את שיבת ציון היינו";
 
 fn plan(
     dir: &TempDir,

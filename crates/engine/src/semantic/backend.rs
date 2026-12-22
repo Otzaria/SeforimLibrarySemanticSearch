@@ -1008,7 +1008,7 @@ mod tests {
     #[test]
     fn the_stand_in_refuses_to_tokenize_rather_than_inventing_ids() {
         let backend = MockHashBackend::new(16, 512);
-        match backend.tokenize("בראשית ברא אלהים") {
+        match backend.tokenize("בראשית ברא אלקים") {
             Err(EmbeddingError::TokenizationUnsupported { backend, reason }) => {
                 assert_eq!(backend, "mock-hash-v1");
                 assert!(
@@ -1024,7 +1024,7 @@ mod tests {
     /// backend is pinned to the bytes `mock::hash_embedding` produces.
     #[test]
     fn the_stand_in_returns_exactly_the_documented_hash_and_does_not_normalize() {
-        let texts = ["בראשית ברא אלהים", "ויאמר אלהים יהי אור", "ויהי אור"];
+        let texts = ["בראשית ברא אלקים", "ויאמר אלקים יהי אור", "ויהי אור"];
         let backend = MockHashBackend::new(32, 512);
 
         let produced = backend.embed_batch_raw(&texts).unwrap();

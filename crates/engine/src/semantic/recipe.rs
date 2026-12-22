@@ -428,7 +428,7 @@ mod tests {
     fn version_one_changes_neither_side() {
         let recipe = EmbeddingTextRecipe::LineOrNeighbourContext;
         assert_eq!(recipe.version(), 1);
-        for text in ["בראשית ברא אלהים", "[PASSAGE] already there", " padded "] {
+        for text in ["בראשית ברא אלקים", "[PASSAGE] already there", " padded "] {
             assert!(matches!(recipe.passage_text(text), Cow::Borrowed(t) if t == text));
             assert!(matches!(recipe.query_text(text), Cow::Borrowed(t) if t == text));
         }
@@ -451,7 +451,7 @@ mod tests {
         assert_eq!(PASSAGE_PREFIX, "[PASSAGE] ");
         assert_eq!(QUERY_PREFIX, "[QUERY] ");
 
-        let line = "ויאמר אלהים יהי אור";
+        let line = "ויאמר אלקים יהי אור";
         assert_eq!(recipe.passage_text(line), format!("[PASSAGE] {line}"));
         assert_eq!(recipe.query_text(line), format!("[QUERY] {line}"));
         let query = query_input(recipe, TextNormalizationRecipe::AsSuppliedByCorpus, line).unwrap();

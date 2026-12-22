@@ -561,7 +561,7 @@ cases, all equal id for id:
 
 | case | ids |
 |---|---|
-| `[PASSAGE] בראשית ברא אלהים` | `[CLS] [PASSAGE] …` — the prefix is one token |
+| `[PASSAGE] בראשית ברא אלקים` | `[CLS] [PASSAGE] …` — the prefix is one token |
 | `the [CLS] fox and the [SEP] dog` | `[CLS]` and `[SEP]` inside the text become ids 2 and 3 |
 | `משה [QUERY] ישראל` | a prefix mid-text is matched too |
 | `[query] the fox` | lower case is text: `[`, `query`, `]` — matching is on the raw text, case-sensitive |

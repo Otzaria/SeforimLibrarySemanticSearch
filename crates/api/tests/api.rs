@@ -154,7 +154,7 @@ mod with_fixture {
     fn query() -> SearchRequest {
         SearchRequest {
             k: 5,
-            ..SearchRequest::new("ויאמר אלהים יהי אור")
+            ..SearchRequest::new("ויאמר אלקים יהי אור")
         }
     }
 
@@ -253,7 +253,7 @@ mod with_fixture {
             Err(Error::Cancelled)
         ));
         // The hash stand-in has no tokenizer: the call reaches the backend and says so.
-        let tokens = engine.query_tokens(&["ויאמר אלהים"]).unwrap_err();
+        let tokens = engine.query_tokens(&["ויאמר אלקים"]).unwrap_err();
         assert!(tokens.to_string().contains("cannot tokenize"), "{tokens}");
 
         // Up to date: nothing downloaded.
@@ -585,7 +585,7 @@ mod with_fixture {
             engine
                 .search(
                     &SearchRequest {
-                        query: "ויאמר אלהים יהי אור".into(),
+                        query: "ויאמר אלקים יהי אור".into(),
                         k,
                         offset,
                         books,
@@ -929,6 +929,68 @@ mod with_fixture {
             );
             assert!(!run(&request(&vectors, &fixture, 30)).unwrap().updated);
         }
+    }
+
+    /// A check-only update plans without downloading: the releases it would install, the
+    /// bytes, the model's share; nothing installed. Up to date, it plans nothing.
+    #[test]
+    fn a_check_only_update_plans_and_downloads_nothing() {
+        let (scratch, fixture, vectors, _engine) = installed("check-only");
+        let only = |vectors: &Path, version| UpdateRequest {
+            check_only: true,
+            ..request(vectors, &fixture, version)
+        };
+        let downloads = |log: Vec<String>| -> Vec<String> {
+            log.into_iter()
+                .filter(|l| {
+                    (l.contains("/releases/download/") && !l.ends_with(".manifest.json"))
+                        || l.contains("/model-test/")
+                })
+                .collect()
+        };
+        let current = run(&only(&vectors, fixture::LIBRARY_VERSION)).unwrap();
+        assert!(!current.updated);
+        assert!(current.plan.is_none(), "{:?}", current.plan);
+
+        fixture.publish_base(31);
+        fixture.publish_delta(30, 31);
+        fixture.github.clear_log();
+        let outcome = run(&only(&vectors, 31)).unwrap();
+        assert!(!outcome.updated);
+        assert_eq!((outcome.from, outcome.to), (Some(30), Some(30)));
+        let plan = outcome.plan.unwrap();
+        assert_eq!(plan.releases.len(), 1);
+        assert_eq!(plan.releases[0].release_tag, fixture.delta_tag(31));
+        assert_eq!((plan.releases[0].from, plan.releases[0].to), (Some(30), 31));
+        assert_eq!(plan.model_bytes, 0);
+        assert_eq!(plan.bytes, plan.releases[0].bytes);
+        assert!(plan.bytes > 0);
+        assert_eq!(plan.model_label, "Test");
+        assert_eq!(downloads(fixture.github.log()), Vec::<String>::new());
+        assert_eq!(
+            Engine::vectors_info(&vectors)
+                .unwrap()
+                .unwrap()
+                .library_version,
+            30
+        );
+
+        let fresh = scratch.0.join("fresh");
+        fixture.github.clear_log();
+        let plan = run(&only(&fresh, 31)).unwrap().plan.unwrap();
+        assert_eq!(plan.releases.len(), 1);
+        assert_eq!(plan.releases[0].release_tag, fixture.release_tag(31));
+        assert_eq!(plan.releases[0].from, None);
+        assert!(plan.model_bytes > 0);
+        assert_eq!(plan.bytes, plan.model_bytes + plan.releases[0].bytes);
+        assert_eq!(downloads(fixture.github.log()), Vec::<String>::new());
+        assert!(Engine::vectors_info(&fresh).unwrap().is_none());
+
+        // The update the plan described installs what it named.
+        let done = run(&request(&vectors, &fixture, 31)).unwrap();
+        assert_eq!(done.packages.len(), 1);
+        assert_eq!(done.packages[0].release_tag, fixture.delta_tag(31));
+        assert!(done.plan.is_none());
     }
 
     /// A delta that cannot install because another install holds the set (`vectorsBusy`) is

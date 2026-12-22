@@ -516,7 +516,7 @@ mod tests {
         let (identity_path, lines_path) = write_corpus(
             &dir,
             &[
-                record(4_294_967_299, "genesis.txt", "ויאמר אלהים"),
+                record(4_294_967_299, "genesis.txt", "ויאמר אלקים"),
                 record(8_589_934_593, "berachot.txt", "מאימתי קורין"),
                 record(4_294_967_297, "genesis.txt", "בראשית ברא"),
                 record(4_294_967_298, "genesis.txt", "והארץ היתה"),

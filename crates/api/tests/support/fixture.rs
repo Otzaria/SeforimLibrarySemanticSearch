@@ -32,9 +32,9 @@ pub const MODEL_BASE: &str =
 
 /// `(book.id, text)` in reading order; a line's index is its place among its book's lines.
 pub const LINES: [(u64, &str); 5] = [
-    (1, "בראשית ברא אלהים את השמים ואת הארץ"),
+    (1, "בראשית ברא אלקים את השמים ואת הארץ"),
     (1, "והארץ היתה תהו ובהו וחשך על פני תהום"),
-    (1, "ויאמר אלהים יהי אור ויהי אור"),
+    (1, "ויאמר אלקים יהי אור ויהי אור"),
     (
         2,
         "מאימתי קורין את שמע בערבית משעה שהכהנים נכנסין לאכול בתרומתן",
@@ -49,7 +49,7 @@ pub const ADDED: (u64, &str) = (
 );
 
 /// A line v32 adds to book 1.
-pub const ADDED_V32: (u64, &str) = (1, "ויקרא אלהים לאור יום ולחשך קרא לילה");
+pub const ADDED_V32: (u64, &str) = (1, "ויקרא אלקים לאור יום ולחשך קרא לילה");
 
 /// Book 3: lines enough that a delta of one line is a small share of a base.
 pub fn filler() -> Vec<(u64, String)> {

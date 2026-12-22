@@ -2250,7 +2250,7 @@ mod tests {
 
     /// Texts distinct enough that a reordering would show.
     const TEXTS: [&str; 6] = [
-        "בראשית ברא אלהים",
+        "בראשית ברא אלקים",
         "the quick brown fox",
         "[PASSAGE] את השמים ואת הארץ",
         "[QUERY] lazy dog",

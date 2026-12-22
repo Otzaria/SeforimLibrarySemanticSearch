@@ -106,7 +106,7 @@ impl QuerySet {
         Self {
             name: "phrase".to_string(),
             queries: vec![
-                "\"בראשית ברא אלהים\"".to_string(),
+                "\"בראשית ברא אלקים\"".to_string(),
                 "\"ואהבת לרעך כמוך\"".to_string(),
                 "\"שמע ישראל\"".to_string(),
                 "\"לא תרצח\"".to_string(),

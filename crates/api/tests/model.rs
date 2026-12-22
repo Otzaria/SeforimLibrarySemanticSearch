@@ -78,7 +78,7 @@ mod with_fixture {
             .search(
                 &SearchRequest {
                     k: 3,
-                    ..SearchRequest::new("ויאמר אלהים יהי אור")
+                    ..SearchRequest::new("ויאמר אלקים יהי אור")
                 },
                 &CancellationToken::new(),
             )

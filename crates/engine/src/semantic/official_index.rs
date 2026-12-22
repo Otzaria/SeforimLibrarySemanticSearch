@@ -1262,7 +1262,7 @@ mod tests {
 
     /// `(book, text)`, every one long enough to be embedded as itself.
     const LINES: [(&str, &str); 3] = [
-        (GENESIS, "בראשית ברא אלהים את השמים ואת הארץ"),
+        (GENESIS, "בראשית ברא אלקים את השמים ואת הארץ"),
         (GENESIS, "והארץ היתה תהו ובהו וחשך על פני תהום"),
         (
             BERACHOT,

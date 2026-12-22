@@ -47,6 +47,6 @@ pub use nearest::{
     MAX_NEAREST_POINTS,
 };
 pub use update::{
-    ModelOutcome, Progress, ReleaseSource, Update, UpdateOutcome, UpdatePhase, UpdateRequest,
-    UpdateState,
+    ModelOutcome, PlannedRelease, Progress, ReleaseSource, Update, UpdateOutcome, UpdatePhase,
+    UpdatePlan, UpdateRequest, UpdateState,
 };

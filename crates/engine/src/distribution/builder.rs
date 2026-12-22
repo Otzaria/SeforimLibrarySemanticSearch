@@ -827,7 +827,7 @@ mod tests {
     const BERACHOT: &str = "otzaria/mishna/berachot.txt";
 
     /// Long enough to stand alone under the default recipe (20 characters).
-    const LONG: &str = "בראשית ברא אלהים את השמים ואת הארץ";
+    const LONG: &str = "בראשית ברא אלקים את השמים ואת הארץ";
     const LONG_TWO: &str = "והארץ היתה תהו ובהו וחשך על פני תהום רבה";
     /// Below `min_meaningful_chars` and above `min_embeddable_chars`: embedded, but with
     /// its neighbours' text folded in.

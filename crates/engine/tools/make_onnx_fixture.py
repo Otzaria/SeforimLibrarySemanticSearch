@@ -81,7 +81,7 @@ WORDS = [
     "the", "quick", "brown", "fox", "jumps", "over", "lazy", "dog", "in", "beginning",
     "god", "created", "heaven", "earth", "and", "query", "passage", "cls",
     # Hebrew.
-    "בראשית", "ברא", "אלהים", "את", "השמים", "ואת", "הארץ", "תורה", "משה", "ישראל",
+    "בראשית", "ברא", "אלקים", "את", "השמים", "ואת", "הארץ", "תורה", "משה", "ישראל",
     "שלום", "ספר",
 ]
 HEBREW_LETTERS = list("אבגדהוזחטיכךלמםנןסעפףצץקרשת")
@@ -140,7 +140,7 @@ UNIGRAM_NORMALIZER = [
     normalizers.Replace(tokenizers.Regex("[\u05BE\u2013\u2014\u2212]"), "-"),
     normalizers.Replace("\u05C3", ":"),
 ]
-UNIGRAM_WORDS = ["בראשית", "ברא", "אלהים", "את", "השמים", "ואת", "הארץ", "תורה", "משה", "ישראל"]
+UNIGRAM_WORDS = ["בראשית", "ברא", "אלקים", "את", "השמים", "ואת", "הארץ", "תורה", "משה", "ישראל"]
 
 
 def build_unigram_tokenizer() -> Tokenizer:
@@ -309,9 +309,9 @@ def token_level_graph():
 
 # Every case is embedded alone, as the backend runs it: one text per `run`.
 CASES = [
-    ("hebrew", "בראשית ברא אלהים את השמים ואת הארץ", 32),
+    ("hebrew", "בראשית ברא אלקים את השמים ואת הארץ", 32),
     ("english", "The quick brown fox jumps over the lazy dog.", 32),
-    ("passage_prefix", "[PASSAGE] בראשית ברא אלהים", 32),
+    ("passage_prefix", "[PASSAGE] בראשית ברא אלקים", 32),
     ("query_prefix", "[QUERY] the quick fox", 32),
     # A special token's spelling inside a book is matched as that token, exactly as
     # the prefixes are — the consequence the backend documents.
@@ -332,7 +332,7 @@ CASES = [
 
 # Every rule of the normalizer, alone and together, through the regex engine.
 UNIGRAM_CASES = [
-    ("plain", "בראשית ברא אלהים את השמים ואת הארץ"),
+    ("plain", "בראשית ברא אלקים את השמים ואת הארץ"),
     ("points", "בְּרֵאשִׁית בָּרָא אֱלֹהִים"),
     ("cantillation", "בְּרֵאשִׁ֖ית בָּרָ֣א אֱלֹהִ֑ים אֵ֥ת הַשָּׁמַ֖יִם"),
     ("sof_pasuq_and_meteg", "וְאֵ֥ת הָאָֽרֶץ׃"),

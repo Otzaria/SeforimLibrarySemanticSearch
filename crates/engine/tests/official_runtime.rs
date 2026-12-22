@@ -60,13 +60,13 @@ const BERACHOT: &str = "otzaria/mishna/berachot.txt";
 
 /// `(line_id, book, text)`, every one long enough to be embedded as itself.
 const LINES: [(u64, &str, &str); 4] = [
-    (4_294_967_297, GENESIS, "בראשית ברא אלהים את השמים ואת הארץ"),
+    (4_294_967_297, GENESIS, "בראשית ברא אלקים את השמים ואת הארץ"),
     (
         4_294_967_298,
         GENESIS,
         "והארץ היתה תהו ובהו וחשך על פני תהום",
     ),
-    (4_294_967_299, GENESIS, "ויאמר אלהים יהי אור ויהי אור"),
+    (4_294_967_299, GENESIS, "ויאמר אלקים יהי אור ויהי אור"),
     (
         8_589_934_593,
         BERACHOT,

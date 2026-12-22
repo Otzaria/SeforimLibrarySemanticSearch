@@ -2061,9 +2061,9 @@ mod tests {
     use crate::semantic::types::{BookForIndexing, BookLine};
     use std::path::PathBuf;
 
-    const LINE_ONE: &str = "בראשית ברא אלהים את השמים ואת הארץ";
+    const LINE_ONE: &str = "בראשית ברא אלקים את השמים ואת הארץ";
     const LINE_TWO: &str = "והארץ היתה תהו ובהו וחשך על פני תהום";
-    const LINE_THREE: &str = "ויאמר אלהים יהי אור ויהי אור מאיר";
+    const LINE_THREE: &str = "ויאמר אלקים יהי אור ויהי אור מאיר";
 
     struct TempDir(PathBuf);
     impl TempDir {
@@ -3904,7 +3904,7 @@ mod tests {
             Some(FusionStrategy::RRF { k: 5 }),
             Some(FusionStrategy::Adaptive),
         ];
-        let queries = ["\"בראשית ברא\" אלהים", "בראשית ברא אלהים את", "מה"];
+        let queries = ["\"בראשית ברא\" אלקים", "בראשית ברא אלקים את", "מה"];
         let facets = ["/era/תנך".to_string()];
 
         let mut compared = 0;
@@ -4018,7 +4018,7 @@ mod tests {
                 SearchMode::SemanticOnly,
                 SearchMode::LexicalOnly,
             ] {
-                for query in [LINE_ONE, "בראשית ברא", "\"בראשית ברא\"", "ויאמר אלהים יהי"]
+                for query in [LINE_ONE, "בראשית ברא", "\"בראשית ברא\"", "ויאמר אלקים יהי"]
                 {
                     for candidates in &lexical_sets {
                         let run = |params: HybridSearchParams| {

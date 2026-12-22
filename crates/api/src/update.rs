@@ -82,6 +82,11 @@ pub struct UpdateRequest {
     /// [`Update`] runs the check again after this while another install, or another app's
     /// check, holds the set (`_scheduleBusyRetry`); `None` fails with [`Error::Busy`] instead.
     pub busy_retry_delay: Option<Duration>,
+    /// Plan only: the check stops before its first download and its outcome's
+    /// [`UpdateOutcome::plan`] says what the update would fetch, for the host to ask the user
+    /// first. Nothing is downloaded or installed (a retrain an interrupted update left half
+    /// installed is finished, as every check does).
+    pub check_only: bool,
 }
 
 impl UpdateRequest {
@@ -101,6 +106,7 @@ impl UpdateRequest {
             client: None,
             network_retry_delays: NETWORK_RETRY_DELAYS.to_vec(),
             busy_retry_delay: Some(BUSY_RETRY_DELAY),
+            check_only: false,
         }
     }
 
@@ -194,6 +200,23 @@ pub struct UpdateOutcome {
     pub unpublished_version: Option<u32>,
     /// The model the vectors are used with, when the check got that far.
     pub model: Option<ModelOutcome>,
+    /// With [`UpdateRequest::check_only`]: what the update would download, when it would
+    /// download anything; `None` when it is up to date or nothing is published for the host's
+    /// version.
+    pub plan: Option<UpdatePlan>,
+}
+
+/// What an update would download: see [`UpdateRequest::check_only`].
+#[derive(Debug, Clone, Serialize)]
+pub struct UpdatePlan {
+    /// The releases it would install, in order (a base, or a chain of deltas).
+    pub releases: Vec<PlannedRelease>,
+    /// The bytes it would download: the model's missing files and the releases'.
+    pub bytes: u64,
+    /// Of those, the model's (0 when the model it needs is installed).
+    pub model_bytes: u64,
+    /// The catalogue profile's name of the model the vectors need, to show the user.
+    pub model_label: String,
 }
 
 /// The query model a check left installed.
@@ -1411,6 +1434,7 @@ pub fn check_for_updates(
             .bytes_done,
         unpublished_version,
         model,
+        plan: None,
     };
     if release.is_none() && !(installed_model_matches && installed_is_preferred) {
         return Ok(outcome(None, Vec::new(), current));
@@ -1433,12 +1457,46 @@ pub fn check_for_updates(
         (None, Some(release)) => release_bytes(release),
         (None, None) => 0,
     };
+    let model_bytes = missing_model_bytes(vectors_dir, &profile);
     set(&|p| {
-        p.bytes_total = missing_model_bytes(vectors_dir, &profile) + plan_bytes;
+        p.bytes_total = model_bytes + plan_bytes;
         p.packages_total = chain
             .as_ref()
             .map_or(usize::from(release.is_some()), Vec::len);
     });
+    if request.check_only {
+        let releases: Vec<PlannedRelease> = match (&chain, &release) {
+            (Some(chain), _) => chain.iter().collect(),
+            (None, Some(release)) => vec![release],
+            (None, None) => Vec::new(),
+        }
+        .into_iter()
+        .map(|r| PlannedRelease {
+            release_tag: r.release_tag.clone(),
+            from: r.is_delta().then_some(r.from_library_version),
+            to: r.to_library_version,
+            bytes: release_bytes(r),
+            retrain: release_assets::extras(r)
+                .ok()
+                .and_then(|e| e.retrain)
+                .map(|t| {
+                    let name = t.manifest.name;
+                    name.strip_suffix(release_assets::RETRAIN_MANIFEST_SUFFIX)
+                        .map_or(name.clone(), str::to_owned)
+                }),
+        })
+        .collect();
+        let mut checked = outcome(None, Vec::new(), current);
+        if model_bytes + plan_bytes > 0 || !releases.is_empty() {
+            checked.plan = Some(UpdatePlan {
+                releases,
+                bytes: model_bytes + plan_bytes,
+                model_bytes,
+                model_label: profile.label.clone(),
+            });
+        }
+        return Ok(checked);
+    }
 
     fs::create_dir_all(&incoming)
         .map_err(|e| local(format!("cannot create {}: {e}", incoming.display())))?;
