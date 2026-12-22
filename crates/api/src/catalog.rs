@@ -451,6 +451,9 @@ pub struct CatalogStore {
     migration_revision: i64,
     history: Vec<(String, Value)>,
     profiles: Vec<CatalogProfile>,
+    /// False: a refresh is kept in memory only (a check-only run on a folder that does not
+    /// exist yet writes nothing).
+    persist: bool,
 }
 
 impl CatalogStore {
@@ -464,6 +467,7 @@ impl CatalogStore {
             migration_revision: 0,
             history: Vec::new(),
             profiles: Vec::new(),
+            persist: true,
         }
     }
 
@@ -538,7 +542,7 @@ impl CatalogStore {
     /// profile any catalogue named before.
     pub fn refresh(&mut self, raw: &str) -> Result<()> {
         let catalog = Catalog::parse(raw)?;
-        let _lock = CacheLock::take(&self.path);
+        let _lock = self.persist.then(|| CacheLock::take(&self.path));
         // A valid trusted response can repair a corrupt cache; keep in-memory history.
         let _ = self.load();
         if let Some(previous) = self.current.as_ref().filter(|_| self.has_current_source()) {
@@ -562,7 +566,9 @@ impl CatalogStore {
         } else {
             0
         };
-        self.write(&catalog, &history, migration)?;
+        if self.persist {
+            self.write(&catalog, &history, migration)?;
+        }
         self.current = Some(catalog);
         self.source_revision = Some(self.source.clone());
         self.migration_revision = migration;
@@ -671,8 +677,15 @@ pub(crate) fn fetch(client: &dyn HttpClient, url: &str) -> Result<String> {
 
 /// The store for `vectors_dir`, loaded, then refreshed from `url`; a failed or refused
 /// refresh is logged and the last good catalogue stays (`_refreshCatalog`).
-pub(crate) fn refreshed(vectors_dir: &Path, url: &str, client: &dyn HttpClient) -> CatalogStore {
+/// `persist` false: nothing is written (the cache stays as it was, or absent).
+pub(crate) fn refreshed(
+    vectors_dir: &Path,
+    url: &str,
+    client: &dyn HttpClient,
+    persist: bool,
+) -> CatalogStore {
     let mut store = CatalogStore::new(vectors_dir, url);
+    store.persist = persist;
     if let Err(error) = store.load() {
         log::warn!("semantic catalogue cache: {error}");
     }
@@ -852,11 +865,13 @@ mod tests {
         CatalogStore::new(&dir, "https://x/c.json")
             .refresh(&revised(7, |_| {}))
             .unwrap();
-        let store = refreshed(&dir, "https://x/c.json", &Offline);
+        let store = refreshed(&dir, "https://x/c.json", &Offline, true);
         assert_eq!(store.current.as_ref().unwrap().revision, 7);
-        assert!(refreshed(&scratch("never"), "https://x/c.json", &Offline)
-            .current
-            .is_none());
+        assert!(
+            refreshed(&scratch("never"), "https://x/c.json", &Offline, true)
+                .current
+                .is_none()
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

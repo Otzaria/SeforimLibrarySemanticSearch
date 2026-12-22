@@ -1297,9 +1297,13 @@ struct Exclusive {
 }
 
 impl Exclusive {
-    fn take(vectors_dir: &Path, cancel: &CancellationToken) -> Result<Self> {
-        fs::create_dir_all(vectors_dir)
-            .map_err(|e| local(format!("cannot create {}: {e}", vectors_dir.display())))?;
+    /// `read_only`: a check-only run on a folder that does not exist: the folder is not
+    /// created and no lock file is written (one check at a time in this process still holds).
+    fn take(vectors_dir: &Path, cancel: &CancellationToken, read_only: bool) -> Result<Self> {
+        if !read_only {
+            fs::create_dir_all(vectors_dir)
+                .map_err(|e| local(format!("cannot create {}: {e}", vectors_dir.display())))?;
+        }
         let key = set_key(vectors_dir);
         let (running, freed) = &*RUNNING;
         let mut sets = running.lock().unwrap_or_else(|e| e.into_inner());
@@ -1311,6 +1315,10 @@ impl Exclusive {
                 .wait_timeout(sets, Duration::from_millis(100))
                 .unwrap_or_else(|e| e.into_inner())
                 .0;
+        }
+        if read_only {
+            sets.insert(key.clone());
+            return Ok(Self { key, file: None });
         }
         let path = vectors_dir.join(UPDATE_LOCK);
         let file = FileLock::try_take(&path)
@@ -1348,13 +1356,21 @@ pub fn check_for_updates(
     progress: &Mutex<Progress>,
     cancel: &CancellationToken,
 ) -> Result<UpdateOutcome> {
-    let _exclusive = Exclusive::take(&request.vectors_dir, cancel)?;
+    // A check-only run writes nothing into a folder that is not there yet: the host may
+    // show a plan for a folder it never installs into.
+    let read_only = request.check_only && !request.vectors_dir.exists();
+    let _exclusive = Exclusive::take(&request.vectors_dir, cancel, read_only)?;
     let set =
         |f: &dyn Fn(&mut Progress)| f(&mut progress.lock().unwrap_or_else(|e| e.into_inner()));
     set(&|p| p.phase = UpdatePhase::Index);
     let vectors_dir = &request.vectors_dir;
     let client = request.client();
-    let store = catalog::refreshed(vectors_dir, &request.catalog_url, client.as_ref());
+    let store = catalog::refreshed(
+        vectors_dir,
+        &request.catalog_url,
+        client.as_ref(),
+        !read_only,
+    );
     let profile = store
         .preferred()
         .cloned()

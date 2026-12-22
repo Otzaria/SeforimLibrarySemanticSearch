@@ -1152,6 +1152,12 @@ mod with_fixture {
         assert_eq!(plan.bytes, plan.model_bytes + plan.releases[0].bytes);
         assert_eq!(downloads(fixture.github.log()), Vec::<String>::new());
         assert!(Engine::vectors_info(&fresh).unwrap().is_none());
+        // A check-only run on a folder that is not there writes nothing: not even the folder.
+        assert!(
+            !fresh.exists(),
+            "a check-only run created {}",
+            fresh.display()
+        );
 
         // The update the plan described installs what it named.
         let done = run(&request(&vectors, &fixture, 31)).unwrap();
