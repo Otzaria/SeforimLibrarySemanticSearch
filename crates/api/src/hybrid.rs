@@ -344,6 +344,12 @@ fn params(request: &HybridRequest) -> Result<HybridSearchParams> {
     })
 }
 
+/// The alias penalty of the ranking a search with `params` uses (what the resolver's record
+/// scores an alias occurrence by, as the coordinator does).
+fn alias_penalty(params: &HybridSearchParams) -> Result<f32> {
+    Ok(otzaria_semantic_search::hybrid::coordinator::ranking_profile_of(params)?.alias_penalty)
+}
+
 fn run(
     coordinator: &HybridCoordinator,
     request: &HybridRequest,
@@ -376,7 +382,7 @@ fn run(
             HybridMode::Lexical => {}
         }
     }
-    let recording = RecordingResolver::new(resolver);
+    let recording = RecordingResolver::new(resolver, alias_penalty(&params)?);
     let result: HybridSearchResult =
         coordinator.search_cancellable(&request.query, lexical, &params, &recording, cancel)?;
     Ok(finish(&result, &recording, generation))
@@ -427,7 +433,11 @@ fn run_parallel<E>(
             cancel,
         ));
     }
-    let recording = RecordingResolver::new(resolver);
+    let alias = match alias_penalty(&params) {
+        Ok(alias) => alias,
+        Err(e) => return Ok(Err(e)),
+    };
+    let recording = RecordingResolver::new(resolver, alias);
     let shared = &recording;
     // The semantic side stops with the search, and at once when the word search fails.
     let semantic_cancel = cancel.child();
@@ -486,12 +496,17 @@ fn finish(
                 .merged
                 .iter()
                 .filter_map(|line| {
-                    let found = recording.semantic_of(&line.file_path, line.segment);
+                    // The score fusion took for the line (none when it took none from the
+                    // semantic side), and the window of that same occurrence.
                     Some(GroupedLine {
                         book_id: book_id_of(&line.file_path)?,
                         line_index: line.segment,
-                        semantic_score: found.map(|(_, score)| score),
-                        window: found.map(|(window, _)| window),
+                        semantic_score: line.semantic_score,
+                        window: line.semantic_score.map(|_| {
+                            recording
+                                .window_of(&line.file_path, line.segment)
+                                .unwrap_or(0)
+                        }),
                     })
                 })
                 .collect(),

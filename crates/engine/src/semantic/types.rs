@@ -566,6 +566,10 @@ pub struct FusedSibling {
     pub segment: u64,
     pub is_pdf: bool,
     pub file_path: String,
+    /// The sibling's own vector score as fusion took it; `None` when fusion did not take it
+    /// from the semantic side.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub semantic_score: Option<f32>,
 }
 
 /// A grouped set of fused results, collapsed by some criteria.
@@ -603,6 +607,10 @@ pub struct HybridMergedSibling {
     pub segment: u64,
     pub is_pdf: bool,
     pub file_path: String,
+    /// The sibling's own vector score as fusion took it (the best occurrence, penalties
+    /// applied); `None` when fusion did not take it from the semantic side.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub semantic_score: Option<f32>,
 }
 
 /// An individual hybrid search result item, structured for frontend compatibility.

@@ -755,7 +755,9 @@ impl Engine {
             query_vector,
             ..Default::default()
         };
-        let recording = RecordingResolver::new(resolver);
+        let alias = otzaria_semantic_search::hybrid::coordinator::ranking_profile_of(&params)?
+            .alias_penalty;
+        let recording = RecordingResolver::new(resolver, alias);
         let result =
             self.coordinator
                 .search_cancellable(query, Vec::new(), &params, &recording, cancel)?;

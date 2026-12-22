@@ -1073,20 +1073,7 @@ impl HybridCoordinator {
         let started = std::time::Instant::now();
         let requested = params.force_mode.unwrap_or(SearchMode::Hybrid);
         let flags = params.feature_flags.clone().unwrap_or_default();
-        let ranking_profile = match &params.ranking {
-            // Refused here, before anything is looked up or computed: a parameter out of
-            // range would otherwise rank, silently, by whatever the arithmetic made of it.
-            Some(ranking) => {
-                ranking.validate()?;
-                let mut ranking = ranking.clone();
-                flags.apply(&mut ranking);
-                ranking
-            }
-            None => {
-                let selected_profile = params.profile.unwrap_or(SearchProfile::Balanced);
-                FeatureFlags::resolve(selected_profile, &flags)
-            }
-        };
+        let ranking_profile = ranking_profile_of(params)?;
         let normalized_query = self.normalizer.normalize(query);
         let query_features = analyze_query(&normalized_query);
         let requested_alpha = ranking_profile
@@ -1334,6 +1321,7 @@ impl HybridCoordinator {
                                 segment: s.segment,
                                 is_pdf: s.is_pdf,
                                 file_path: s.file_path,
+                                semantic_score: s.semantic_score,
                             })
                             .collect();
                         into_result_item(group.representative, group.group_count, merged)
@@ -1983,6 +1971,28 @@ fn count_u32(count: usize) -> u32 {
 
 fn no_semantic_index() -> SemanticSearchError {
     SemanticSearchError::Config("no semantic index is configured".to_string())
+}
+
+/// The ranking a search with `params` uses: its own (validated, with its feature flags), or its
+/// profile's.
+pub fn ranking_profile_of(
+    params: &HybridSearchParams,
+) -> Result<RankingProfile, SemanticSearchError> {
+    let flags = params.feature_flags.clone().unwrap_or_default();
+    Ok(match &params.ranking {
+        // Refused here, before anything is looked up or computed: a parameter out of
+        // range would otherwise rank, silently, by whatever the arithmetic made of it.
+        Some(ranking) => {
+            ranking.validate()?;
+            let mut ranking = ranking.clone();
+            flags.apply(&mut ranking);
+            ranking
+        }
+        None => {
+            let selected_profile = params.profile.unwrap_or(SearchProfile::Balanced);
+            FeatureFlags::resolve(selected_profile, &flags)
+        }
+    })
 }
 
 /// Convert a fused candidate into the frontend-facing result item.

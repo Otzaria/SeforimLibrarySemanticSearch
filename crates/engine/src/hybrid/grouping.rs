@@ -16,9 +16,11 @@ use std::collections::HashMap;
 pub const MAX_SIBLINGS_PER_GROUP: usize = 10;
 
 /// Helper to convert a FusedCandidate into a FusedSibling,
-/// preserving identity and location but dropping full text/scores.
+/// preserving identity, location and its own vector score but dropping full text and the
+/// other scores.
 fn into_sibling(candidate: FusedCandidate) -> FusedSibling {
     FusedSibling {
+        semantic_score: candidate.raw_semantic_score,
         title: candidate.title,
         reference: candidate.reference,
         line_id: candidate.line_id,

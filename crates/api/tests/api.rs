@@ -318,6 +318,100 @@ mod with_fixture {
         assert!(Engine::vectors_info(&vectors).unwrap().is_none());
     }
 
+    /// A grouped line's semantic score and window are the ones fusion took for the line: the
+    /// same as the line's own when it is not grouped (none when fusion left its vector out,
+    /// as RRF does with the lowest one), and the window of that same occurrence.
+    #[test]
+    fn grouped_lines_carry_the_scores_fusion_took() {
+        let (_scratch, _fixture, _vectors, engine) = installed("grouped-scores");
+        let query = fixture::LINES[1].1;
+        let semantic = engine
+            .hybrid_search(
+                &HybridRequest {
+                    // Few lines: every one fits in its group's listed siblings.
+                    k: 10,
+                    mode: HybridMode::Semantic,
+                    ..HybridRequest::new(query)
+                },
+                &[],
+                &never(),
+            )
+            .unwrap();
+        assert!(semantic.hits.len() > 2, "{:?}", semantic.hits);
+        // Every line the semantic side found is found by the words too, in one section per book.
+        let hits: Vec<LexicalHit> = semantic
+            .hits
+            .iter()
+            .map(|h| LexicalHit {
+                book_id: h.book_id,
+                line_index: h.line_index,
+                score: 1.0,
+                text: String::new(),
+                section: h.book_id,
+                line_hash: 0,
+                facets: Vec::new(),
+            })
+            .collect();
+        // A threshold between the semantic scores: RRF leaves the vectors under it out.
+        let middle = semantic.hits[semantic.hits.len() / 2]
+            .semantic_score
+            .unwrap();
+        let request = HybridRequest {
+            k: 50,
+            ranking: Some(RankingProfile {
+                fusion_strategy: FusionStrategy::RRF { k: 60 },
+                semantic_threshold: (middle + 1.0) / 2.0,
+                ..RankingProfile::from_profile(SearchProfile::Balanced)
+            }),
+            ..HybridRequest::new(query)
+        };
+        let flat = engine.hybrid_search(&request, &hits, &never()).unwrap();
+        let own: std::collections::HashMap<(u64, u64), (Option<f32>, Option<u8>)> = flat
+            .hits
+            .iter()
+            .map(|h| ((h.book_id, h.line_index), (h.semantic_score, h.window)))
+            .collect();
+        assert!(
+            own.values().any(|(s, _)| s.is_none()),
+            "RRF leaves the vectors under the threshold out"
+        );
+        let grouped = engine
+            .hybrid_search(
+                &HybridRequest {
+                    grouping: Some(HybridGrouping::SameSection),
+                    ..request.clone()
+                },
+                &hits,
+                &never(),
+            )
+            .unwrap();
+        let mut seen = 0;
+        for hit in &grouped.hits {
+            assert_eq!(
+                own[&(hit.book_id, hit.line_index)],
+                (hit.semantic_score, hit.window)
+            );
+            for line in &hit.merged {
+                assert_eq!(
+                    own[&(line.book_id, line.line_index)],
+                    (line.semantic_score, line.window),
+                    "{line:?}"
+                );
+                seen += 1;
+            }
+        }
+        assert!(seen > 0, "{:?}", grouped.hits);
+        assert!(
+            grouped
+                .hits
+                .iter()
+                .flat_map(|h| h.merged.iter())
+                .any(|l| l.semantic_score.is_none()),
+            "a grouped line fusion left the vector of: {:?}",
+            grouped.hits
+        );
+    }
+
     /// The host's word-search hits and the set's hits, ranked as one list by the coordinator.
     #[test]
     fn hybrid_search_ranks_both_sides_as_one_list() {

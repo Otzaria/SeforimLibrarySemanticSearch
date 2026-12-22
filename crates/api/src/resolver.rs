@@ -9,6 +9,7 @@
 
 use line_keys::{DirectorySource, KeyFileResolver};
 use otzaria_semantic_search::cancellation::CancellationToken;
+use otzaria_semantic_search::semantic::oxv::occurrence::ALIAS_WINDOW;
 use otzaria_semantic_search::semantic::resolve::{
     BookSet, CandidateResolver, ResolveError, ResolvedLine, SelectedSlot, SlotRef, VectorHit,
 };
@@ -61,33 +62,34 @@ pub fn book_id_of(key: &str) -> Option<u64> {
     key.strip_prefix("id:")?.parse().ok()
 }
 
-/// Passes every question to `inner` and remembers the window and best vector score of each line
-/// it resolves, which the coordinator's result does not carry (for grouped lines not at all).
+/// Passes every question to `inner` and remembers, for each line it resolves, the window of the
+/// line's best occurrence, which the coordinator's result does not carry. "Best" is the
+/// coordinator's own score of an occurrence (`candidates_of`: the vector's score, its applied
+/// penalty back, less the window's or the alias penalty), so the window recorded is the one of
+/// the occurrence fusion scored the line by.
 pub(crate) struct RecordingResolver<'a> {
     pub inner: &'a dyn CandidateResolver,
-    pub windows: Mutex<HashMap<(String, u64), (u8, f32)>>,
+    /// The search's alias penalty (its ranking profile's).
+    alias_penalty: f32,
+    windows: Mutex<HashMap<(String, u64), (u8, f32)>>,
 }
 
 impl<'a> RecordingResolver<'a> {
-    pub fn new(inner: &'a dyn CandidateResolver) -> Self {
+    pub fn new(inner: &'a dyn CandidateResolver, alias_penalty: f32) -> Self {
         Self {
             inner,
+            alias_penalty,
             windows: Mutex::new(HashMap::new()),
         }
     }
 
+    /// The window of the line's best occurrence, when the semantic side resolved the line.
     pub fn window_of(&self, book: &str, line: u64) -> Option<u8> {
-        self.semantic_of(book, line).map(|(window, _)| window)
-    }
-
-    /// The window of the line's best-scoring vector and that score, when the semantic side
-    /// resolved the line.
-    pub fn semantic_of(&self, book: &str, line: u64) -> Option<(u8, f32)> {
         self.windows
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .get(&(book.to_string(), line))
-            .copied()
+            .map(|&(window, _)| window)
     }
 }
 
@@ -121,9 +123,16 @@ impl CandidateResolver for RecordingResolver<'_> {
         let lines = self.inner.resolve(hits, filters, cancel)?;
         let mut windows = self.windows.lock().unwrap_or_else(|e| e.into_inner());
         for line in &lines {
-            let score = hits
-                .get(line.hit as usize)
-                .map_or(f32::NEG_INFINITY, |h| h.score);
+            // A line of no hit the coordinator skips too.
+            let Some(hit) = hits.get(line.hit as usize) else {
+                continue;
+            };
+            let score = hit.score + hit.applied_penalty
+                - match line.window {
+                    0 => 0.0,
+                    ALIAS_WINDOW => self.alias_penalty,
+                    _ => hit.window_penalty,
+                };
             windows
                 .entry((line.file_path.clone(), line.segment))
                 .and_modify(|(window, best)| {
