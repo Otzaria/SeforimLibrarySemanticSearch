@@ -157,7 +157,7 @@ mod tests {
     #[test]
     fn test_strip_taamim() {
         // Includes cantillation
-        assert_eq!(strip_taamim("בְּרֵאשִׁ֖ית בָּרָ֣א אֱלֹהִ֑ים"), "בְּרֵאשִׁית בָּרָא אֱלֹהִים");
+        assert_eq!(strip_taamim("בְּרֵאשִׁ֖ית בָּרָ֣א אֱלֹקִ֑ים"), "בְּרֵאשִׁית בָּרָא אֱלֹקִים");
     }
 
     #[test]

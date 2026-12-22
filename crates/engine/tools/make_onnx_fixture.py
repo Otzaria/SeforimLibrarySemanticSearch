@@ -333,8 +333,8 @@ CASES = [
 # Every rule of the normalizer, alone and together, through the regex engine.
 UNIGRAM_CASES = [
     ("plain", "בראשית ברא אלקים את השמים ואת הארץ"),
-    ("points", "בְּרֵאשִׁית בָּרָא אֱלֹהִים"),
-    ("cantillation", "בְּרֵאשִׁ֖ית בָּרָ֣א אֱלֹהִ֑ים אֵ֥ת הַשָּׁמַ֖יִם"),
+    ("points", "בְּרֵאשִׁית בָּרָא אֱלֹקִים"),
+    ("cantillation", "בְּרֵאשִׁ֖ית בָּרָ֣א אֱלֹקִ֑ים אֵ֥ת הַשָּׁמַ֖יִם"),
     ("sof_pasuq_and_meteg", "וְאֵ֥ת הָאָֽרֶץ׃"),
     ("maqaf_and_dashes", "אֶת־הַשָּׁמַיִם – ואת — הארץ − 1"),
     ("geresh_and_gershayim", "ר׳ משה ז״ל ‘ישראל’ “תורה”"),

@@ -43,7 +43,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut texts = vec![
         "שלום עולם".to_string(),
         "  <b>ש״ס</b>&nbsp;ר׳  ".to_string(),
-        "בְּרֵאשִׁית בָּרָא אֱלֹהִים".to_string(),
+        "בְּרֵאשִׁית בָּרָא אֱלֹקִים".to_string(),
         "&amp;lt; &#x05D0; &#0;".to_string(),
         "query: &#x41; <abc".to_string(),
     ];
