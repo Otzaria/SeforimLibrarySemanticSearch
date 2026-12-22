@@ -554,7 +554,42 @@ fn a_build_in_any_budget_writes_the_same_directory_and_other_inputs_rebuild_it()
     let other = Extras::new(42, Vec::new(), vec![]);
     assert!(KeyDirectory::open(&out, Arc::clone(&file), &other, &sources).is_err());
     KeyDirectory::open_or_build(&out, Arc::clone(&file), &other, &sources).unwrap();
-    assert!(KeyDirectory::open(&out, file, &other, &sources).is_ok());
+    assert!(KeyDirectory::open(&out, Arc::clone(&file), &other, &sources).is_ok());
+
+    // A folder that refuses the directory gets one built in memory, with nothing written
+    // anywhere else (the host chooses every folder), and the same as the one in a file. The
+    // index leaves out 9001, so the short line takes 1007's vector: an odd count of alias
+    // windows, whose directory length is no whole number of words.
+    let without_short: Vec<u64> = keys.iter().copied().filter(|&k| k != 9001).collect();
+    let layout = index(&dir, "no-short.ivf.faiss", &without_short);
+    let sources = [Source {
+        id: &id,
+        layout: &layout,
+    }];
+    let on_disk_path = dir.at("no-short.okd");
+    directory::build(
+        &file,
+        &extras,
+        &sources,
+        &on_disk_path,
+        directory::DEFAULT_BUDGET,
+    )
+    .unwrap();
+    let on_disk = KeyDirectory::open(&on_disk_path, Arc::clone(&file), &extras, &sources).unwrap();
+    let aliases = on_disk.aliases_of(1007).len();
+    assert_eq!(aliases % 2, 1, "{aliases} alias windows");
+    assert_ne!(std::fs::metadata(&on_disk_path).unwrap().len() % 8, 0);
+    let nowhere = dir.at("no-such-folder").join("keys.okd");
+    let in_memory = KeyDirectory::open_or_build(&nowhere, file, &extras, &sources).unwrap();
+    assert!(!dir.at("no-such-folder").exists());
+    assert_eq!(in_memory.codes(), on_disk.codes());
+    assert_eq!(in_memory.aliases_of(1007), on_disk.aliases_of(1007));
+    for key in &keys {
+        assert_eq!(
+            in_memory.windows_of(*key).collect::<Vec<_>>(),
+            on_disk.windows_of(*key).collect::<Vec<_>>()
+        );
+    }
 }
 
 #[test]

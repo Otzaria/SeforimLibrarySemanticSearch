@@ -1030,21 +1030,48 @@ fn build_session_as_with_kernel_policy(
         .commit_from_file(graph)
 }
 
-/// A copy of a graph with int8 arithmetic ([`with_int8_arithmetic`]) in the temporary
-/// directory, removed when dropped. Mapped and streamed: with the graph read into the heap,
-/// or its rewrite built there, the process stayed ~420 MB larger (M4, ONNX Runtime 1.28).
+/// A copy of a graph with int8 arithmetic ([`with_int8_arithmetic`]) beside the graph, in
+/// the package folder the host installed, removed when dropped. Never in a temporary or other
+/// folder of the engine's choosing: the host chooses every folder the engine writes to. Beside
+/// the graph, too, the copy finds the graph's external-data files by the same relative names.
+/// Mapped and streamed: with the graph read into the heap, or its rewrite built there, the
+/// process stayed ~420 MB larger (M4, ONNX Runtime 1.28).
 struct Int8Graph(PathBuf);
 
 impl Int8Graph {
+    /// What a copy's file name adds to the graph's: `<graph>.int8-<pid>-<n>.onnx`.
+    const MARK: &'static str = ".int8-";
+    /// A copy is needed only while the backend loads, seconds; one this old is what a process
+    /// that ended while loading left.
+    const STALE: std::time::Duration = std::time::Duration::from_secs(60 * 60);
+
     /// `None` for a graph with nothing to change.
     fn of(graph: &Path) -> std::io::Result<Option<Self>> {
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let model = unsafe { memmap2::Mmap::map(&std::fs::File::open(graph)?)? };
-        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let copy = Self(
-            std::env::temp_dir().join(format!("otzaria-int8-{}-{n}.onnx", std::process::id())),
-        );
-        let mut out = std::io::BufWriter::new(std::fs::File::create(&copy.0)?);
+        let name = graph
+            .file_name()
+            .ok_or_else(|| std::io::Error::other("the graph path names no file"))?
+            .to_string_lossy()
+            .into_owned();
+        let dir = onnx_package_root(graph);
+        Self::remove_stale(&dir, &name);
+        // A name no other copy has: another process may share the folder, and even the pid
+        // (another container's), so the file is created only where none is.
+        let (copy, file) = loop {
+            let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let path = dir.join(format!(
+                "{name}{}{}-{n}.onnx",
+                Self::MARK,
+                std::process::id()
+            ));
+            match std::fs::File::create_new(&path) {
+                Ok(file) => break (Self(path), file),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(e),
+            }
+        };
+        let mut out = std::io::BufWriter::new(file);
         if !write_with_int8_arithmetic(&model, &mut out)? {
             return Ok(None);
         }
@@ -1052,6 +1079,32 @@ impl Int8Graph {
             .map_err(std::io::IntoInnerError::into_error)?
             .sync_all()?;
         Ok(Some(copy))
+    }
+
+    /// Removes the copies of `name` in `dir` older than [`Self::STALE`]; a newer one may be
+    /// another process's, loading now.
+    fn remove_stale(dir: &Path, name: &str) {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        let prefix = format!("{name}{}", Self::MARK);
+        for entry in entries.flatten() {
+            let file = entry.file_name().to_string_lossy().into_owned();
+            if !(file.starts_with(&prefix) && file.ends_with(".onnx")) {
+                continue;
+            }
+            let old = entry
+                .metadata()
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|at| at.elapsed().ok())
+                .is_some_and(|age| age > Self::STALE);
+            if old {
+                if let Err(e) = std::fs::remove_file(entry.path()) {
+                    log::warn!("could not remove {}: {e}", entry.path().display());
+                }
+            }
+        }
     }
 }
 
@@ -1588,7 +1641,9 @@ impl OnnxBackend {
         };
         let int8_graph = if deployment.int8_arithmetic {
             Int8Graph::of(graph).map_err(|e| {
-                invalid(format!("could not copy the graph for int8 arithmetic: {e}"))
+                invalid(format!(
+                    "could not write the int8 copy of the graph beside it: {e}"
+                ))
             })?
         } else {
             None
@@ -3520,6 +3575,71 @@ mod tests {
         );
         let fixture = std::fs::read(fixture("dynamic.onnx")).unwrap();
         assert_eq!(with_int8_arithmetic(&fixture), None, "no MatMulNBits");
+    }
+
+    /// The int8 copy is written beside the graph (the host's folder, never a temporary one),
+    /// removed when dropped; a leftover older than an hour goes, a newer one stays.
+    #[test]
+    fn the_int8_copy_lives_beside_the_graph_and_leftovers_are_cleared() {
+        fn field(number: u8, payload: &[u8]) -> Vec<u8> {
+            let mut out = vec![(number << 3) | 2, payload.len() as u8];
+            out.extend_from_slice(payload);
+            out
+        }
+        let matmul = [field(1, b"x"), field(4, b"MatMulNBits")].concat();
+        let model = [
+            vec![0x08, 0x09],
+            field(7, &[field(1, &matmul), field(2, b"g")].concat()),
+        ]
+        .concat();
+        let dir = TempDir::new("int8_copy");
+        let graph = dir.0.join("model.onnx");
+        std::fs::write(&graph, &model).unwrap();
+        let stale = dir.0.join("model.onnx.int8-1-0.onnx");
+        let fresh = dir.0.join("model.onnx.int8-2-0.onnx");
+        let other = dir.0.join("other.onnx.int8-1-0.onnx");
+        for path in [&stale, &fresh, &other] {
+            std::fs::write(path, b"left over").unwrap();
+        }
+        let two_hours_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(7200);
+        for path in [&stale, &other] {
+            std::fs::File::options()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_modified(two_hours_ago)
+                .unwrap();
+        }
+
+        let copy = Int8Graph::of(&graph).unwrap().expect("one node to mark");
+        assert_eq!(copy.0.parent(), Some(dir.0.as_path()));
+        let name = copy.0.file_name().unwrap().to_string_lossy().into_owned();
+        assert!(
+            name.starts_with("model.onnx.int8-") && name.ends_with(".onnx"),
+            "{name}"
+        );
+        assert_eq!(
+            std::fs::read(&copy.0).unwrap(),
+            with_int8_arithmetic(&model).unwrap()
+        );
+        assert!(!stale.exists(), "an hour-old copy of this graph is removed");
+        assert!(fresh.exists(), "a newer one may be another process's");
+        assert!(other.exists(), "another graph's copies are not this one's");
+        let path = copy.0.clone();
+        drop(copy);
+        assert!(!path.exists());
+
+        // Nothing to change: no copy, and nothing left beside the graph.
+        let plain = dir.0.join("plain.onnx");
+        std::fs::write(&plain, [vec![0x08, 0x09], field(7, b"\x12\x01g")].concat()).unwrap();
+        assert!(Int8Graph::of(&plain).unwrap().is_none());
+        let left: Vec<_> = std::fs::read_dir(&dir.0)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with("plain.onnx.int8-"))
+            .collect();
+        assert!(left.is_empty(), "{left:?}");
     }
 
     #[test]

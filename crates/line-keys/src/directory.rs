@@ -213,6 +213,23 @@ fn write(
     partial: &Path,
     budget: usize,
 ) -> Result<DirectorySummary, Error> {
+    let file = BufWriter::with_capacity(1 << 20, File::create(partial)?);
+    let (summary, file) = write_to(keys, extras, sources, file, budget)?;
+    let file = file.into_inner().map_err(|e| Error::from(e.into_error()))?;
+    file.set_len(summary.bytes)?;
+    file.sync_all()?;
+    Ok(summary)
+}
+
+/// The directory of these inputs written into `file` from its start; returns `file` after
+/// the last byte, which is at [`DirectorySummary::bytes`].
+fn write_to<W: Write + Seek>(
+    keys: &KeyFile,
+    extras: &Extras,
+    sources: &[Source<'_>],
+    mut file: W,
+    budget: usize,
+) -> Result<(DirectorySummary, W), Error> {
     let bases = window_bases(keys);
     let windows = u64::from(bases[bases.len() - 1]);
     if windows != keys.windows() || windows >= u64::from(NONE) {
@@ -265,7 +282,6 @@ fn write(
         }
     };
 
-    let mut file = BufWriter::with_capacity(1 << 20, File::create(partial)?);
     let buckets_at = HEADER as u64;
     let buckets_len = 4 * ((1u64 << BUCKET_BITS) + 1);
     let entries_at = (buckets_at + buckets_len).div_ceil(8) * 8;
@@ -417,11 +433,8 @@ fn write(
     header[HEADER - 4..].copy_from_slice(&crc.to_le_bytes());
     file.seek(SeekFrom::Start(0))?;
     file.write_all(&header)?;
-    let file = file.into_inner().map_err(|e| Error::from(e.into_error()))?;
-    file.set_len(end)?;
-    file.sync_all()?;
-    drop(file);
-    Ok(DirectorySummary {
+    file.seek(SeekFrom::Start(end))?;
+    let summary = DirectorySummary {
         bytes: end,
         windows,
         positions,
@@ -429,7 +442,8 @@ fn write(
         aliases: alias_inverse.len() as u64,
         dead,
         passes: groups as u32,
-    })
+    };
+    Ok((summary, file))
 }
 
 /// Of a short line's `owners`, the one held in window 0 by its nearest neighbour line —
@@ -459,7 +473,9 @@ fn nearest_owner(
 
 enum Data {
     Mapped(Mmap),
-    Owned(Vec<u64>),
+    /// The directory's bytes in whole words (aligned for the views), and its length: the
+    /// words round it up.
+    Owned(Vec<u64>, usize),
 }
 
 impl Data {
@@ -467,8 +483,8 @@ impl Data {
         match self {
             Self::Mapped(map) => map,
             // SAFETY: a `u64` buffer viewed as its bytes.
-            Self::Owned(words) => unsafe {
-                std::slice::from_raw_parts(words.as_ptr().cast::<u8>(), words.len() * 8)
+            Self::Owned(words, len) => unsafe {
+                std::slice::from_raw_parts(words.as_ptr().cast::<u8>(), (*len).min(words.len() * 8))
             },
         }
     }
@@ -550,21 +566,27 @@ impl KeyDirectory {
             Ok(_) => Self::open(path, keys, extras, sources),
             Err(error) => {
                 log::warn!("{}: built in memory ({error})", path.display());
-                let scratch = std::env::temp_dir().join(format!(
-                    "otzaria-keys-{}-{}.okd",
-                    std::process::id(),
-                    crc32fast::hash(path.to_string_lossy().as_bytes())
-                ));
-                build(&keys, extras, sources, &scratch, DEFAULT_BUDGET)?;
-                let bytes = std::fs::read(&scratch)?;
-                let _ = std::fs::remove_file(&scratch);
+                // In memory, not in a scratch file: the host chooses every folder the
+                // engine writes to, and the one it chose for this directory refused it.
+                let (summary, written) = write_to(
+                    &keys,
+                    extras,
+                    sources,
+                    std::io::Cursor::new(Vec::new()),
+                    DEFAULT_BUDGET,
+                )?;
+                // A gap the writer seeked over at the end reads as zeros, as in the file.
+                let mut bytes = written.into_inner();
+                bytes.resize(summary.bytes as usize, 0);
                 let mut words = vec![0u64; bytes.len().div_ceil(8)];
                 for (word, chunk) in words.iter_mut().zip(bytes.chunks(8)) {
                     let mut eight = [0u8; 8];
                     eight[..chunk.len()].copy_from_slice(chunk);
                     *word = u64::from_le_bytes(eight);
                 }
-                Self::from_data(Data::Owned(words), keys, extras, sources)
+                let len = bytes.len();
+                drop(bytes);
+                Self::from_data(Data::Owned(words, len), keys, extras, sources)
             }
         }
     }
