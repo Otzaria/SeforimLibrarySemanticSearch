@@ -460,6 +460,9 @@ impl From<&SemanticChunk> for VectorMetadata {
 pub struct SemanticCandidate {
     pub metadata: VectorMetadata,
     pub similarity_score: f32,
+    /// The window of the occurrence the score is of (0 = the line's own vector).
+    #[serde(default)]
+    pub window: u8,
 }
 
 /// A candidate result retrieved from the lexical (BM25) search.
@@ -535,6 +538,10 @@ pub struct FusedCandidate {
     pub raw_bm25_score: Option<f32>,
     pub normalized_bm25: Option<f32>,
     pub raw_semantic_score: Option<f32>,
+    /// The window of the occurrence [`Self::raw_semantic_score`] is of (0 = the line's own
+    /// vector; the alias window for a short line found through its neighbour's).
+    #[serde(default)]
+    pub semantic_window: Option<u8>,
     pub normalized_semantic: Option<f32>,
     pub fused_score: f32,
     /// The line's place among the semantic candidates fusion was handed — the scan's order,
@@ -570,6 +577,9 @@ pub struct FusedSibling {
     /// from the semantic side.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub semantic_score: Option<f32>,
+    /// The window of that occurrence.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub semantic_window: Option<u8>,
 }
 
 /// A grouped set of fused results, collapsed by some criteria.
@@ -611,6 +621,9 @@ pub struct HybridMergedSibling {
     /// applied); `None` when fusion did not take it from the semantic side.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub semantic_score: Option<f32>,
+    /// The window of that occurrence.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub semantic_window: Option<u8>,
 }
 
 /// An individual hybrid search result item, structured for frontend compatibility.

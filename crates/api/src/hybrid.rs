@@ -7,7 +7,7 @@
 
 use crate::engine::{book_keys, cancel_check, check_k, CancellationToken, Engine, MAX_K};
 use crate::error::{Error, Result};
-use crate::resolver::{book_id_of, book_key, RecordingResolver};
+use crate::resolver::{book_id_of, book_key};
 pub use otzaria_semantic_search::config::profiles::{
     FusionStrategy, QueryTypeAlphas, RankingProfile, SearchProfile,
 };
@@ -229,10 +229,11 @@ pub struct GroupedLine {
     pub book_id: u64,
     /// The line's `lineIndex` in its book.
     pub line_index: u64,
-    /// The line's best vector score, when the semantic side found it.
+    /// The line's vector score as fusion took it (the occurrence it scored the line by), when
+    /// fusion took one from the semantic side; none when it left the line's vector out.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub semantic_score: Option<f32>,
-    /// The window of that vector, when the semantic side found it.
+    /// The window of that occurrence.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub window: Option<u8>,
 }
@@ -344,12 +345,6 @@ fn params(request: &HybridRequest) -> Result<HybridSearchParams> {
     })
 }
 
-/// The alias penalty of the ranking a search with `params` uses (what the resolver's record
-/// scores an alias occurrence by, as the coordinator does).
-fn alias_penalty(params: &HybridSearchParams) -> Result<f32> {
-    Ok(otzaria_semantic_search::hybrid::coordinator::ranking_profile_of(params)?.alias_penalty)
-}
-
 fn run(
     coordinator: &HybridCoordinator,
     request: &HybridRequest,
@@ -382,10 +377,9 @@ fn run(
             HybridMode::Lexical => {}
         }
     }
-    let recording = RecordingResolver::new(resolver, alias_penalty(&params)?);
     let result: HybridSearchResult =
-        coordinator.search_cancellable(&request.query, lexical, &params, &recording, cancel)?;
-    Ok(finish(&result, &recording, generation))
+        coordinator.search_cancellable(&request.query, lexical, &params, resolver, cancel)?;
+    Ok(finish(&result, generation))
 }
 
 /// The semantic half of a search, for [`run_parallel`]: the votes' vector, then the
@@ -433,12 +427,7 @@ fn run_parallel<E>(
             cancel,
         ));
     }
-    let alias = match alias_penalty(&params) {
-        Ok(alias) => alias,
-        Err(e) => return Ok(Err(e)),
-    };
-    let recording = RecordingResolver::new(resolver, alias);
-    let shared = &recording;
+    let shared = resolver;
     // The semantic side stops with the search, and at once when the word search fails.
     let semantic_cancel = cancel.child();
     let semantic_token = &semantic_cancel;
@@ -465,17 +454,20 @@ fn run_parallel<E>(
         let (prepared, params) = prepared?;
         let lexical = candidates(&hits)?;
         let result = coordinator.fuse_prepared(lexical, prepared, &params, cancel)?;
-        Ok(finish(&result, &recording, generation))
+        Ok(finish(&result, generation))
     })();
     Ok(fused)
 }
 
+/// The window of the occurrence fusion scored `item` by, when it took one from the semantic side.
+pub(crate) fn window_of(
+    item: &otzaria_semantic_search::semantic::types::HybridResultItem,
+) -> Option<u8> {
+    item.provenance.as_ref().and_then(|p| p.semantic_window)
+}
+
 /// The coordinator's result as the API's: lines named by `(book.id, lineIndex)`.
-fn finish(
-    result: &HybridSearchResult,
-    recording: &RecordingResolver<'_>,
-    generation: u64,
-) -> HybridResult {
+fn finish(result: &HybridSearchResult, generation: u64) -> HybridResult {
     let hit = |item: &otzaria_semantic_search::semantic::types::HybridResultItem| {
         let book_id = book_id_of(&item.file_path)?;
         let semantic = item.semantic_score.is_some();
@@ -486,11 +478,7 @@ fn finish(
             score: item.fused_score,
             lexical_score: item.lexical_score,
             semantic_score: item.semantic_score,
-            window: semantic.then(|| {
-                recording
-                    .window_of(&item.file_path, item.segment)
-                    .unwrap_or(0)
-            }),
+            window: semantic.then(|| window_of(item)).flatten(),
             merged_count: item.merged_count,
             merged: item
                 .merged
@@ -502,11 +490,7 @@ fn finish(
                         book_id: book_id_of(&line.file_path)?,
                         line_index: line.segment,
                         semantic_score: line.semantic_score,
-                        window: line.semantic_score.map(|_| {
-                            recording
-                                .window_of(&line.file_path, line.segment)
-                                .unwrap_or(0)
-                        }),
+                        window: line.semantic_window,
                     })
                 })
                 .collect(),

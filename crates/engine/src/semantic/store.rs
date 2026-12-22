@@ -330,6 +330,7 @@ impl VectorStore {
                     .map(|record| SemanticCandidate {
                         metadata: record.metadata.clone(),
                         similarity_score: entry.score,
+                        window: 0,
                     })
             })
             .collect();

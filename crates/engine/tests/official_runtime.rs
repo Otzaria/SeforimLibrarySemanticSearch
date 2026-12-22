@@ -970,6 +970,73 @@ fn a_line_whose_text_changed_is_not_shown_for_the_old_vector() {
 /// query cache has to key on the resolver's generation: without it, a cached result would
 /// carry the ids from before the commit. And a reloaded vector set is a new generation of
 /// its own.
+/// [`FakeResolver`] that resolves every line as the alias of its neighbour's vector (a short line).
+struct Aliased(FakeResolver);
+
+impl CandidateResolver for Aliased {
+    fn generation(&self) -> u64 {
+        self.0.generation()
+    }
+
+    fn admissible_books(
+        &self,
+        filters: Option<&SearchFilters>,
+    ) -> Result<Option<BookSet>, ResolveError> {
+        self.0.admissible_books(filters)
+    }
+
+    fn resolve(
+        &self,
+        hits: &[VectorHit],
+        filters: Option<&SearchFilters>,
+        cancel: &CancellationToken,
+    ) -> Result<Vec<ResolvedLine>, ResolveError> {
+        let mut lines = self.0.resolve(hits, filters, cancel)?;
+        for line in &mut lines {
+            line.window = otzaria_semantic_search::semantic::oxv::occurrence::ALIAS_WINDOW;
+        }
+        Ok(lines)
+    }
+}
+
+/// The window fusion scored a line by is in its result (the occurrence's own, an alias's here),
+/// and a query-cache hit returns it unchanged.
+#[test]
+fn the_window_scored_is_in_the_result_and_the_cache_keeps_it() {
+    let dir = TempDir::new("window");
+    let (model_path, vectors) = install(&dir);
+    let coordinator = HybridCoordinator::with_official_index(open_official(&vectors, &model_path));
+    let resolver = Aliased(FakeResolver::of_the_corpus());
+    let cancel = CancellationToken::new();
+    let (line_id, _, text) = LINES[3];
+    let search = || {
+        coordinator
+            .search_cancellable(
+                text,
+                vec![],
+                &mode(SearchMode::SemanticOnly),
+                &resolver,
+                &cancel,
+            )
+            .unwrap()
+    };
+    let window = |r: &otzaria_semantic_search::semantic::types::HybridSearchResult| {
+        let first = &r.results[0];
+        (
+            first.id,
+            first.semantic_score,
+            first.provenance.as_ref().and_then(|p| p.semantic_window),
+        )
+    };
+    let first = search();
+    let alias = otzaria_semantic_search::semantic::oxv::occurrence::ALIAS_WINDOW;
+    assert_eq!(window(&first).0, line_id);
+    assert_eq!(window(&first).2, Some(alias));
+    let cached = search();
+    assert_eq!(coordinator.get_telemetry_snapshot().cache_hits, 1);
+    assert_eq!(window(&cached), window(&first));
+}
+
 #[test]
 fn the_query_cache_follows_the_index_and_the_vector_set() {
     let dir = TempDir::new("cache");

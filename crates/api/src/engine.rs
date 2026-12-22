@@ -4,7 +4,7 @@
 use crate::error::{Error, Result};
 use crate::highlight::{self, Highlight, HighlightRequest, QuickHighlights};
 use crate::model::{self, LicenseText};
-use crate::resolver::{book_id_of, book_key, resolver_for, RecordingResolver};
+use crate::resolver::{book_id_of, book_key, resolver_for};
 use crate::update::{Update, UpdateRequest};
 use line_keys::DirectorySource;
 pub use otzaria_semantic_search::cancellation::CancellationToken;
@@ -755,12 +755,9 @@ impl Engine {
             query_vector,
             ..Default::default()
         };
-        let alias = otzaria_semantic_search::hybrid::coordinator::ranking_profile_of(&params)?
-            .alias_penalty;
-        let recording = RecordingResolver::new(resolver, alias);
         let result =
             self.coordinator
-                .search_cancellable(query, Vec::new(), &params, &recording, cancel)?;
+                .search_cancellable(query, Vec::new(), &params, resolver, cancel)?;
         let hits = result
             .results
             .iter()
@@ -768,9 +765,7 @@ impl Engine {
                 Some(SearchHit {
                     book_id: book_id_of(&item.file_path)?,
                     line_index: item.segment,
-                    window: recording
-                        .window_of(&item.file_path, item.segment)
-                        .unwrap_or(0),
+                    window: crate::hybrid::window_of(item).unwrap_or(0),
                     score: item.semantic_score.unwrap_or(item.fused_score),
                 })
             })

@@ -21,6 +21,7 @@ pub const MAX_SIBLINGS_PER_GROUP: usize = 10;
 fn into_sibling(candidate: FusedCandidate) -> FusedSibling {
     FusedSibling {
         semantic_score: candidate.raw_semantic_score,
+        semantic_window: candidate.semantic_window,
         title: candidate.title,
         reference: candidate.reference,
         line_id: candidate.line_id,
@@ -155,6 +156,7 @@ mod tests {
             raw_bm25_score: Some(1.0),
             normalized_bm25: Some(1.0),
             raw_semantic_score: Some(1.0),
+            semantic_window: Some(0),
             normalized_semantic: Some(1.0),
             fused_score,
             semantic_position: None,

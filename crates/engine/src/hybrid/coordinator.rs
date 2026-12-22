@@ -515,6 +515,7 @@ fn candidates_of(
             resolved[line.hit as usize] = true;
             let key = hit.key.to_hex();
             Some(SemanticCandidate {
+                window: line.window,
                 metadata: VectorMetadata {
                     semantic_id: key.clone(),
                     source_doc_key: format!("{}#{}", line.file_path, line.segment),
@@ -1322,6 +1323,7 @@ impl HybridCoordinator {
                                 is_pdf: s.is_pdf,
                                 file_path: s.file_path,
                                 semantic_score: s.semantic_score,
+                                semantic_window: s.semantic_window,
                             })
                             .collect();
                         into_result_item(group.representative, group.group_count, merged)
@@ -1538,6 +1540,7 @@ impl HybridCoordinator {
                     raw_bm25_score: Some(candidate.bm25_score),
                     normalized_bm25: Some(normalized),
                     raw_semantic_score: None,
+                    semantic_window: None,
                     normalized_semantic: None,
                     fused_score,
                     semantic_position: None,
@@ -1581,6 +1584,7 @@ impl HybridCoordinator {
                 Some(existing) => {
                     existing.source = ResultSource::Both;
                     existing.raw_semantic_score = Some(candidate.similarity_score);
+                    existing.semantic_window = Some(candidate.window);
                     existing.normalized_semantic = Some(normalized);
                     existing.semantic_position = Some(position);
                     existing.fused_score += contribution + metadata_bonus;
@@ -1612,6 +1616,7 @@ impl HybridCoordinator {
                             raw_bm25_score: None,
                             normalized_bm25: None,
                             raw_semantic_score: Some(candidate.similarity_score),
+                            semantic_window: Some(candidate.window),
                             normalized_semantic: Some(normalized),
                             fused_score: contribution + metadata_bonus,
                             semantic_position: Some(position),
@@ -3350,6 +3355,7 @@ mod tests {
                     raw_bm25_score: Some(candidate.bm25_score),
                     normalized_bm25: Some(normalized),
                     raw_semantic_score: None,
+                    semantic_window: None,
                     normalized_semantic: None,
                     fused_score,
                     semantic_position: None,
@@ -3393,6 +3399,7 @@ mod tests {
                 Some(existing) => {
                     existing.source = ResultSource::Both;
                     existing.raw_semantic_score = Some(candidate.similarity_score);
+                    existing.semantic_window = Some(candidate.window);
                     existing.normalized_semantic = Some(normalized);
                     existing.semantic_position = Some(position);
                     existing.fused_score += contribution + metadata_bonus;
@@ -3421,6 +3428,7 @@ mod tests {
                             raw_bm25_score: None,
                             normalized_bm25: None,
                             raw_semantic_score: Some(candidate.similarity_score),
+                            semantic_window: Some(candidate.window),
                             normalized_semantic: Some(normalized),
                             fused_score: contribution + metadata_bonus,
                             semantic_position: Some(position),
@@ -3548,6 +3556,7 @@ mod tests {
         line_hash: u64,
     ) -> SemanticCandidate {
         SemanticCandidate {
+            window: 0,
             metadata: crate::semantic::types::VectorMetadata {
                 semantic_id: format!("{book}#{line_id}"),
                 source_book_key: book.to_string(),
@@ -3679,6 +3688,11 @@ mod tests {
             .collect();
         assert_eq!(scores[0].0, 10);
         assert!((scores[0].1 - 0.99).abs() < 1e-6 && (scores[1].1 - 0.89).abs() < 1e-6);
+        // Each candidate carries the window of its own occurrence.
+        assert_eq!(
+            candidates.iter().map(|c| c.window).collect::<Vec<_>>(),
+            [0, ALIAS_WINDOW]
+        );
     }
 
     #[test]

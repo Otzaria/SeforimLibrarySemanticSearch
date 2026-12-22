@@ -434,6 +434,7 @@ mod tests {
             raw_bm25_score: None,
             normalized_bm25: None,
             raw_semantic_score: None,
+            semantic_window: None,
             normalized_semantic: None,
             fused_score: score,
             semantic_position: position,
