@@ -393,6 +393,24 @@ mod with_fixture {
         let failed =
             engine.hybrid_search_with(&request, || Err::<Vec<LexicalHit>, _>("io"), &never());
         assert_eq!(failed.unwrap_err(), "io");
+        // A panic in the host's word search comes back as the panic (the semantic side stopped,
+        // the call does not hang), and the engine serves the next search.
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            engine.hybrid_search_with(
+                &request,
+                || -> std::result::Result<Vec<LexicalHit>, String> { panic!("word search") },
+                &never(),
+            )
+        }));
+        assert!(panicked.is_err());
+        assert_eq!(
+            engine
+                .hybrid_search_with(&request, || Ok::<_, String>(hits.to_vec()), &never())
+                .unwrap()
+                .unwrap()
+                .hits,
+            result.hits
+        );
         let lexical_only = engine
             .hybrid_search_with(
                 &HybridRequest {

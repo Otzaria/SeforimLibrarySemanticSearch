@@ -72,8 +72,9 @@ pub const SCAN_CHECK_INTERVAL: usize = 1024;
 #[derive(Clone, Default)]
 pub struct CancellationToken {
     cancelled: Arc<AtomicBool>,
-    /// The token this one was made from ([`Self::child`]): its cancel stops this one too.
-    parent: Option<Arc<AtomicBool>>,
+    /// The token this one was made from ([`Self::child`]), with its own parents: a cancel of
+    /// any of them stops this one too.
+    parent: Option<Box<CancellationToken>>,
 }
 
 impl CancellationToken {
@@ -97,7 +98,7 @@ impl CancellationToken {
     pub fn child(&self) -> Self {
         Self {
             cancelled: Arc::new(AtomicBool::new(false)),
-            parent: Some(self.cancelled.clone()),
+            parent: Some(Box::new(self.clone())),
         }
     }
 
@@ -116,10 +117,7 @@ impl CancellationToken {
     /// token it is a [`Self::child`] of).
     pub fn is_cancelled(&self) -> bool {
         self.cancelled.load(Ordering::Relaxed)
-            || self
-                .parent
-                .as_ref()
-                .is_some_and(|p| p.load(Ordering::Relaxed))
+            || self.parent.as_ref().is_some_and(|p| p.is_cancelled())
     }
 
     /// A checkpoint between two stages of a query.
@@ -340,5 +338,11 @@ mod tests {
         let other = parent.child();
         parent.cancel();
         assert!(other.is_cancelled() && other.clone().checkpoint().is_err());
+
+        // A grandchild stops with every token above it.
+        let root = CancellationToken::new();
+        let grandchild = root.child().child();
+        root.cancel();
+        assert!(grandchild.is_cancelled());
     }
 }

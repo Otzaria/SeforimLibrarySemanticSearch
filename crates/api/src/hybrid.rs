@@ -431,7 +431,11 @@ fn run_parallel<E>(
             let prepared = prepare(coordinator, request, &mut params, shared, semantic_token);
             (prepared, params)
         });
+        // A panic in the word search unwinds through this guard: the semantic side stops
+        // before the scope waits for it.
+        let guard = CancelOnDrop(&semantic_cancel);
         let hits = lexical();
+        std::mem::forget(guard);
         if hits.is_err() {
             semantic_cancel.cancel();
         }
@@ -594,5 +598,14 @@ impl Engine {
             0,
             cancel,
         )
+    }
+}
+
+/// Cancels its token when dropped (on a panic's unwinding; forgotten on the normal path).
+struct CancelOnDrop<'a>(&'a CancellationToken);
+
+impl Drop for CancelOnDrop<'_> {
+    fn drop(&mut self) {
+        self.0.cancel();
     }
 }
