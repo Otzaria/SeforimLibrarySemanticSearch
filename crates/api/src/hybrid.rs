@@ -11,7 +11,9 @@ use crate::resolver::{book_id_of, book_key, RecordingResolver};
 pub use otzaria_semantic_search::config::profiles::{
     FusionStrategy, QueryTypeAlphas, RankingProfile, SearchProfile,
 };
-use otzaria_semantic_search::hybrid::coordinator::{HybridCoordinator, HybridSearchParams};
+use otzaria_semantic_search::hybrid::coordinator::{
+    HybridCoordinator, HybridSearchParams, PreparedSemantic,
+};
 use otzaria_semantic_search::semantic::resolve::{CandidateResolver, NoResolver};
 use otzaria_semantic_search::semantic::types::{
     GroupingMode, HybridSearchResult, LexicalCandidate, ResultSource, SearchFilters, SearchMode,
@@ -371,6 +373,83 @@ fn run(
     let recording = RecordingResolver::new(resolver);
     let result: HybridSearchResult =
         coordinator.search_cancellable(&request.query, lexical, &params, &recording, cancel)?;
+    Ok(finish(&result, &recording, generation))
+}
+
+/// The semantic half of a search, for [`run_parallel`]: the votes' vector, then the
+/// embedding, scan and resolution.
+fn prepare(
+    coordinator: &HybridCoordinator,
+    request: &HybridRequest,
+    params: &mut HybridSearchParams,
+    resolver: &dyn CandidateResolver,
+    cancel: &CancellationToken,
+) -> Result<PreparedSemantic> {
+    params.query_vector = voted_query(coordinator, request, cancel)?;
+    Ok(coordinator.prepare_semantic(&request.query, params, resolver, cancel)?)
+}
+
+/// [`run`] with the host's word search (`lexical`) on this thread while the semantic side
+/// runs on another; the two meet in the coordinator's fusion. The outer error is the host's.
+fn run_parallel<E>(
+    coordinator: &HybridCoordinator,
+    request: &HybridRequest,
+    lexical: impl FnOnce() -> std::result::Result<Vec<LexicalHit>, E>,
+    resolver: &dyn CandidateResolver,
+    generation: u64,
+    cancel: &CancellationToken,
+) -> std::result::Result<Result<HybridResult>, E> {
+    if let Err(e) = cancel_check(cancel) {
+        return Ok(Err(e));
+    }
+    let mut params = match params(request) {
+        Ok(params) => params,
+        Err(e) => return Ok(Err(e)),
+    };
+    // Nothing for a semantic side to do: the host's search, then the serial path.
+    if request.mode == HybridMode::Lexical
+        || request.books.as_ref().is_some_and(Vec::is_empty)
+        || !coordinator.has_semantic_index()
+    {
+        let hits = lexical()?;
+        return Ok(run(
+            coordinator,
+            request,
+            &hits,
+            resolver,
+            generation,
+            cancel,
+        ));
+    }
+    let recording = RecordingResolver::new(resolver);
+    let shared = &recording;
+    let (hits, prepared) = std::thread::scope(|scope| {
+        let semantic = scope.spawn(move || {
+            let prepared = prepare(coordinator, request, &mut params, shared, cancel);
+            (prepared, params)
+        });
+        let hits = lexical();
+        let (prepared, params) = semantic
+            .join()
+            .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+        (hits, prepared.map(|p| (p, params)))
+    });
+    let hits = hits?;
+    let fused = (|| {
+        let (prepared, params) = prepared?;
+        let lexical = candidates(&hits)?;
+        let result = coordinator.fuse_prepared(lexical, prepared, &params, cancel)?;
+        Ok(finish(&result, &recording, generation))
+    })();
+    Ok(fused)
+}
+
+/// The coordinator's result as the API's: lines named by `(book.id, lineIndex)`.
+fn finish(
+    result: &HybridSearchResult,
+    recording: &RecordingResolver<'_>,
+    generation: u64,
+) -> HybridResult {
     let hit = |item: &otzaria_semantic_search::semantic::types::HybridResultItem| {
         let book_id = book_id_of(&item.file_path)?;
         let semantic = item.semantic_score.is_some();
@@ -399,16 +478,16 @@ fn run(
                 .collect(),
         })
     };
-    Ok(HybridResult {
+    HybridResult {
         hits: result.results.iter().filter_map(hit).collect(),
         total: result.total_count,
         group_count: result.group_count,
         mode: result.search_mode.into(),
         semantic_available: result.semantic_available,
-        fallback_reason: result.fallback_reason,
+        fallback_reason: result.fallback_reason.clone(),
         generation,
         latency_ms: result.latency_ms,
-    })
+    }
 }
 
 /// The query vector the votes move, or `None` without votes (or in `lexical` mode, or with
@@ -458,6 +537,32 @@ impl Engine {
             None => &NoResolver,
         };
         run(
+            &self.coordinator,
+            request,
+            lexical,
+            resolver,
+            self.generation(),
+            cancel,
+        )
+    }
+
+    /// [`Self::hybrid_search`] with the host's word search run beside the semantic side:
+    /// `lexical` runs on this thread while this set embeds and scans on another, then both
+    /// are fused. The outer error is `lexical`'s own; the inner one is the search's, as
+    /// [`Self::hybrid_search`]'s. Votes, a lexical-only request and an empty `books` behave
+    /// as there. The query result cache is not used on this path.
+    pub fn hybrid_search_with<E>(
+        &self,
+        request: &HybridRequest,
+        lexical: impl FnOnce() -> std::result::Result<Vec<LexicalHit>, E>,
+        cancel: &CancellationToken,
+    ) -> std::result::Result<Result<HybridResult>, E> {
+        let resolver = self.current_resolver().ok();
+        let resolver: &dyn CandidateResolver = match &resolver {
+            Some(resolver) => resolver.as_ref(),
+            None => &NoResolver,
+        };
+        run_parallel(
             &self.coordinator,
             request,
             lexical,

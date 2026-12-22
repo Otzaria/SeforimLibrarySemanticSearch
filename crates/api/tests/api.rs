@@ -382,6 +382,30 @@ mod with_fixture {
         assert_eq!(one[..], result.hits[..2]);
         assert_eq!(two[..], result.hits[2..4]);
 
+        // The host's word search beside the semantic side: the same list; its own error
+        // comes back as is.
+        let parallel = engine
+            .hybrid_search_with(&request, || Ok::<_, String>(hits.to_vec()), &never())
+            .unwrap()
+            .unwrap();
+        assert_eq!(parallel.hits, result.hits);
+        assert_eq!((parallel.total, parallel.mode), (result.total, result.mode));
+        let failed =
+            engine.hybrid_search_with(&request, || Err::<Vec<LexicalHit>, _>("io"), &never());
+        assert_eq!(failed.unwrap_err(), "io");
+        let lexical_only = engine
+            .hybrid_search_with(
+                &HybridRequest {
+                    mode: HybridMode::Lexical,
+                    ..request.clone()
+                },
+                || Ok::<_, String>(hits.to_vec()),
+                &never(),
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(lexical_only.hits.len(), 3);
+
         // One side only.
         let lexical_only = engine
             .hybrid_search(
