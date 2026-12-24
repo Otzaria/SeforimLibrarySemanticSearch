@@ -352,11 +352,11 @@ def test_a_warehouse_build_holds_every_slot_s_key_once_in_slot_order(tmp_path):
     assert run("--segment", seg, "--warehouse", wh, "--nlist", 16, "--out-dir", out) == 1  # no --force
 
 
-def test_nprobe_is_the_shipped_64(tmp_path):
+def test_nprobe_is_the_shipped_256(tmp_path):
     wh, seg, _, _, _ = build_from_warehouse(tmp_path, n=40000, records=40000, d=8)
-    assert run("--segment", seg, "--warehouse", wh, "--out-dir", tmp_path / "out") == 0
+    assert run("--segment", seg, "--warehouse", wh, "--nlist", 512, "--out-dir", tmp_path / "out") == 0
     meta = json.loads((tmp_path / "out" / "seg.ivf.json").read_text())
-    assert meta["nlist"] == 128 and meta["nprobe"] == 64 == load(tmp_path / "out" / "seg.ivf.faiss").nprobe
+    assert meta["nlist"] == 512 and meta["nprobe"] == 256 == load(tmp_path / "out" / "seg.ivf.faiss").nprobe
 
 
 def test_the_same_inputs_build_the_same_bytes(tmp_path):

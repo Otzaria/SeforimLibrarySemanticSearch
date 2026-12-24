@@ -7,7 +7,7 @@
 
 use crate::engine::{book_keys, cancel_check, check_k, CancellationToken, Engine, MAX_K};
 use crate::error::{Error, Result};
-use crate::resolver::{book_id_of, book_key};
+use crate::resolver::{book_id_of, book_key, Foundational, ResolverHook};
 pub use otzaria_semantic_search::config::profiles::{
     FusionStrategy, QueryTypeAlphas, RankingProfile, SearchProfile,
 };
@@ -19,6 +19,7 @@ use otzaria_semantic_search::semantic::types::{
     GroupingMode, HybridSearchResult, LexicalCandidate, ResultSource, SearchFilters, SearchMode,
 };
 use serde::{Deserialize, Serialize};
+use std::sync::Arc;
 
 /// Where a hybrid search takes its candidates from.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -172,6 +173,13 @@ pub struct HybridRequest {
     /// moved toward the lines marked relevant and away from the others (Otzaria's votes).
     /// Ignored in `lexical` mode.
     pub votes: Vec<Vote>,
+    /// Optional (an Otzaria feature; empty by default): the host's foundational books
+    /// (`book.id`s, Otzaria's `/base` facet). The semantic side's lines of these books carry
+    /// the facet, so the ranking's `foundational_bonus` is added to them as to the host's own
+    /// lines of them, and the ranking's foundational-books query
+    /// (`foundational_candidate_share`) searches them. Empty: no line carries the facet and
+    /// that query does not run.
+    pub foundational_books: Vec<u64>,
 }
 
 impl Default for HybridRequest {
@@ -186,6 +194,7 @@ impl Default for HybridRequest {
             profile: None,
             ranking: None,
             votes: Vec::new(),
+            foundational_books: Vec::new(),
         }
     }
 }
@@ -340,9 +349,28 @@ fn params(request: &HybridRequest) -> Result<HybridSearchParams> {
         filters,
         force_mode: Some(request.mode.into()),
         profile: request.profile,
-        ranking: request.ranking.clone(),
+        ranking: request.ranking.clone().map(|mut ranking| {
+            // No foundational books: their query has nothing to search, so it does not run.
+            if request.foundational_books.is_empty() {
+                ranking.foundational_candidate_share = 0.0;
+            }
+            ranking
+        }),
         ..Default::default()
     })
+}
+
+/// The resolver a hybrid search runs with: `own` (the engine's, or the host's), with the
+/// request's foundational books when it names any.
+fn with_foundational(
+    request: &HybridRequest,
+    own: Arc<dyn CandidateResolver>,
+) -> Arc<dyn CandidateResolver> {
+    if request.foundational_books.is_empty() {
+        own
+    } else {
+        Arc::new(Foundational::new(own, &request.foundational_books))
+    }
 }
 
 fn run(
@@ -549,7 +577,10 @@ impl Engine {
         lexical: &[LexicalHit],
         cancel: &CancellationToken,
     ) -> Result<HybridResult> {
-        let resolver = self.current_resolver().ok();
+        let resolver = self
+            .current_resolver()
+            .ok()
+            .map(|own| with_foundational(request, own));
         let resolver: &dyn CandidateResolver = match &resolver {
             Some(resolver) => resolver.as_ref(),
             None => &NoResolver,
@@ -575,7 +606,24 @@ impl Engine {
         lexical: impl FnOnce() -> std::result::Result<Vec<LexicalHit>, E>,
         cancel: &CancellationToken,
     ) -> std::result::Result<Result<HybridResult>, E> {
-        let resolver = self.current_resolver().ok();
+        self.hybrid_search_with_resolver(request, lexical, None, cancel)
+    }
+
+    /// [`Self::hybrid_search_with`], with `hook` (when given) making this search's resolver
+    /// from the engine's in place of the one [`Self::set_resolver`] set: an option, for a host
+    /// whose mapping of the set's lines belongs to one search (see [`ResolverHook`]).
+    pub fn hybrid_search_with_resolver<E>(
+        &self,
+        request: &HybridRequest,
+        lexical: impl FnOnce() -> std::result::Result<Vec<LexicalHit>, E>,
+        hook: Option<&ResolverHook>,
+        cancel: &CancellationToken,
+    ) -> std::result::Result<Result<HybridResult>, E> {
+        let resolver = match hook {
+            Some(hook) => self.key_file_resolver().ok().map(hook),
+            None => self.current_resolver().ok(),
+        }
+        .map(|own| with_foundational(request, own));
         let resolver: &dyn CandidateResolver = match &resolver {
             Some(resolver) => resolver.as_ref(),
             None => &NoResolver,

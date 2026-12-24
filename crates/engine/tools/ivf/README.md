@@ -16,8 +16,9 @@ format and the k-means are what the clients were checked against.
 ## The index
 
 `IndexIVFScalarQuantizer(IndexFlatIP(d), d, nlist, QT_8bit, METRIC_INNER_PRODUCT)`, residual
-encoding (the default), written with `faiss.write_index`, `nprobe` stored as **64**, the
-shipped search width. Clients read it with `IO_FLAG_MMAP_IFC`.
+encoding (the default), written with `faiss.write_index`, `nprobe` stored as **256**, the
+shipped search width (64 before; the client passes its own with each search, so an older file
+is searched at 256 too). Clients read it with `IO_FLAG_MMAP_IFC`.
 
 - **ids are the slots' keys** (`ChunkKey::column_value`: the stored key's first 8 bytes,
   big-endian, as int64), added in slot order, so each book's codes lie together inside every

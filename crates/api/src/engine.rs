@@ -4,7 +4,7 @@
 use crate::error::{Error, Result};
 use crate::highlight::{self, Highlight, HighlightRequest, QuickHighlights};
 use crate::model::{self, LicenseText};
-use crate::resolver::{book_id_of, book_key, resolver_for};
+use crate::resolver::{book_id_of, book_key, resolver_for, ResolverHook};
 use crate::update::{Update, UpdateRequest};
 use line_keys::DirectorySource;
 pub use otzaria_semantic_search::cancellation::CancellationToken;
@@ -310,6 +310,9 @@ pub struct Engine {
     pub(crate) directories: Arc<DirectorySource>,
     /// The key file's resolver of the open generation's library version; `None` without one.
     pub(crate) resolver: RwLock<Option<Arc<dyn CandidateResolver>>>,
+    /// The host's own resolver ([`Engine::set_resolver`]); `None` (the default) uses the key
+    /// file's.
+    resolver_hook: RwLock<Option<Arc<ResolverHook>>>,
     /// The query model, for the highlight cache's keys.
     model_key: String,
     model: OpenedModel,
@@ -510,6 +513,7 @@ impl Engine {
             vectors_dir: request.vectors_dir,
             directories,
             resolver: RwLock::new(resolver),
+            resolver_hook: RwLock::new(None),
             model_key,
             model: opened,
             highlights: Default::default(),
@@ -547,6 +551,34 @@ impl Engine {
     /// The open generation's resolver; refused when its library version has no key file, as
     /// no hit can be tied to a line without one.
     pub(crate) fn current_resolver(&self) -> Result<Arc<dyn CandidateResolver>> {
+        let own = self.key_file_resolver()?;
+        Ok(
+            match self
+                .resolver_hook
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+            {
+                Some(hook) => hook(own),
+                None => own,
+            },
+        )
+    }
+
+    /// Gives searches the host's own resolver, made by `hook` from the engine's resolver of
+    /// the open generation (again after every reload); `None` (the default) goes back to the
+    /// engine's. An option: see [`ResolverHook`] for why it is rarely needed. Applies to
+    /// [`Self::search`], [`Self::similar`] and the hybrid searches.
+    pub fn set_resolver(&self, hook: Option<Arc<ResolverHook>>) {
+        *self
+            .resolver_hook
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = hook;
+        self.coordinator.clear_query_cache();
+    }
+
+    /// The open generation's key file resolver, with no host hook.
+    pub(crate) fn key_file_resolver(&self) -> Result<Arc<dyn CandidateResolver>> {
         self.resolver
             .read()
             .unwrap_or_else(|e| e.into_inner())

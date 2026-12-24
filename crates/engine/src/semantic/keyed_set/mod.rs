@@ -61,8 +61,11 @@ use std::sync::{Arc, OnceLock};
 pub const FORMAT: &str = "otzaria-keyed-set";
 /// `format_version` of a keyed set's `set.json`.
 pub const FORMAT_VERSION: u32 = 1;
-/// The lists every search probes. Fixed, so every machine returns the same hits.
-pub const NPROBE: usize = 64;
+/// The lists every search probes. Fixed, so every machine returns the same hits; passed with
+/// each search, so a set whose file stores another `nprobe` (64, before) is searched at this.
+/// The Otzaria team measured it on the real library (Otzaria/SeforimSearchEngine#54): recall@10
+/// against the f32 truth 0.979 (0.956 at 64), about 19 ms a search (5 at 64).
+pub const NPROBE: usize = 256;
 /// A filter admitting at most this many of a segment's codes scores every one of them;
 /// past it, [`NPROBE`] of the lists it reaches.
 pub const EXACT_FILTER_MAX: usize = 20_000;

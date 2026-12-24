@@ -86,7 +86,7 @@ INDEX_HEADER = 16
 INDEX_ENTRY = 40
 NORM_TOLERANCE = 1e-3
 
-NPROBE = 64  # the shipped search width; FAISS stores it in the file
+NPROBE = 256  # the shipped search width (keyed_set::NPROBE); FAISS stores it in the file
 DEFAULT_SEED = 1234  # ClusteringParameters' default seed
 CHUNK = 1 << 18
 ROT_MAGIC = b"OXVROT01"

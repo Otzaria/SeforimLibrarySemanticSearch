@@ -2285,4 +2285,232 @@ mod with_fixture {
             fixture::ADDED_V32.0
         );
     }
+
+    /// Delegates to the engine's resolver and records each filter it is asked to admit; with
+    /// `shift`, moves every line of book 1 [`SHIFT`] lines on, as a host's resolver would map a
+    /// set's lines into a library where lines were inserted at the book's start.
+    struct HostResolver {
+        inner: std::sync::Arc<dyn resolver::CandidateResolver>,
+        asked: std::sync::Arc<Mutex<Vec<Option<resolver::SearchFilters>>>>,
+        shift: bool,
+    }
+
+    impl resolver::CandidateResolver for HostResolver {
+        fn generation(&self) -> u64 {
+            self.inner.generation() ^ u64::from(self.shift)
+        }
+
+        fn admissible_books(
+            &self,
+            filters: Option<&resolver::SearchFilters>,
+        ) -> std::result::Result<Option<resolver::BookSet>, resolver::ResolveError> {
+            self.asked.lock().unwrap().push(filters.cloned());
+            self.inner.admissible_books(filters)
+        }
+
+        fn resolve(
+            &self,
+            hits: &[resolver::VectorHit],
+            filters: Option<&resolver::SearchFilters>,
+            cancel: &CancellationToken,
+        ) -> std::result::Result<Vec<resolver::ResolvedLine>, resolver::ResolveError> {
+            let mut lines = self.inner.resolve(hits, filters, cancel)?;
+            if self.shift {
+                for line in lines.iter_mut().filter(|l| l.file_path == "id:1") {
+                    line.segment += SHIFT;
+                    line.line_id += SHIFT;
+                }
+            }
+            Ok(lines)
+        }
+    }
+
+    /// Lines a host inserted at the start of book 1 (more than the book has: no line of the
+    /// set is at a shifted place).
+    const SHIFT: u64 = 100;
+
+    type Asked = std::sync::Arc<Mutex<Vec<Option<resolver::SearchFilters>>>>;
+
+    fn host_hook(shift: bool, asked: &Asked) -> std::sync::Arc<ResolverHook> {
+        let asked = asked.clone();
+        std::sync::Arc::new(move |inner| {
+            std::sync::Arc::new(HostResolver {
+                inner,
+                asked: asked.clone(),
+                shift,
+            }) as std::sync::Arc<dyn resolver::CandidateResolver>
+        })
+    }
+
+    fn places(result: &HybridResult) -> Vec<(u64, u64)> {
+        result
+            .hits
+            .iter()
+            .map(|h| (h.book_id, h.line_index))
+            .collect()
+    }
+
+    /// The host's resolver is an option: off, results are the key file's lines; on, every
+    /// search (plain and hybrid) takes the lines the host maps them to, before fusion, so a
+    /// word hit at a line's new place merges with it; off again, as before.
+    #[test]
+    fn the_hosts_resolver_is_an_option() {
+        let (_scratch, _fixture, _vectors, engine) = installed("host-resolver");
+        let asked = Asked::default();
+        let semantic = HybridRequest {
+            k: 20,
+            mode: HybridMode::Semantic,
+            ..HybridRequest::new(fixture::LINES[1].1)
+        };
+        let before = engine.hybrid_search(&semantic, &[], &never()).unwrap();
+        assert_eq!(places(&before)[0], (1, 1));
+        let plain_before = engine
+            .search(&SearchRequest::new(fixture::LINES[1].1), &never())
+            .unwrap();
+
+        engine.set_resolver(Some(host_hook(true, &asked)));
+        let moved = engine.hybrid_search(&semantic, &[], &never()).unwrap();
+        let want: Vec<(u64, u64)> = places(&before)
+            .into_iter()
+            .map(|(b, l)| (b, if b == 1 { l + SHIFT } else { l }))
+            .collect();
+        assert_eq!(places(&moved), want);
+        let plain = engine
+            .search(&SearchRequest::new(fixture::LINES[1].1), &never())
+            .unwrap();
+        assert_eq!(
+            plain
+                .hits
+                .iter()
+                .map(|h| (h.book_id, h.line_index))
+                .collect::<Vec<_>>(),
+            plain_before
+                .hits
+                .iter()
+                .map(|h| (
+                    h.book_id,
+                    if h.book_id == 1 {
+                        h.line_index + SHIFT
+                    } else {
+                        h.line_index
+                    }
+                ))
+                .collect::<Vec<_>>()
+        );
+        // The word search finds the line at its new place: fused as one line.
+        let word = LexicalHit {
+            book_id: 1,
+            line_index: 1 + SHIFT,
+            score: 9.0,
+            text: String::new(),
+            section: 0,
+            line_hash: 0,
+            facets: Vec::new(),
+        };
+        let hybrid = HybridRequest {
+            mode: HybridMode::Hybrid,
+            ..semantic.clone()
+        };
+        let fused = engine
+            .hybrid_search(&hybrid, std::slice::from_ref(&word), &never())
+            .unwrap();
+        assert_eq!(places(&fused)[0], (1, 1 + SHIFT));
+        assert_eq!(fused.hits[0].source, HitSource::Both);
+        // One search's own hook, in place of the engine's.
+        let once = engine
+            .hybrid_search_with_resolver(
+                &semantic,
+                || Ok::<_, String>(Vec::new()),
+                Some(&*host_hook(false, &asked)),
+                &never(),
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(places(&once), places(&before));
+
+        engine.set_resolver(None);
+        let after = engine.hybrid_search(&semantic, &[], &never()).unwrap();
+        assert_eq!(places(&after), places(&before));
+        let unmoved = engine
+            .hybrid_search(&hybrid, std::slice::from_ref(&word), &never())
+            .unwrap();
+        let at = |r: &HybridResult, place| {
+            r.hits
+                .iter()
+                .find(|h| (h.book_id, h.line_index) == place)
+                .map(|h| h.source)
+        };
+        // Off: the word line at the new place is another line than the set's (1, 1).
+        assert!(unmoved.hits.iter().all(|h| h.source != HitSource::Both));
+        assert_eq!(at(&unmoved, (1, 1)), Some(HitSource::Semantic));
+    }
+
+    /// Foundational books are an option: without them the foundational query does not run
+    /// (the resolver is never asked about it) and no semantic line gets the bonus; with them
+    /// their lines carry `/base`, the bonus lifts them, and the query searches them.
+    #[test]
+    fn foundational_books_are_an_option() {
+        let (_scratch, _fixture, _vectors, engine) = installed("foundational");
+        let asked = Asked::default();
+        engine.set_resolver(Some(host_hook(false, &asked)));
+        let request = HybridRequest {
+            k: 20,
+            mode: HybridMode::Semantic,
+            ranking: Some(RankingProfile {
+                foundational_bonus: 1.0,
+                foundational_candidate_share: 0.5,
+                ..RankingProfile::from_profile(SearchProfile::Balanced)
+            }),
+            ..HybridRequest::new(fixture::LINES[1].1)
+        };
+        let foundational_query = |asked: &Asked| {
+            asked
+                .lock()
+                .unwrap()
+                .iter()
+                .flatten()
+                .any(|f| f.book_paths.as_deref() == Some(&["id:2".to_string()][..]))
+        };
+        let off = engine.hybrid_search(&request, &[], &never()).unwrap();
+        assert_eq!(places(&off)[0], (1, 1));
+        assert!(!foundational_query(&asked), "{:?}", asked.lock().unwrap());
+        assert!(asked
+            .lock()
+            .unwrap()
+            .iter()
+            .flatten()
+            .all(|f| f.facets.is_none()));
+
+        let on = engine
+            .hybrid_search(
+                &HybridRequest {
+                    foundational_books: vec![2],
+                    ..request.clone()
+                },
+                &[],
+                &never(),
+            )
+            .unwrap();
+        assert_eq!(on.hits[0].book_id, 2, "{:?}", places(&on));
+        assert!(foundational_query(&asked), "{:?}", asked.lock().unwrap());
+        // The facet never reaches the key file's resolver, which refuses facets.
+        assert!(asked
+            .lock()
+            .unwrap()
+            .iter()
+            .flatten()
+            .all(|f| f.facets.is_none()));
+        let book_2 = |r: &HybridResult| {
+            r.hits
+                .iter()
+                .filter(|h| h.book_id == 2)
+                .map(|h| (h.line_index, h.score))
+                .collect::<std::collections::HashMap<_, _>>()
+        };
+        let (off_2, on_2) = (book_2(&off), book_2(&on));
+        assert!(on_2
+            .iter()
+            .all(|(l, s)| off_2.get(l).is_none_or(|before| *s > *before)));
+        engine.set_resolver(None);
+    }
 }

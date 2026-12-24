@@ -16,7 +16,7 @@ Created by pcinfogmach for use with the Otzaria and Kitvei HaKodesh programs.
    every library version.
 3. **Rotation** (`.ivf.rot`, optional): a small table that turns the vectors and the query the
    same way, so the 8-bit compression loses less.
-4. **FAISS**: compares the query with the 4,096 centres, opens only the closest 64 clusters,
+4. **FAISS**: compares the query with the 4,096 centres, opens only the closest 256 clusters,
    scores the vectors inside them and returns the best keys. A search limited to some books
    scores exactly the vectors those books use, found through the key directory.
 5. **Key file** (`keys/v<N>.olk`), with the key extras (`keys/v<N>.oka`): every line of every
@@ -57,6 +57,7 @@ Created by pcinfogmach for use with the Otzaria and Kitvei HaKodesh programs.
 - ✅ Publish test to a prerelease, installed end to end through the engine's update check (real pipeline publishing to a fork; a device on Windows and Linux downloads the model, installs the base, searches, then takes only the delta)
 - ⬜ Built-in default release and catalogue locations (overridable for a mirror); until then the host passes them
 - ✅ Hybrid search in the API: the host's word-search hits and the set's hits ranked as one list by the engine's coordinator
+- ✅ Options Otzaria asked for, off by default: the host's foundational books (the `/base` bonus), and the host's own resolver for a library updated without its set (a wrong update: the two are one atomic update) ([design](docs/DESIGN.md))
 - ⬜ Plug the engine into Otzaria, including merging with word-search results, and a prompt to download and install ONNX Runtime when it is missing
 - ⬜ Optional reranker — assessed and set aside for now: too slow on devices ([notes](docs/RERANKER.md))
 

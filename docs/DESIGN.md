@@ -261,10 +261,11 @@ order, codes in list order.
   use with their roles (sorted pairs for few books, a per-position table for many; kept for the
   last eight filters), whether a position is live, and each position's first window (worked out a
   million positions at a time from the file).
-- **Search.** Unfiltered, each index's 64 nearest lists give `max(4k, k + 64)` candidates
+- **Search.** Unfiltered, each index's 256 nearest lists (`NPROBE`, passed with each search whatever
+  the file stores) give `max(4k, k + 64)` candidates
   (FAISS); the best raw score first, each key's role is asked until `k` hits outscore the next
   candidate, and a key no line holds is passed over. Filtered, the books' codes become runs per
-  list (once per filter): all scored up to 20,000 a segment, past that those in the 64 lists
+  list (once per filter): all scored up to 20,000 a segment, past that those in the 256 lists
   nearest the query among the lists that hold any; each with the role its admitted lines give it.
 - **Resolution** (`line_keys::KeyFileResolver`, a `CandidateResolver`): a hit's lines are the
   windows that hold its key and the short lines that borrow it, in the admitted books; a line of
@@ -281,7 +282,17 @@ order, codes in list order.
   peak RSS, then the directory is built again.
 - **What a line carries.** `file_path = "id:<book.id>"`, `segment = lineIndex`,
   `line_id = book.id << 32 | lineIndex`, `line_hash` = the line's window-0 key (0 without one),
-  the window; section, facets, title and reference empty, for the host.
+  the window; section, facets, title and reference empty, for the host. Facets, optionally: a
+  hybrid request's `foundational_books` (an Otzaria feature, empty by default) gives their lines
+  the `/base` facet, for the foundational bonus, and turns the foundational-books query's facet
+  into those books; with none, that query does not run.
+- **The host's resolver, an option** (`Engine::set_resolver`, or one search's hook through
+  `hybrid_search_with_resolver`; off by default): the host wraps the key file's resolver, for
+  example to move each line to where it is in the host's library now, before fusion. Rarely
+  needed, by design: a library update always comes together with its vector set's update (one
+  atomic update), and a library updated without its set is a wrong update. It exists because
+  Otzaria asked for it. The engine never turns search off when the set's library version and the
+  host's differ: it reports the set's (`library_version`), and the host decides.
 - **Measured on the Mac** (M4, the real v43 index keyed by text, its directory over the v44 key
   file, the 119 queries, k = 80, one thread, warm): unfiltered search 4.84 ms p50 / 5.87 ms p95
   (FAISS alone over the same lists 4.72 / 5.78); resolution of a query's 80 hits 0.049 ms p50 /

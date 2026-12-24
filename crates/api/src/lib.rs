@@ -46,6 +46,7 @@ pub use nearest::{
     LineSpan, NearestHit, NearestPoint, NearestPool, NearestRequest, NearestResponse,
     MAX_NEAREST_POINTS,
 };
+pub use resolver::ResolverHook;
 pub use update::{
     ModelOutcome, PlannedRelease, Progress, ReleaseSource, Update, UpdateOutcome, UpdatePhase,
     UpdatePlan, UpdateRequest, UpdateState,
