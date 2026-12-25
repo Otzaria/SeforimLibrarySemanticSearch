@@ -1,4 +1,6 @@
-use otzaria_semantic_search::errors::{ArtifactError, EmbeddingError, SemanticSearchError};
+use otzaria_semantic_search::errors::{
+    ArtifactError, EmbeddingError, SemanticSearchError, VectorStoreError,
+};
 use std::time::{Duration, SystemTime};
 
 /// Why a call failed.
@@ -78,6 +80,14 @@ impl Error {
 /// A result with this crate's [`Error`].
 pub type Result<T> = std::result::Result<T, Error>;
 
+/// The disk or the user's quota is full.
+fn is_disk_full(error: &ArtifactError) -> bool {
+    matches!(error, ArtifactError::Io { source, .. } if matches!(
+        source.kind(),
+        std::io::ErrorKind::StorageFull | std::io::ErrorKind::QuotaExceeded
+    ))
+}
+
 fn is_lock_held(error: &ArtifactError) -> bool {
     matches!(error, ArtifactError::Io { source, .. } if source.kind() == std::io::ErrorKind::WouldBlock)
 }
@@ -92,6 +102,13 @@ impl From<SemanticSearchError> for Error {
             }) => Self::InsufficientSpace { needed, available },
             SemanticSearchError::Artifact(busy) if is_lock_held(&busy) => {
                 Self::Busy(busy.to_string())
+            }
+            SemanticSearchError::Artifact(full) if is_disk_full(&full) => {
+                Self::Io(full.to_string())
+            }
+            // An index this device could not write.
+            SemanticSearchError::VectorStore(VectorStoreError::CommitFailed { reason }) => {
+                Self::Io(reason)
             }
             SemanticSearchError::EmbeddingRuntime(
                 runtime @ EmbeddingError::OnnxRuntimeUnavailable { .. },
@@ -140,6 +157,15 @@ mod tests {
             std::io::ErrorKind::PermissionDenied,
         )));
         assert!(matches!(denied, Error::Engine(_)), "{denied}");
+        for unwritten in [
+            SemanticSearchError::from(lock(std::io::ErrorKind::StorageFull)),
+            SemanticSearchError::from(VectorStoreError::CommitFailed {
+                reason: "staging/retrain-0: No space left on device".into(),
+            }),
+        ] {
+            let error = Error::from(unwritten);
+            assert!(matches!(error, Error::Io(_)), "{error}");
+        }
         let runtime = Error::from(SemanticSearchError::from(
             EmbeddingError::OnnxRuntimeUnavailable {
                 reason: "none found".into(),

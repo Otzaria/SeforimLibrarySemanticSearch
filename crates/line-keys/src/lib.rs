@@ -17,13 +17,15 @@ pub mod directory;
 pub mod extras;
 mod file;
 mod resolver;
+mod scrub;
 mod source;
 
 pub use directory::KeyDirectory;
 pub use extras::Extras;
 pub use file::{BookBlock, BookEntry, Error, KeyFile, KeyFileSummary, KeyFileWriter};
 pub use resolver::{Admission, KeyFileResolver};
-pub use source::{extras_path, key_file_path, DirectorySource};
+pub use scrub::scrub;
+pub use source::{check_installed, extras_path, info, key_file_path, DirectorySource};
 
 /// The key file's name in a base release package.
 pub const FILE_NAME: &str = "keys.olk";

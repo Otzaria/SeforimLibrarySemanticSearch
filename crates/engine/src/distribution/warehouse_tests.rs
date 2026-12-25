@@ -239,6 +239,60 @@ fn a_warehouse_repairs_a_crash_refuses_another_package_and_imports_without_a_pla
     );
 }
 
+/// Shards of two workers added in one call: each worker is a batch of its own, with its own
+/// records, digests and certificate, and nothing is added for keys held already.
+#[test]
+fn every_worker_of_an_add_is_recorded_with_its_own_records() {
+    let fixture = fixture("warehouse_workers", &TEXTS);
+    let shards = [
+        fixture.shard("s0", 0, 1),
+        fixture.shard("s1", 1, 1),
+        fixture.shard("s2", 2, 2),
+    ];
+    let mut manifest = ShardManifest::read(&shards[2]).unwrap();
+    manifest.worker.name = "torch_bert".into();
+    manifest.worker.mode = "torch".into();
+    manifest.parity = Some(ParityCertificate {
+        reference: "onnxruntime 1.28.0 cpu fp32".into(),
+        samples: 20_480,
+        min_cosine: 0.99999969,
+        mean_cosine: 0.99999986,
+        document_sha256: None,
+    });
+    std::fs::write(
+        shards[2].join(SHARD_MANIFEST_FILE),
+        serde_json::to_vec(&manifest).unwrap(),
+    )
+    .unwrap();
+    let at = fixture.warehouse();
+    let mut warehouse = Warehouse::open_for_append(&at).unwrap();
+    warehouse
+        .add_shards(Some(&fixture.plan), &shards, &POLICY, "now".into())
+        .unwrap();
+    let batches: Vec<_> = warehouse
+        .manifest()
+        .batches
+        .iter()
+        .map(|b| {
+            let certified = b.parity.is_some();
+            (
+                b.worker.name.as_str(),
+                b.first,
+                b.records,
+                b.shards,
+                certified,
+            )
+        })
+        .collect();
+    assert_eq!(
+        batches,
+        [("test", 0, 2, 2, false), ("torch_bert", 2, 2, 1, true)]
+    );
+    drop(warehouse);
+    let reopened = Warehouse::open(&at).unwrap();
+    assert_eq!(reopened.verify().unwrap().batches, 2);
+}
+
 /// One more text, embedded and relabelled as a certified GPU worker's output.
 fn fixture_texts_shard(fixture: &Fixture) -> PathBuf {
     let extra = fixture_with(&fixture.dir, "אשרי יושבי ביתך עוד יהללוך סלה אשרי העם");

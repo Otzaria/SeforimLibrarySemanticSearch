@@ -79,9 +79,9 @@
 //! the backend owns a bounded pool of sessions (`Pool`), one lease per *text*: where one
 //! caller embeds a batch while another embeds a query — the prototype engine indexing as
 //! it searches — the batch holds a session for one inference at a time, and the query
-//! waits for one text rather than for the batch. The queue is FIFO, so the batch cannot
-//! take the session straight back. The tokenizer is `Sync` with a `&self` `encode` and is
-//! shared without a lock.
+//! waits for one text rather than for the batch (behind highlights, for one padded run).
+//! The queue is FIFO, so the batch cannot take the session straight back. The tokenizer is
+//! `Sync` with a `&self` `encode` and is shared without a lock.
 //!
 //! # Special tokens inside text
 //!
@@ -94,7 +94,8 @@
 //! text and case-sensitive, so `[query]` stays text. Matching them is the point, not an
 //! accident: the role prefix *is* one.
 
-use crate::errors::EmbeddingError;
+use crate::cancellation::CancellationToken;
+use crate::errors::{EmbeddingError, SemanticSearchError};
 use crate::semantic::backend::{max_tokens_past_any_encoder, EmbeddingBackend, Pooling};
 use crate::semantic::embedding::EmbeddingConfig;
 use crate::semantic::model_package::onnx_package_root;
@@ -126,7 +127,8 @@ const DEFAULT_THREADS_CAP: usize = 4;
 /// for the int8 graph (169 → 243 MiB) and 202 MiB for fp32 (387 → 589 MiB). More are a
 /// build-machine knob, worth it only for callers that embed at the same time; and even
 /// then one is not a cliff: runs are leased one text at a time, so a query waits for one
-/// inference behind a batch (measured at most 14.7 ms), not for the batch.
+/// inference behind a batch (measured at most 14.7 ms), not for the batch; behind a call that
+/// pads several short texts into one run (highlights) it waits for that run.
 const DEFAULT_SESSIONS: usize = 1;
 
 /// Environment variable naming the ONNX Runtime shared library to load when the
@@ -1075,9 +1077,9 @@ impl Int8Graph {
         if !write_with_int8_arithmetic(&model, &mut out)? {
             return Ok(None);
         }
+        // Not synced to the disk: only this process reads it, while the backend loads.
         out.into_inner()
-            .map_err(std::io::IntoInnerError::into_error)?
-            .sync_all()?;
+            .map_err(std::io::IntoInnerError::into_error)?;
         Ok(Some(copy))
     }
 
@@ -1422,7 +1424,8 @@ impl<T> Drop for Lease<'_, T> {
 
 // ─────────────────────────────── the backend ───────────────────────────────
 
-/// `text`'s ids cut to `max_tokens`, special tokens included: the truncation and post-processing
+/// `text`'s ids cut to `max_tokens`, special tokens included, and how many there were before
+/// the cut: the truncation and post-processing
 /// [`Tokenizer::post_process`] applies under `truncation` of that length, on a tokenizer
 /// that truncates nothing itself, so one copy serves every cap.
 fn capped_ids(
@@ -1431,14 +1434,16 @@ fn capped_ids(
     special_tokens: usize,
     text: &str,
     max_tokens: usize,
-) -> tokenizers::Result<Vec<u32>> {
+) -> tokenizers::Result<(Vec<u32>, usize)> {
     let raw = tokenizer.encode(text, false)?;
+    let untruncated = raw.len() + special_tokens;
     let params = TruncationParams {
         max_length: max_tokens - special_tokens,
         ..truncation.clone()
     };
     let (raw, _) = truncate_encodings(raw, None, &params)?;
-    Ok(tokenizer.post_process(raw, None, true)?.get_ids().to_vec())
+    let ids = tokenizer.post_process(raw, None, true)?.get_ids().to_vec();
+    Ok((ids, untruncated))
 }
 
 /// Real ONNX inference: ONNX Runtime, the package's `tokenizer.json`, the graph's own
@@ -1862,10 +1867,19 @@ impl OnnxBackend {
     }
 
     fn token_ids_capped(&self, text: &str, max_tokens: usize) -> Result<Vec<u32>, EmbeddingError> {
+        Ok(self.token_ids_counted(text, max_tokens)?.0)
+    }
+
+    /// [`Self::token_ids_capped`] and the count before the cap.
+    fn token_ids_counted(
+        &self,
+        text: &str,
+        max_tokens: usize,
+    ) -> Result<(Vec<u32>, usize), EmbeddingError> {
         if max_tokens <= self.special_tokens || max_tokens > self.max_tokens {
             return Err(EmbeddingError::InferenceFailed { reason: format!("role cap {max_tokens} must exceed {} special tokens and not exceed loaded cap {}", self.special_tokens, self.max_tokens) });
         }
-        let ids = capped_ids(
+        let (ids, untruncated) = capped_ids(
             &self.tokenizer,
             &self.truncation,
             self.special_tokens,
@@ -1887,7 +1901,23 @@ impl OnnxBackend {
                 ),
             });
         }
-        Ok(ids)
+        Ok((ids, untruncated))
+    }
+
+    /// One text per run, one lease per run: see the module docs on why a query must not wait
+    /// for a whole batch.
+    fn run_singly<'s>(
+        &self,
+        sequences: impl IntoIterator<Item = &'s Vec<u32>>,
+    ) -> Result<Vec<Vec<f32>>, EmbeddingError> {
+        sequences
+            .into_iter()
+            .map(|ids| {
+                let mut lease = self.pool.check_out();
+                self.run_checked(&mut lease, &[ids])
+                    .map(|mut rows| rows.remove(0))
+            })
+            .collect()
     }
 
     /// One run on a leased session, checked: one row of the expected width per text.
@@ -2126,23 +2156,29 @@ impl EmbeddingBackend for OnnxBackend {
             .iter()
             .map(|text| self.token_ids_capped(text, max_tokens))
             .collect::<Result<Vec<_>, _>>()?;
-
-        let mut out = Vec::with_capacity(sequences.len());
-        for ids in &sequences {
-            let mut lease = self.pool.check_out();
-            let vector = self.run_checked(&mut lease, &[ids])?.remove(0);
-            drop(lease);
-            out.push(vector);
-        }
-        Ok(out)
+        self.run_singly(&sequences)
     }
 
-    /// Padded runs, shortest texts together, where the graph's batch is dynamic: see
-    /// [`EmbeddingBackend::embed_padded_raw`].
-    fn embed_padded_raw(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>, EmbeddingError> {
-        if texts.len() < 2 || self.wiring.batch_fixed_at_one {
-            return self.embed_batch_raw(texts);
-        }
+    fn embed_batch_counted_raw(
+        &self,
+        texts: &[&str],
+    ) -> Result<(Vec<Vec<f32>>, Vec<Option<usize>>), EmbeddingError> {
+        let sequences = texts
+            .iter()
+            .map(|text| self.token_ids_counted(text, self.max_tokens))
+            .collect::<Result<Vec<_>, _>>()?;
+        let vectors = self.run_singly(sequences.iter().map(|(ids, _)| ids))?;
+        let counts = sequences.iter().map(|&(_, count)| Some(count)).collect();
+        Ok((vectors, counts))
+    }
+
+    /// Padded runs, shortest texts together, where the graph's batch is dynamic, each on a
+    /// lease of its own: see [`EmbeddingBackend::embed_padded_raw`].
+    fn embed_padded_raw(
+        &self,
+        texts: &[&str],
+        cancel: &CancellationToken,
+    ) -> Result<Vec<Vec<f32>>, SemanticSearchError> {
         let sequences = texts
             .iter()
             .map(|text| self.token_ids(text))
@@ -2150,9 +2186,17 @@ impl EmbeddingBackend for OnnxBackend {
         let mut order: Vec<usize> = (0..sequences.len()).collect();
         order.sort_by_key(|&i| sequences[i].len());
         let lengths: Vec<usize> = order.iter().map(|&i| sequences[i].len()).collect();
+        let groups: Vec<std::ops::Range<usize>> = if self.wiring.batch_fixed_at_one {
+            (0..lengths.len()).map(|at| at..at + 1).collect()
+        } else {
+            padded_groups(&lengths, self.run_cost_in_tokens)
+        };
         let mut out = vec![Vec::new(); sequences.len()];
-        let mut lease = self.pool.check_out();
-        for group in padded_groups(&lengths, self.run_cost_in_tokens) {
+        for group in groups {
+            cancel.checkpoint()?;
+            let mut lease = self.pool.check_out();
+            // Cancelled while another caller held the session.
+            cancel.checkpoint()?;
             let rows: Vec<&[u32]> = order[group.clone()]
                 .iter()
                 .map(|&i| sequences[i].as_slice())
@@ -2483,7 +2527,10 @@ mod tests {
             for cap in [3, 8, 12, 16, 32] {
                 assert_eq!(
                     capped_ids(&tokenizer, &truncation, specials, text, cap).unwrap(),
-                    uncached_role_ids(&base, text, cap),
+                    (
+                        uncached_role_ids(&base, text, cap),
+                        tokenizer.encode(text, true).unwrap().len()
+                    ),
                     "{text:?} at {cap}"
                 );
             }
@@ -2545,12 +2592,16 @@ mod tests {
         for case in goldens["cases"].as_array().unwrap() {
             let text = case["input"].as_str().unwrap();
             assert_eq!(
-                capped_ids(&tokenizer, &truncation, specials, text, 256).unwrap(),
+                capped_ids(&tokenizer, &truncation, specials, text, 256)
+                    .unwrap()
+                    .0,
                 ids_of(&case["token_ids"])
             );
             for cap in [128, 64] {
                 assert_eq!(
-                    capped_ids(&tokenizer, &truncation, specials, text, cap).unwrap(),
+                    capped_ids(&tokenizer, &truncation, specials, text, cap)
+                        .unwrap()
+                        .0,
                     uncached_role_ids(&base, text, cap)
                 );
             }
@@ -3102,8 +3153,7 @@ mod tests {
 
     /// Names the decision a run must find on its CPU — `set` or `unset`, as in "the backend
     /// sets `X64_QUANT_PRECISION`" — so that a wrong detection fails rather than passing down
-    /// the other path. CI's golden job derives it from the runner's `/proc/cpuinfo`, and its
-    /// emulated runs from the CPU they emulate. Unset, nothing is asserted.
+    /// the other path. Unset, nothing is asserted.
     pub(super) const EXPECT_X86_INT8_ENV: &str = "OTZARIA_EXPECT_X86_INT8_PRECISION";
 
     /// Fail unless `decision` is the one [`EXPECT_X86_INT8_ENV`] names, when it names one.
@@ -3538,7 +3588,8 @@ mod tests {
             return;
         }
         let backend = open_fixture("dynamic.onnx", 32, &tuning(1, 1)).unwrap();
-        let padded = backend.embed_padded_raw(&TEXTS).unwrap();
+        let never = CancellationToken::new();
+        let padded = backend.embed_padded_raw(&TEXTS, &never).unwrap();
         assert_eq!(padded.len(), TEXTS.len());
         for (index, text) in TEXTS.iter().enumerate() {
             let single = backend.embed_batch_raw(&[text]).unwrap().remove(0);
@@ -3546,9 +3597,49 @@ mod tests {
         }
         let fixed = open_fixture("static_batch.onnx", 32, &tuning(1, 1)).unwrap();
         assert_eq!(
-            fixed.embed_padded_raw(&TEXTS).unwrap(),
+            fixed.embed_padded_raw(&TEXTS, &never).unwrap(),
             fixed.embed_batch_raw(&TEXTS).unwrap()
         );
+    }
+
+    /// Each padded run queues for the session anew, so a query gets in between two of them,
+    /// and a cancel stops the call there.
+    #[test]
+    fn padded_runs_let_a_waiting_query_in_and_see_a_cancel() {
+        if !runtime_configured() {
+            return;
+        }
+        let mut backend = open_fixture("dynamic.onnx", 32, &tuning(1, 1)).unwrap();
+        // Padding never pays: a run per distinct length.
+        backend.run_cost_in_tokens = 0;
+        let texts = [
+            "fox",
+            "the quick brown fox",
+            "the quick brown fox jumps over",
+        ];
+        let tickets = || backend.pool.state.lock().unwrap().next_ticket;
+        let never = CancellationToken::new();
+        let before = tickets();
+        backend.embed_padded_raw(&texts, &never).unwrap();
+        assert_eq!(tickets() - before, 3, "a turn per run");
+
+        let cancel = CancellationToken::new();
+        let before = tickets();
+        let held = backend.pool.check_out();
+        std::thread::scope(|scope| {
+            let call = scope.spawn(|| backend.embed_padded_raw(&texts, &cancel));
+            while tickets() - before < 2 {
+                std::thread::yield_now();
+            }
+            cancel.cancel();
+            drop(held);
+            let result = call.join().unwrap();
+            assert!(
+                matches!(result, Err(SemanticSearchError::Cancelled)),
+                "{result:?}"
+            );
+        });
+        assert_eq!(tickets() - before, 2, "no run after the cancel");
     }
 
     #[test]
@@ -4212,24 +4303,9 @@ mod golden {
     }
 
     fn sha256_of(path: &Path) -> String {
-        use sha2::Digest;
-
-        let mut hasher = sha2::Sha256::new();
-        let mut file = std::fs::File::open(path)
-            .unwrap_or_else(|e| panic!("cannot open {}: {e}", path.display()));
-        let mut buffer = vec![0u8; 1 << 20];
-        loop {
-            let read = std::io::Read::read(&mut file, &mut buffer).expect("read");
-            if read == 0 {
-                break;
-            }
-            hasher.update(&buffer[..read]);
-        }
-        hasher
-            .finalize()
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect()
+        let (sha256, _) = crate::distribution::sha256_file(path)
+            .unwrap_or_else(|e| panic!("cannot read {}: {e}", path.display()));
+        crate::semantic::versioning::hex(&sha256)
     }
 
     /// Confirm the rest of the package behind `OTZARIA_TEST_ONNX_MODEL` is the one the

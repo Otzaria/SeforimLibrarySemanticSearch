@@ -284,6 +284,7 @@ fn run(args: &[String]) -> Result<()> {
                 &otzaria_semantic_search::semantic::keyed_set::IvfFiles {
                     index: Path::new(need("--index")?),
                     rotation,
+                    index_verified: false,
                 },
                 &otzaria_semantic_search::semantic::segment_set::InstallExpectation {
                     identity: manifest.identity.clone(),

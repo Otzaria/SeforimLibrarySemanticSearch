@@ -3,11 +3,10 @@
 //! BM25 and cosine similarity live on different scales, so they are normalized
 //! into `[0, 1]` before being combined.
 //!
-//! Two fusion strategies exist side by side, and the coordinator picks between them
-//! per `FusionStrategy` in the active profile. [`fuse_rrf`] is rank-based and needs no
-//! score calibration at all, which may well make it the better default. Neither has
-//! been measured on Hebrew queries yet — that comparison needs the labelled relevance
-//! set from stage S1.
+//! The coordinator fuses by weight or by rank (RRF), per `FusionStrategy` in the active
+//! profile. RRF needs no score calibration at all, which may well make it the better
+//! default. Neither has been measured on Hebrew queries yet — that comparison needs the
+//! labelled relevance set from stage S1.
 //!
 //! The active profile can be passed with each search
 //! ([`HybridSearchParams::ranking`](crate::hybrid::coordinator::HybridSearchParams::ranking)),
@@ -15,9 +14,8 @@
 //! tuning follows it — can run from the application without a release of this crate. The
 //! defaults stay as they are until it has.
 
-use crate::semantic::types::{FusedCandidate, ResultSource};
+use crate::semantic::types::FusedCandidate;
 use std::cmp::Ordering;
-use std::collections::HashMap;
 
 /// The order of fused results, best first: the score; then a foundational line
 /// ([`FusedCandidate::foundational`]) first; then the semantic path's own order
@@ -49,15 +47,6 @@ fn semantic_order(a: Option<u32>, b: Option<u32>) -> Ordering {
         (None, Some(_)) => Ordering::Greater,
         (None, None) => Ordering::Equal,
     }
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct FusedEntry {
-    pub line_id: u64,
-    pub fused_score: f32,
-    pub lexical_score: Option<f32>,
-    pub semantic_score: Option<f32>,
-    pub source: ResultSource,
 }
 
 /// Map BM25 scores into `[0, 1]` with a saturating curve `x / (k + x)`.
@@ -164,118 +153,10 @@ pub fn compute_confidence(sorted_scores: &[f32]) -> Option<f32> {
     Some(confidence.clamp(0.0, 1.0))
 }
 
-/// Which retrieval paths produced a candidate.
-///
-/// Returns `None` for a candidate present in neither, which cannot happen for an
-/// entry that exists — but a library must not panic to say so.
-fn classify_source(lexical: Option<f32>, semantic: Option<f32>) -> Option<ResultSource> {
-    match (lexical, semantic) {
-        (Some(_), Some(_)) => Some(ResultSource::Both),
-        (Some(_), None) => Some(ResultSource::Lexical),
-        (None, Some(_)) => Some(ResultSource::Semantic),
-        (None, None) => None,
-    }
-}
-
-/// Sort fused entries by descending score, breaking ties on `line_id`.
-///
-/// The tie-break is what makes pagination stable: the entries come out of a
-/// `HashMap`, whose iteration order differs between runs.
-fn sort_by_score_desc(entries: &mut [FusedEntry]) {
-    entries.sort_by(|a, b| {
-        b.fused_score
-            .total_cmp(&a.fused_score)
-            .then_with(|| a.line_id.cmp(&b.line_id))
-    });
-}
-
-/// Weighted score fusion: `alpha * lexical + (1 - alpha) * semantic`.
-///
-/// Both score lists must already be normalized to a common scale. A candidate
-/// missing from one side contributes 0 for it.
-pub fn fuse_weighted(
-    lexical: &[(u64, f32)],
-    semantic: &[(u64, f32)],
-    alpha: f32,
-) -> Vec<FusedEntry> {
-    let mut map: HashMap<u64, (Option<f32>, Option<f32>)> =
-        HashMap::with_capacity(lexical.len() + semantic.len());
-
-    for &(id, score) in lexical {
-        map.entry(id).or_insert((None, None)).0 = Some(score);
-    }
-    for &(id, score) in semantic {
-        map.entry(id).or_insert((None, None)).1 = Some(score);
-    }
-
-    let mut result: Vec<FusedEntry> = map
-        .into_iter()
-        .filter_map(|(id, (lexical_score, semantic_score))| {
-            let source = classify_source(lexical_score, semantic_score)?;
-            let l = lexical_score.unwrap_or(0.0);
-            let s = semantic_score.unwrap_or(0.0);
-            Some(FusedEntry {
-                line_id: id,
-                fused_score: alpha * l + (1.0 - alpha) * s,
-                lexical_score,
-                semantic_score,
-                source,
-            })
-        })
-        .collect();
-
-    sort_by_score_desc(&mut result);
-    result
-}
-
-/// Reciprocal Rank Fusion: each list contributes `1 / (k + rank)`.
-///
-/// Uses only the *order* of each list, so the two engines' score scales never
-/// have to be reconciled. Both inputs must already be sorted best-first —
-/// position is the signal. `k` damps the weight of the top ranks; 60 is the
-/// value from the original paper and the usual default.
-pub fn fuse_rrf(lexical: &[(u64, f32)], semantic: &[(u64, f32)], k: u32) -> Vec<FusedEntry> {
-    let mut map: HashMap<u64, (Option<f32>, Option<f32>, f32)> =
-        HashMap::with_capacity(lexical.len() + semantic.len());
-
-    for (idx, &(id, score)) in lexical.iter().enumerate() {
-        let rrf_score = 1.0 / (k as f32 + (idx + 1) as f32);
-        let entry = map.entry(id).or_insert((None, None, 0.0));
-        entry.0 = Some(score);
-        entry.2 += rrf_score;
-    }
-
-    for (idx, &(id, score)) in semantic.iter().enumerate() {
-        let rrf_score = 1.0 / (k as f32 + (idx + 1) as f32);
-        let entry = map.entry(id).or_insert((None, None, 0.0));
-        entry.1 = Some(score);
-        entry.2 += rrf_score;
-    }
-
-    let mut result: Vec<FusedEntry> = map
-        .into_iter()
-        .filter_map(|(id, (lexical_score, semantic_score, fused_score))| {
-            Some(FusedEntry {
-                line_id: id,
-                fused_score,
-                lexical_score,
-                semantic_score,
-                source: classify_source(lexical_score, semantic_score)?,
-            })
-        })
-        .collect();
-
-    sort_by_score_desc(&mut result);
-    result
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    // Mock ResultSource for tests if it's not actually present, but we assume
-    // it's available from crate::semantic::types per instructions.
-    // Ensure it derives Debug, Clone, PartialEq.
+    use crate::semantic::types::ResultSource;
 
     #[test]
     fn test_normalize_bm25_scores() {
@@ -289,90 +170,6 @@ mod tests {
         let scores = vec![-1.0, 0.0, 1.0];
         let normalized = normalize_semantic_scores(&scores);
         assert_eq!(normalized, vec![0.0, 0.5, 1.0]);
-    }
-
-    #[test]
-    fn test_fuse_weighted_alpha_1() {
-        let lexical = vec![(1, 0.8), (2, 0.4)];
-        let semantic = vec![(1, 0.9), (3, 0.7)];
-        let fused = fuse_weighted(&lexical, &semantic, 1.0);
-
-        assert_eq!(fused.len(), 3);
-        let first = fused.iter().find(|e| e.line_id == 1).unwrap();
-        assert_eq!(first.fused_score, 0.8);
-        assert_eq!(first.source, ResultSource::Both);
-
-        let second = fused.iter().find(|e| e.line_id == 2).unwrap();
-        assert_eq!(second.fused_score, 0.4);
-        assert_eq!(second.source, ResultSource::Lexical);
-
-        let third = fused.iter().find(|e| e.line_id == 3).unwrap();
-        assert_eq!(third.fused_score, 0.0);
-        assert_eq!(third.source, ResultSource::Semantic);
-    }
-
-    #[test]
-    fn test_fuse_weighted_alpha_0() {
-        let lexical = vec![(1, 0.8), (2, 0.4)];
-        let semantic = vec![(1, 0.9), (3, 0.7)];
-        let fused = fuse_weighted(&lexical, &semantic, 0.0);
-
-        assert_eq!(fused.len(), 3);
-        let first = fused.iter().find(|e| e.line_id == 1).unwrap();
-        assert_eq!(first.fused_score, 0.9);
-
-        let second = fused.iter().find(|e| e.line_id == 2).unwrap();
-        assert_eq!(second.fused_score, 0.0);
-
-        let third = fused.iter().find(|e| e.line_id == 3).unwrap();
-        assert_eq!(third.fused_score, 0.7);
-    }
-
-    #[test]
-    fn test_fuse_weighted_merge() {
-        let lexical = vec![(1, 0.8)];
-        let semantic = vec![(1, 0.6)];
-        let fused = fuse_weighted(&lexical, &semantic, 0.5);
-
-        assert_eq!(fused.len(), 1);
-        assert!((fused[0].fused_score - 0.7).abs() < 1e-5);
-        assert_eq!(fused[0].source, ResultSource::Both);
-    }
-
-    #[test]
-    fn test_fuse_rrf() {
-        let lexical = vec![(1, 0.9), (2, 0.8)];
-        let semantic = vec![(2, 0.95), (3, 0.85)];
-        let fused = fuse_rrf(&lexical, &semantic, 60);
-
-        assert_eq!(fused.len(), 3);
-
-        let id2 = fused.iter().find(|e| e.line_id == 2).unwrap();
-        assert_eq!(id2.source, ResultSource::Both);
-        assert_eq!(id2.fused_score, (1.0 / 61.0) + (1.0 / 62.0));
-
-        let id1 = fused.iter().find(|e| e.line_id == 1).unwrap();
-        assert_eq!(id1.source, ResultSource::Lexical);
-        assert_eq!(id1.fused_score, 1.0 / 61.0);
-
-        let id3 = fused.iter().find(|e| e.line_id == 3).unwrap();
-        assert_eq!(id3.source, ResultSource::Semantic);
-        assert_eq!(id3.fused_score, 1.0 / 62.0);
-
-        // Check correct descending sort
-        assert_eq!(fused[0].line_id, 2);
-        assert_eq!(fused[1].line_id, 1);
-        assert_eq!(fused[2].line_id, 3);
-    }
-
-    #[test]
-    fn test_empty_input() {
-        let empty: Vec<(u64, f32)> = vec![];
-        let fused_w = fuse_weighted(&empty, &empty, 0.5);
-        assert!(fused_w.is_empty());
-
-        let fused_rrf = fuse_rrf(&empty, &empty, 60);
-        assert!(fused_rrf.is_empty());
     }
 
     #[test]

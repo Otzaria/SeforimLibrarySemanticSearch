@@ -113,6 +113,7 @@ fn install_release(
         &IvfFiles {
             index: &release.index,
             rotation: None,
+            index_verified: false,
         },
         &expectation(),
         &CancellationToken::new(),
@@ -205,6 +206,10 @@ impl KeyCatalog for TestCatalog {
             && self
                 .key_of(position)
                 .is_some_and(|k| self.lines.0.contains_key(&k))
+    }
+
+    fn dead(&self) -> u64 {
+        (0..self.positions).filter(|&p| !self.is_live(p)).count() as u64
     }
 
     fn ordinal(&self, position: u32) -> Option<u32> {
@@ -497,6 +502,81 @@ fn compaction_keeps_the_live_codes_in_the_catalog_s_order_and_answers_alike() {
     }
 }
 
+/// A retrain release for the set at `set_dir`: its centroids negated, window `w` of `lines`
+/// given list `w % NLIST`.
+struct Retrain {
+    json: String,
+    centroid_bytes: Vec<u8>,
+    centroids: PathBuf,
+    assignment: PathBuf,
+}
+
+impl Retrain {
+    fn of(dir: &TempDir, layout: &IvfLayout, lines: &Lines) -> Self {
+        let centroid_bytes: Vec<u8> = (0..NLIST)
+            .flat_map(|list| layout.centroid(list))
+            .flat_map(|x| (-x).to_le_bytes())
+            .collect();
+        let windows = lines.0.len();
+        let assignment: Vec<u8> = (0..windows)
+            .flat_map(|w| ((w % NLIST) as u16).to_le_bytes())
+            .collect();
+        std::fs::write(dir.join("c.f32"), &centroid_bytes).unwrap();
+        std::fs::write(dir.join("a.u16"), &assignment).unwrap();
+        let manifest = RetrainManifest {
+            format: RETRAIN_FORMAT.to_string(),
+            format_version: RETRAIN_FORMAT_VERSION,
+            retrain_id: "r1".to_string(),
+            identity_digest: identity().identity_digest_hex(),
+            library_version: 30,
+            keys_sha256: crate::semantic::versioning::hex(&[7; 32]),
+            windows: windows as u64,
+            d: DIM,
+            nlist: NLIST,
+            codes: "sq8".to_string(),
+            by_residual: false,
+            rotated: false,
+            sq_sha256: files::sha256_hex(&layout.sq_bytes()),
+            centroids: RetrainFile {
+                file: "c.f32".to_string(),
+                sha256: files::sha256_hex(&centroid_bytes),
+                size: centroid_bytes.len() as u64,
+            },
+            assignment: RetrainFile {
+                file: "a.u16".to_string(),
+                sha256: files::sha256_hex(&assignment),
+                size: assignment.len() as u64,
+            },
+        };
+        Self {
+            json: serde_json::to_string(&manifest).unwrap(),
+            centroid_bytes,
+            centroids: dir.join("c.f32"),
+            assignment: dir.join("a.u16"),
+        }
+    }
+
+    fn install(
+        &self,
+        set_dir: &Path,
+        lines: &Lines,
+        cancel: &CancellationToken,
+    ) -> Result<RetrainReport, SemanticSearchError> {
+        install_retrain_within(
+            set_dir,
+            &RetrainFiles {
+                manifest_json: &self.json,
+                centroids: &self.centroids,
+                assignment: &self.assignment,
+            },
+            None,
+            &TestSource(lines.clone()),
+            cancel,
+            200,
+        )
+    }
+}
+
 #[test]
 fn a_retrain_moves_every_live_code_to_the_list_its_first_window_is_given() {
     let dir = TempDir::new("keyed_retrain");
@@ -510,40 +590,7 @@ fn a_retrain_moves_every_live_code_to_the_list_its_first_window_is_given() {
     let lines = Lines::of(&held);
     let set = open(&set_dir, &lines);
     let layout = set.layout(0);
-    let mut centroids: Vec<f32> = (0..NLIST).flat_map(|list| layout.centroid(list)).collect();
-    centroids.iter_mut().for_each(|x| *x = -*x);
-    let centroid_bytes: Vec<u8> = centroids.iter().flat_map(|x| x.to_le_bytes()).collect();
-    let windows = lines.0.len();
-    let assignment: Vec<u8> = (0..windows)
-        .flat_map(|w| ((w % NLIST) as u16).to_le_bytes())
-        .collect();
-    std::fs::write(dir.join("c.f32"), &centroid_bytes).unwrap();
-    std::fs::write(dir.join("a.u16"), &assignment).unwrap();
-    let manifest = RetrainManifest {
-        format: RETRAIN_FORMAT.to_string(),
-        format_version: RETRAIN_FORMAT_VERSION,
-        retrain_id: "r1".to_string(),
-        identity_digest: identity().identity_digest_hex(),
-        library_version: 30,
-        keys_sha256: crate::semantic::versioning::hex(&[7; 32]),
-        windows: windows as u64,
-        d: DIM,
-        nlist: NLIST,
-        codes: "sq8".to_string(),
-        by_residual: false,
-        rotated: false,
-        sq_sha256: files::sha256_hex(&layout.sq_bytes()),
-        centroids: RetrainFile {
-            file: "c.f32".to_string(),
-            sha256: files::sha256_hex(&centroid_bytes),
-            size: centroid_bytes.len() as u64,
-        },
-        assignment: RetrainFile {
-            file: "a.u16".to_string(),
-            sha256: files::sha256_hex(&assignment),
-            size: assignment.len() as u64,
-        },
-    };
+    let retrain = Retrain::of(&dir, layout, &lines);
     let codes: BTreeMap<u64, Vec<u8>> = (0..NLIST)
         .flat_map(|list| {
             let ids: Vec<i64> = layout.ids(list).iter().collect();
@@ -553,26 +600,14 @@ fn a_retrain_moves_every_live_code_to_the_list_its_first_window_is_given() {
         })
         .collect();
     drop(set);
-    let json = serde_json::to_string(&manifest).unwrap();
-    let files_given = RetrainFiles {
-        manifest_json: &json,
-        centroids: &dir.join("c.f32"),
-        assignment: &dir.join("a.u16"),
-    };
-    let report = install_retrain_within(
-        &set_dir,
-        &files_given,
-        None,
-        &TestSource(lines.clone()),
-        &CancellationToken::new(),
-        200,
-    )
-    .unwrap();
+    let report = retrain
+        .install(&set_dir, &lines, &CancellationToken::new())
+        .unwrap();
     assert!(!report.already_applied);
     assert_eq!((report.vectors, report.dropped), (held.len() as u64, 8));
     let after = open(&set_dir, &lines);
     let layout = after.layout(0);
-    assert_eq!(layout.all_centroid_bytes(), &centroid_bytes[..]);
+    assert_eq!(layout.all_centroid_bytes(), &retrain.centroid_bytes[..]);
     let order: BTreeMap<u64, usize> = lines.0.keys().enumerate().map(|(i, &k)| (k, i)).collect();
     let mut seen = BTreeSet::new();
     for list in 0..NLIST {
@@ -585,15 +620,9 @@ fn a_retrain_moves_every_live_code_to_the_list_its_first_window_is_given() {
     }
     assert_eq!(seen.len(), held.len());
     drop(after);
-    let again = install_retrain_within(
-        &set_dir,
-        &files_given,
-        None,
-        &TestSource(lines),
-        &CancellationToken::new(),
-        200,
-    )
-    .unwrap();
+    let again = retrain
+        .install(&set_dir, &lines, &CancellationToken::new())
+        .unwrap();
     assert!(again.already_applied);
 }
 
@@ -626,4 +655,475 @@ fn a_scrub_condemns_a_damaged_index_and_the_set_falls_back() {
     let set = KeyedSet::open(&set_dir).unwrap();
     assert!(set.info().recovered_from_previous);
     assert_eq!(set.library_version(), 30);
+}
+
+/// The set's one index file, its bytes changed near the end.
+fn damage(set_dir: &Path) -> PathBuf {
+    let set = KeyedSet::open(set_dir).unwrap();
+    let file = set_dir.join(&set.document.segments[0].index.file);
+    drop(set);
+    let mut bytes = std::fs::read(&file).unwrap();
+    let last = bytes.len() - 9;
+    bytes[last] ^= 0xFF;
+    std::fs::write(&file, &bytes).unwrap();
+    file
+}
+
+fn staged(set_dir: &Path) -> Vec<String> {
+    std::fs::read_dir(set_dir.join(files::STAGING_DIR))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .collect()
+}
+
+/// A base of texts 1..=40, every fifth held by no line.
+fn a_base(dir: &TempDir) -> (PathBuf, Release, Lines) {
+    let set_dir = dir.join("set");
+    let base = release(dir, 30, None, &(1..=40).collect::<Vec<_>>(), None);
+    install_release(&set_dir, &base).unwrap();
+    let held: Vec<(u64, &str, u8)> = (1..=40)
+        .filter(|n| n % 5 != 0)
+        .map(|n| (n, "id:1", 0))
+        .collect();
+    (set_dir, base, Lines::of(&held))
+}
+
+fn forced() -> CompactionPolicy {
+    CompactionPolicy {
+        force: true,
+        ..CompactionPolicy::default()
+    }
+}
+
+/// The repair of a condemned index is its own release again: it opens.
+#[test]
+fn the_release_of_a_condemned_index_installed_again_opens() {
+    let dir = TempDir::new("keyed_scrub_repair");
+    let (set_dir, base, _) = a_base(&dir);
+    damage(&set_dir);
+    assert!(scrub(&set_dir, &CancellationToken::new()).is_err());
+    assert!(KeyedSet::open(&set_dir).is_err());
+    install_release(&set_dir, &base).unwrap();
+    assert_eq!(KeyedSet::open(&set_dir).unwrap().library_version(), 30);
+    assert_eq!(info(&set_dir).unwrap().unwrap().library_version, 30);
+    scrub(&set_dir, &CancellationToken::new()).unwrap();
+}
+
+#[test]
+fn a_compaction_or_a_retrain_of_a_damaged_index_is_refused() {
+    let dir = TempDir::new("keyed_damaged_source");
+    let (set_dir, _, lines) = a_base(&dir);
+    let set = open(&set_dir, &lines);
+    let retrain = Retrain::of(&dir, set.layout(0), &lines);
+    drop(set);
+    damage(&set_dir);
+    let before = read_pointer(&set_dir, CURRENT).unwrap();
+    let damaged = |error: SemanticSearchError| {
+        assert!(
+            matches!(
+                error,
+                SemanticSearchError::VectorStore(VectorStoreError::Corrupted { .. })
+            ),
+            "{error}"
+        );
+    };
+    damaged(
+        retrain
+            .install(&set_dir, &lines, &CancellationToken::new())
+            .unwrap_err(),
+    );
+    damaged(
+        compact(
+            &set_dir,
+            &forced(),
+            &TestSource(lines.clone()),
+            &CancellationToken::new(),
+        )
+        .unwrap_err(),
+    );
+    assert_eq!(read_pointer(&set_dir, CURRENT).unwrap(), before);
+}
+
+/// A source whose catalogs cancel `token` at the first code whose order is asked for: while
+/// the new index is written.
+struct Cancelling(Lines, CancellationToken);
+
+struct CancellingCatalog(TestCatalog, CancellationToken);
+
+impl KeyCatalogSource for Cancelling {
+    fn catalog(&self, set: &KeyedSet) -> Result<Arc<dyn KeyCatalog>, String> {
+        Ok(Arc::new(CancellingCatalog(
+            TestCatalog::new(set, &self.0),
+            self.1.clone(),
+        )))
+    }
+}
+
+impl KeyCatalog for CancellingCatalog {
+    fn role(&self, key: u64) -> Option<u8> {
+        self.0.role(key)
+    }
+    fn admit(&self, books: &BookSet) -> Arc<Admitted> {
+        self.0.admit(books)
+    }
+    fn is_live(&self, position: u32) -> bool {
+        self.0.is_live(position)
+    }
+    fn dead(&self) -> u64 {
+        self.0.dead()
+    }
+    fn ordinal(&self, position: u32) -> Option<u32> {
+        self.1.cancel();
+        self.0.ordinal(position)
+    }
+    fn windows(&self) -> u64 {
+        self.0.windows()
+    }
+    fn key_file_sha256(&self) -> [u8; 32] {
+        self.0.key_file_sha256()
+    }
+    fn books(&self) -> u32 {
+        self.0.books()
+    }
+}
+
+#[test]
+fn a_compaction_stopped_while_it_writes_leaves_nothing_and_a_full_disk_says_so() {
+    let dir = TempDir::new("keyed_stopped");
+    let (set_dir, _, lines) = a_base(&dir);
+    let before = read_pointer(&set_dir, CURRENT).unwrap();
+    let token = CancellationToken::new();
+    let error = compact(
+        &set_dir,
+        &forced(),
+        &Cancelling(lines.clone(), token.clone()),
+        &token,
+    )
+    .unwrap_err();
+    assert!(matches!(error, SemanticSearchError::Cancelled), "{error}");
+    assert_eq!(staged(&set_dir), Vec::<String>::new());
+
+    let full = || crate::semantic::ivf::merge::DISK_FULL.with(|full| full.set(true));
+    let told = |error: SemanticSearchError| {
+        assert!(
+            matches!(
+                error,
+                SemanticSearchError::Artifact(ArtifactError::InsufficientSpace { .. })
+            ),
+            "{error}"
+        );
+    };
+    full();
+    told(
+        compact(
+            &set_dir,
+            &forced(),
+            &TestSource(lines.clone()),
+            &CancellationToken::new(),
+        )
+        .unwrap_err(),
+    );
+    let set = open(&set_dir, &lines);
+    let retrain = Retrain::of(&dir, set.layout(0), &lines);
+    drop(set);
+    full();
+    told(
+        retrain
+            .install(&set_dir, &lines, &CancellationToken::new())
+            .unwrap_err(),
+    );
+    assert_eq!(staged(&set_dir), Vec::<String>::new());
+    assert_eq!(read_pointer(&set_dir, CURRENT).unwrap(), before);
+}
+
+/// The new index's name is durable before a pointer names its generation.
+#[cfg(unix)]
+#[test]
+fn a_compaction_and_a_retrain_flush_the_indexes_before_the_pointers_name_them() {
+    use files::{Durable, JOURNAL};
+    let dir = TempDir::new("keyed_durable");
+    let (set_dir, _, lines) = a_base(&dir);
+    let set = open(&set_dir, &lines);
+    let retrain = Retrain::of(&dir, set.layout(0), &lines);
+    drop(set);
+    let segments = set_dir.join(SEGMENTS_DIR);
+    let in_order = || {
+        let steps = JOURNAL.with(|journal| journal.take());
+        let named = |step: &Durable, wanted: &dyn Fn(&Path) -> bool| match step {
+            Durable::Renamed(_, to) => wanted(to),
+            _ => false,
+        };
+        let placed = steps
+            .iter()
+            .position(|step| {
+                named(step, &|to| {
+                    to.parent() == Some(segments.as_path())
+                        && to.extension().is_some_and(|extension| extension == "faiss")
+                })
+            })
+            .expect("an index is placed");
+        let flushed = placed
+            + steps[placed..]
+                .iter()
+                .position(|step| matches!(step, Durable::Dir(at) if *at == segments))
+                .expect("segments/ is flushed after it");
+        let flipped = steps
+            .iter()
+            .position(|step| named(step, &|to| to == set_dir.join(CURRENT)))
+            .expect("CURRENT is flipped");
+        assert!(flushed < flipped, "{steps:?}");
+    };
+    JOURNAL.with(|journal| journal.take());
+    retrain
+        .install(&set_dir, &lines, &CancellationToken::new())
+        .unwrap();
+    in_order();
+    compact(
+        &set_dir,
+        &forced(),
+        &TestSource(lines),
+        &CancellationToken::new(),
+    )
+    .unwrap();
+    in_order();
+}
+
+/// The codes no line holds take places among the candidates; live ones past them are found.
+#[test]
+fn dead_codes_nearest_the_query_do_not_crowd_out_the_live_ones() {
+    let dir = TempDir::new("keyed_dead_nearest");
+    let set_dir = dir.join("set");
+    let keys: Vec<u64> = (1..=200).collect();
+    install_release(&set_dir, &release(&dir, 30, None, &keys, None)).unwrap();
+    let all: Vec<(u64, &str, u8)> = keys.iter().map(|&n| (n, "id:1", 0)).collect();
+    let set = open(&set_dir, &Lines::of(&all));
+    let ranked: Vec<ChunkKey> = set
+        .search(
+            &vector_of(7),
+            200,
+            None,
+            PENALTIES,
+            &CancellationToken::new(),
+        )
+        .unwrap()
+        .iter()
+        .map(|hit| hit.key)
+        .collect();
+    assert_eq!(ranked.len(), 200);
+    drop(set);
+    // k = 10 asks for 74 candidates: the nearest 100 are all dead.
+    let held: Vec<(u64, &str, u8)> = all
+        .into_iter()
+        .filter(|&(n, _, _)| !ranked[..100].contains(&narrow_key(n)))
+        .collect();
+    let set = open(&set_dir, &Lines::of(&held));
+    let found: Vec<ChunkKey> = search(&set, 7, None).iter().map(|hit| hit.key).collect();
+    assert_eq!(found, ranked[100..110]);
+}
+
+/// A wide filter's codes, taken from the probed lists, are the ones a narrow filter scores,
+/// when every list is probed.
+#[test]
+fn a_wide_filter_over_every_list_finds_what_an_exact_one_does() {
+    let dir = TempDir::new("keyed_wide_filter");
+    let (set_dir, _, _) = a_base(&dir);
+    let layout = IvfLayout::open(
+        &set_dir.join(
+            &KeyedSet::open(&set_dir).unwrap().document.segments[0]
+                .index
+                .file,
+        ),
+    )
+    .unwrap();
+    let delta = release(&dir, 31, Some(30), &[41, 42, 43, 44], Some(&layout));
+    drop(layout);
+    install_release(&set_dir, &delta).unwrap();
+    let held: Vec<(u64, &str, u8)> = (1..=44)
+        .map(|n| (n, if n % 3 == 0 { "id:2" } else { "id:1" }, 0))
+        .collect();
+    let set = open(&set_dir, &Lines::of(&held));
+    let books: BookSet = ["id:2"].into_iter().collect();
+    let admitted = set.catalog().unwrap().admit(&books);
+    let found = |exact_max: usize| -> Vec<(u64, u16, u32, f32)> {
+        set.search_admitted(
+            &vector_of(9),
+            &admitted,
+            PENALTIES,
+            exact_max,
+            &CancellationToken::new(),
+        )
+        .unwrap()
+        .iter()
+        .map(|found| (found.key, found.seg, found.position, found.score))
+        .collect()
+    };
+    let exact = found(EXACT_FILTER_MAX);
+    assert_eq!(exact.len(), (1..=44).filter(|n| n % 3 == 0).count());
+    assert_eq!(found(0), exact);
+}
+
+/// A download the host has verified is not read again to hash it: only its size is checked.
+#[test]
+fn an_index_the_host_verified_is_checked_by_its_size() {
+    let dir = TempDir::new("keyed_verified");
+    let set_dir = dir.join("set");
+    let base = release(&dir, 30, None, &(1..=20).collect::<Vec<_>>(), None);
+    let incoming = set_dir.join(files::INCOMING_DIR);
+    std::fs::create_dir_all(&incoming).unwrap();
+    let index = incoming.join("index");
+    let install_verified = |index_verified: bool| {
+        install(
+            &set_dir,
+            &base.manifest,
+            &IvfFiles {
+                index: &index,
+                rotation: None,
+                index_verified,
+            },
+            &expectation(),
+            &CancellationToken::new(),
+        )
+    };
+    let mut bytes = std::fs::read(&base.index).unwrap();
+    bytes.push(0);
+    std::fs::write(&index, &bytes).unwrap();
+    assert!(install_verified(true).is_err(), "a byte too many");
+    // The last code's id changed: only a read of the bytes tells.
+    bytes.pop();
+    let last = bytes.len() - 9;
+    bytes[last] ^= 0x01;
+    std::fs::write(&index, &bytes).unwrap();
+    assert!(install_verified(false).is_err());
+    install_verified(true).unwrap();
+}
+
+#[test]
+fn info_counts_the_dead_codes_it_is_told_of() {
+    let dir = TempDir::new("keyed_info_dead");
+    let (set_dir, _, lines) = a_base(&dir);
+    let told = info_counting(&set_dir, &|generation, vectors| {
+        assert!(generation.join(SET_FILE).exists());
+        assert_eq!(vectors, 40);
+        Some(8)
+    })
+    .unwrap()
+    .unwrap();
+    assert_eq!(&told, open(&set_dir, &lines).info());
+    assert!(told.needs_compaction);
+}
+
+/// Damage is what an install repairs: a file gone, cut short, or not an index. A file the
+/// system will not open says nothing of what is installed.
+#[cfg(unix)]
+#[test]
+fn a_file_the_system_refuses_is_not_damage() {
+    let dir = TempDir::new("keyed_refused_file");
+    let (set_dir, _, _) = a_base(&dir);
+    let set = KeyedSet::open(&set_dir).unwrap();
+    let index = set_dir.join(&set.document.segments[0].index.file);
+    let document = set_dir.join(&set.pointer.set);
+    drop(set);
+    let failure = || KeyedSet::open_without_recovery(&set_dir).err().unwrap();
+    // A link to itself: neither missing nor readable, whoever asks.
+    let refuse = |path: &Path| {
+        std::fs::remove_file(path).unwrap();
+        std::os::unix::fs::symlink(path, path).unwrap();
+    };
+    let restore = |path: &Path, bytes: &[u8]| {
+        let _ = std::fs::remove_file(path);
+        std::fs::write(path, bytes).unwrap();
+    };
+    let refused = |error: SemanticSearchError| {
+        assert!(!error.is_damage(), "{error}");
+        assert!(
+            matches!(
+                error,
+                SemanticSearchError::Artifact(ArtifactError::Io { .. })
+            ),
+            "{error}"
+        );
+    };
+
+    let whole = std::fs::read(&index).unwrap();
+    refuse(&index);
+    refused(failure());
+    std::fs::remove_file(&index).unwrap();
+    assert!(failure().is_damage(), "missing");
+    restore(&index, &whole[..whole.len() - 1]);
+    assert!(failure().is_damage(), "cut short");
+    restore(&index, &vec![b'x'; whole.len()]);
+    assert!(failure().is_damage(), "not an index");
+    restore(&index, &whole);
+    KeyedSet::open_without_recovery(&set_dir).unwrap();
+
+    for path in [document, set_dir.join(CURRENT)] {
+        let whole = std::fs::read(&path).unwrap();
+        refuse(&path);
+        refused(failure());
+        refused(info(&set_dir).unwrap_err());
+        restore(&path, b"{}");
+        assert!(failure().is_damage());
+        assert!(info(&set_dir).unwrap_err().is_damage());
+        restore(&path, &whole);
+        KeyedSet::open_without_recovery(&set_dir).unwrap();
+    }
+}
+
+/// A source whose kept catalog lost a line's code, as one over a damaged file does; the
+/// checked one has it.
+struct Damaged(Lines, Lines);
+
+impl KeyCatalogSource for Damaged {
+    fn catalog(&self, set: &KeyedSet) -> Result<Arc<dyn KeyCatalog>, String> {
+        TestSource(self.0.clone()).catalog(set)
+    }
+
+    fn checked_catalog(&self, set: &KeyedSet) -> Result<Arc<dyn KeyCatalog>, String> {
+        TestSource(self.1.clone()).catalog(set)
+    }
+}
+
+#[test]
+fn a_compaction_drops_only_what_the_checked_catalog_calls_dead() {
+    let dir = TempDir::new("keyed_checked_catalog");
+    let (set_dir, _, lines) = a_base(&dir);
+    let mut fewer = lines.clone();
+    fewer.0.remove(&value(7)).unwrap();
+    let source = Damaged(fewer, lines.clone());
+    let report = compact(&set_dir, &forced(), &source, &CancellationToken::new()).unwrap();
+    assert_eq!(report.vectors_after, lines.0.len() as u64);
+    let set = open(&set_dir, &lines);
+    assert_eq!(search(&set, 7, None)[0].key, narrow_key(7));
+}
+
+/// A retrain needs room for the indexes it writes, and none when it is already applied.
+#[test]
+fn a_retrain_without_room_is_refused_unless_it_is_already_applied() {
+    use crate::semantic::segment_set::space::set_available_for_tests;
+    let dir = TempDir::new("keyed_retrain_space");
+    let (set_dir, _, lines) = a_base(&dir);
+    let set = open(&set_dir, &lines);
+    let retrain = Retrain::of(&dir, set.layout(0), &lines);
+    let size = set.document.segments[0].index.size;
+    drop(set);
+    let install = || retrain.install(&set_dir, &lines, &CancellationToken::new());
+    set_available_for_tests(Some(size - 1));
+    let error = install().unwrap_err();
+    assert!(
+        matches!(
+            error,
+            SemanticSearchError::Artifact(ArtifactError::InsufficientSpace { needed, available })
+                if needed == size && available == size - 1
+        ),
+        "{error}"
+    );
+    assert_eq!(staged(&set_dir), Vec::<String>::new());
+    set_available_for_tests(None);
+    assert!(!install().unwrap().already_applied);
+    set_available_for_tests(Some(0));
+    let again = install();
+    set_available_for_tests(None);
+    assert!(again.unwrap().already_applied);
 }

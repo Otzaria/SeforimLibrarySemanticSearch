@@ -23,7 +23,10 @@
 
 use super::fileio::{self, Pacer, ReadBehind, Scratch};
 use super::layout::IvfLayout;
+use crate::cancellation::CancellationToken;
 use crate::errors::VectorStoreError;
+use crate::semantic::segment_set::install::is_storage_full;
+use crate::semantic::segment_set::space;
 use std::fs::{File, OpenOptions};
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -46,13 +49,15 @@ pub type Placement = Option<(u32, usize)>;
 /// # Errors
 ///
 /// [`VectorStoreError::OpenFailed`] when the sources are not on one quantizer, store a
-/// direct map, or hold FAISS's empty id; [`VectorStoreError::CommitFailed`] when `out`
-/// cannot be written.
+/// direct map, or hold FAISS's empty id; [`VectorStoreError::StorageFull`] when the disk
+/// fills up; [`VectorStoreError::CommitFailed`] when `out` cannot be written otherwise;
+/// [`VectorStoreError::Cancelled`]. What was written of `out` stays, for the caller to remove.
 pub fn write_merged_within(
     sources: &[&IvfLayout],
     place: impl Fn(usize, u32, usize, i64) -> Result<Placement, String> + Sync,
     out: &Path,
     budget: usize,
+    cancel: &CancellationToken,
 ) -> Result<u64, VectorStoreError> {
     let refuse = |reason: String| VectorStoreError::OpenFailed {
         reason: format!("the indexes cannot be merged: {reason}"),
@@ -75,7 +80,7 @@ pub fn write_merged_within(
             .head_bytes(total)
             .ok_or_else(|| refuse(format!("{} stores a direct map", first.path().display())))
     };
-    write_lists(sources, head, place, out, budget)
+    write_lists(sources, head, place, out, budget, cancel)
 }
 
 /// [`write_merged_within`] in the default budget.
@@ -83,8 +88,9 @@ pub fn write_merged(
     sources: &[&IvfLayout],
     place: impl Fn(usize, u32, usize, i64) -> Result<Placement, String> + Sync,
     out: &Path,
+    cancel: &CancellationToken,
 ) -> Result<u64, VectorStoreError> {
-    write_merged_within(sources, place, out, DEFAULT_BUDGET)
+    write_merged_within(sources, place, out, DEFAULT_BUDGET, cancel)
 }
 
 /// The index of the codes of `source` `place(position, list, id)` keeps, each copied
@@ -102,6 +108,7 @@ pub fn write_relisted(
     place: impl Fn(u32, usize, i64) -> Result<Placement, String> + Sync,
     out: &Path,
     budget: usize,
+    cancel: &CancellationToken,
 ) -> Result<u64, VectorStoreError> {
     let refuse = |reason: String| VectorStoreError::OpenFailed {
         reason: format!("the index cannot be relisted: {reason}"),
@@ -139,11 +146,27 @@ pub fn write_relisted(
         },
         out,
         budget,
+        cancel,
     )
     .map_err(|error| match error {
         VectorStoreError::OpenFailed { reason } => refuse(reason),
         other => other,
     })
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Set: the next file this thread sizes meets a full disk.
+    pub(crate) static DISK_FULL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Give `file` its size.
+fn reserve(file: &File, len: u64) -> std::io::Result<()> {
+    #[cfg(test)]
+    if DISK_FULL.with(|full| full.replace(false)) {
+        return Err(std::io::ErrorKind::StorageFull.into());
+    }
+    file.set_len(len)
 }
 
 /// Consecutive lists whose records are sorted in memory together, and their bytes' place.
@@ -161,12 +184,23 @@ fn write_lists(
     place: impl Fn(usize, u32, usize, i64) -> Result<Placement, String> + Sync,
     out: &Path,
     budget: usize,
+    cancel: &CancellationToken,
 ) -> Result<u64, VectorStoreError> {
     let refuse = |reason: String| VectorStoreError::OpenFailed {
         reason: format!("the indexes cannot be merged: {reason}"),
     };
-    let failed = |error: std::io::Error| VectorStoreError::CommitFailed {
-        reason: format!("{}: {error}", out.display()),
+    let needed = std::cell::Cell::new(0u64);
+    let failed = |error: std::io::Error| {
+        if is_storage_full(&error) {
+            VectorStoreError::StorageFull {
+                needed: needed.get(),
+                available: out.parent().and_then(space::available).unwrap_or(0),
+            }
+        } else {
+            VectorStoreError::CommitFailed {
+                reason: format!("{}: {error}", out.display()),
+            }
+        }
     };
     let first = sources[0];
     let nlist = first.nlist();
@@ -194,6 +228,7 @@ fn write_lists(
             let at = source.ids_range(list).start as u64;
             let len = source.list_len(list);
             for chunk in (0..len).step_by(CHUNK) {
+                cancel.check_scan_cancelled()?;
                 let n = CHUNK.min(len - chunk);
                 let bytes = &mut ids[..n * 8];
                 fileio::read_exact_at(&files[seg], bytes, at + chunk as u64 * 8)
@@ -261,7 +296,8 @@ fn write_lists(
         .truncate(true)
         .open(out)
         .map_err(failed)?;
-    file.set_len(at).map_err(failed)?;
+    needed.set(at);
+    reserve(&file, at).map_err(failed)?;
     fileio::write_all_at(&file, &prefix, 0).map_err(failed)?;
     let pacer = Pacer::new(&file);
 
@@ -291,6 +327,7 @@ fn write_lists(
                 source.ids_range(list).start as u64,
             );
             for chunk in (0..len).step_by(CHUNK) {
+                cancel.check_scan_cancelled()?;
                 let n = CHUNK.min(len - chunk);
                 let read = |bytes: &mut [u8], at: u64| {
                     fileio::read_exact_at(input, bytes, at)
@@ -375,6 +412,14 @@ fn write_lists(
                         }
                         return;
                     }
+                    if cancel.is_cancelled() {
+                        read[r].store(true, Ordering::Release);
+                        fault
+                            .lock()
+                            .expect("unpoisoned")
+                            .get_or_insert_with(|| std::io::Error::other("cancelled"));
+                        return;
+                    }
                     let range = &ranges[r];
                     let (held, sorted) = scratch.split_at_mut(largest);
                     let done = sort_range(
@@ -407,6 +452,7 @@ fn write_lists(
         }
     });
     if let Some(error) = fault.into_inner().expect("unpoisoned") {
+        cancel.check_scan_cancelled()?;
         return Err(failed(error));
     }
     file.set_len(final_len).map_err(failed)?;

@@ -9,20 +9,21 @@
 //! out. The new indexes are written beside the old ones under new ids and published with a
 //! new generation in one flip, so a crash at any step leaves the live generation serving.
 
-use super::compact::made_id;
-use super::install::commit;
+use super::compact::{made_id, prepare_catalog};
+use super::install::{commit, settle};
 use super::{
-    index_file, recover, rotation_file, FileRef, KeyCatalogSource, KeyedDocument, KeyedSegment,
-    KeyedSet,
+    check_sources, index_file, recover, rotation_file, FileRef, KeyCatalogSource, KeyedDocument,
+    KeyedSegment, KeyedSet, Partials,
 };
 use crate::cancellation::CancellationToken;
 use crate::errors::{ArtifactError, SemanticSearchError, VectorStoreError};
 use crate::semantic::ivf::layout::IvfLayout;
 use crate::semantic::ivf::merge::{write_relisted, DEFAULT_BUDGET};
 use crate::semantic::segment_set::files::{
-    self, hash_file, io_error, sha256_hex, write_atomically, SetLock, SEGMENTS_DIR, STAGING_DIR,
+    self, hash_file, io_error, sha256_hex, write_atomically, SetLock, STAGING_DIR,
 };
-use crate::semantic::segment_set::retry;
+use crate::semantic::segment_set::install::space_or_io;
+use crate::semantic::segment_set::space;
 use crate::semantic::versioning::hex;
 use memmap2::Mmap;
 use serde::{Deserialize, Serialize};
@@ -129,7 +130,9 @@ pub fn install_retrain(
 /// [`ArtifactError::UnexpectedArtifactDigest`] for a manifest that is not the published one;
 /// [`ArtifactError::DeltaDoesNotApply`] for a release of another identity, library version,
 /// key file, quantizer or rotation; [`ArtifactError::PayloadChecksumFailed`] and
-/// [`ArtifactError::ManifestDisagreesWithPayload`] for files that are not the ones it names.
+/// [`ArtifactError::ManifestDisagreesWithPayload`] for files that are not the ones it names;
+/// [`VectorStoreError::Corrupted`] for an installed index whose bytes are not the ones its
+/// generation names; [`ArtifactError::InsufficientSpace`]; [`SemanticSearchError::Cancelled`].
 pub fn install_retrain_within(
     dir: &Path,
     files: &RetrainFiles<'_>,
@@ -266,6 +269,18 @@ pub fn install_retrain_within(
             elapsed_ms: started.elapsed().as_millis() as u64,
         });
     }
+    // The new indexes hold at most the codes of the ones they replace, which stay beside
+    // them until the commit.
+    let needed: u64 = document.segments.iter().map(|s| s.index.size).sum();
+    if let Some(available) = space::available(dir) {
+        if available < needed {
+            return Err(ArtifactError::InsufficientSpace { needed, available }.into());
+        }
+    }
+    check_sources(&set, cancel)?;
+    let catalog = catalogs
+        .checked_catalog(&set)
+        .map_err(|reason| VectorStoreError::OpenFailed { reason })?;
     let assignment_file = File::open(files.assignment)
         .map_err(io_error(format!("reading {}", files.assignment.display())))?;
     // SAFETY: read-only; the release's file is the install's for its duration.
@@ -280,40 +295,35 @@ pub fn install_retrain_within(
     };
 
     let staging = dir.join(STAGING_DIR);
-    fs::create_dir_all(&staging).map_err(io_error(format!("creating {}", staging.display())))?;
+    fs::create_dir_all(&staging).map_err(space_or_io(&staging, 0))?;
     let bases = set.bases().to_vec();
-    let mut written = Vec::new();
+    // Each new index, still in `staging/`, with its SHA-256: hashed before any is placed, so a
+    // cancel leaves nothing.
+    let mut partials = Partials::default();
+    let mut written = Vec::with_capacity(layouts.len());
     let mut kept_total = 0u64;
-    let result = (|| {
-        for (seg, layout) in layouts.iter().enumerate() {
-            cancel.checkpoint()?;
-            let partial = staging.join(format!("retrain-{seg}.ivf.faiss.partial"));
-            written.push(partial.clone());
-            let kept = write_relisted(
-                layout,
-                &centroids,
-                |position, _, _| {
-                    let global = bases[seg] + position;
-                    if !catalog.is_live(global) {
-                        return Ok(None);
-                    }
-                    let Some(ordinal) = catalog.ordinal(global) else {
-                        return Ok(None);
-                    };
-                    Ok(Some((ordinal, list_of(ordinal)?)))
-                },
-                &partial,
-                budget,
-            )?;
-            kept_total += kept;
-        }
-        Ok::<_, SemanticSearchError>(())
-    })();
-    if let Err(error) = result {
-        for path in &written {
-            let _ = retry::remove_file(path);
-        }
-        return Err(error);
+    for (seg, layout) in layouts.iter().enumerate() {
+        let partial = staging.join(format!("retrain-{seg}.ivf.faiss.partial"));
+        partials.0.push(partial.clone());
+        kept_total += write_relisted(
+            layout,
+            &centroids,
+            |position, _, _| {
+                let global = bases[seg] + position;
+                if !catalog.is_live(global) {
+                    return Ok(None);
+                }
+                let Some(ordinal) = catalog.ordinal(global) else {
+                    return Ok(None);
+                };
+                Ok(Some((ordinal, list_of(ordinal)?)))
+            },
+            &partial,
+            budget,
+            cancel,
+        )?;
+        let sha256 = hash_file(&partial, cancel)?;
+        written.push((partial, sha256));
     }
     let dropped = (set.info().slots_live + set.info().slots_dead).saturating_sub(kept_total);
     let base = set.pointer().clone();
@@ -322,12 +332,11 @@ pub fn install_retrain_within(
 
     let mut segments = Vec::with_capacity(document.segments.len());
     let mut new_layouts = Vec::with_capacity(document.segments.len());
-    for (entry, partial) in document.segments.iter().zip(&written) {
-        let sha256 = hash_file(partial, cancel)?;
+    for (entry, (partial, sha256)) in document.segments.iter().zip(&written) {
         let size = fs::metadata(partial)
             .map_err(io_error(format!("inspecting {}", partial.display())))?
             .len();
-        let id = made_id(&sha256);
+        let id = made_id(sha256);
         let target = dir.join(index_file(&id));
         files::rename_into_place(partial, &target)
             .map_err(io_error(format!("placing {}", target.display())))?;
@@ -339,8 +348,7 @@ pub fn install_retrain_within(
                 let crc = u64::from(crc32fast::hash(layout.all_centroid_bytes()));
                 bytes[16..24].copy_from_slice(&crc.to_le_bytes());
                 let to = dir.join(rotation_file(&id));
-                write_atomically(&to, &bytes)
-                    .map_err(io_error(format!("writing {}", to.display())))?;
+                write_atomically(&to, &bytes).map_err(space_or_io(&to, bytes.len()))?;
                 Some(FileRef {
                     file: rotation_file(&id),
                     sha256: sha256_hex(&bytes),
@@ -349,11 +357,12 @@ pub fn install_retrain_within(
             }
             None => None,
         };
+        settle(dir, &id, sha256)?;
         segments.push(KeyedSegment {
             id: id.clone(),
             index: FileRef {
                 file: index_file(&id),
-                sha256,
+                sha256: sha256.clone(),
                 size,
             },
             rotation,
@@ -365,7 +374,6 @@ pub fn install_retrain_within(
     }
     let after = max_over_mean(new_layouts.iter());
     drop(new_layouts);
-    let _ = fs::create_dir_all(dir.join(SEGMENTS_DIR));
     let committed = commit(
         dir,
         KeyedDocument {
@@ -381,6 +389,7 @@ pub fn install_retrain_within(
         manifest.retrain_id,
         committed.segments.len()
     );
+    prepare_catalog(dir, catalogs);
     Ok(RetrainReport {
         retrain_id: manifest.retrain_id,
         already_applied: false,

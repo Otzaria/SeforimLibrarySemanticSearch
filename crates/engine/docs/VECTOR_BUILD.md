@@ -188,7 +188,8 @@ its text. It makes a codec change, a new base and a revived key free of GPU work
   `tokenizer_checksum`, `embedding_dim`, `pooling`, `max_tokens` — and **one**
   `passage_package`. A shard of another package is refused: two packages of a family are
   close, not equal, and a segment must not mix them.
-- `batches` records every add: its first record and count, the digests of what it
+- `batches` records every add, one batch for each run of consecutive shards of the same
+  worker and parity certificate: its first record and count, the digests of what it
   appended, the plan it was checked against (`null` for an import), the worker and its
   parity certificate.
 - `warehouse.json` is the commit point. An add appends both data files, writes a new
@@ -328,7 +329,8 @@ assembly. The plan must have been split against that ledger.
 package), `release.json` (the release manifest of
 [`ARTIFACT_CONTRACT.md`](ARTIFACT_CONTRACT.md), with `requires` =
 `{indexSchemaVersion: 5, lineTextVersion, keyVersion}` and `builtBy`), and this
-version's ledger: `ledger-vN.keys`, `pairs-vN.bin` and `ledger-vN.manifest.json`. The ledger also
+version's ledger: `ledger-vN.keys`, `pairs-vN.bin`, `ledger-vN.manifest.json` and, for a
+windowed set, `occurrences-vN.bin`, without which the ledger does not open. The ledger also
 records the passage package, and a delta from a warehouse of another package is refused.
 
 **Published files.** After compressing (and splitting) the IVF index (below), the manifest that
@@ -440,14 +442,13 @@ The candidate profile in `config/models/meivin-qa491-complete-notes-onnx/` uses
 chunking version 3 and embedding text version 4. It consumes an explicit semantic
 projection alongside unchanged lexical text. Use the matching engine producer and
 rebuilt index; changing the identity of an existing package cannot convert its vectors.
-See [the measured audit and rollout requirements](ISSUE34_AUDIT_HE.md) and
-[portable conformance fixtures](SEMANTIC_RECIPE_FIXTURES.md).
+See [portable conformance fixtures](SEMANTIC_RECIPE_FIXTURES.md).
 
 ONNX builds and CPU shard workers write `token-audit.json` before their completion
 manifest. It counts actual inferred passages, over-budget passages, discarded tokens,
 the configured passage cap and the longest uncapped input. This is an operational
 report, outside the vector identity and package manifest; a backend without uncapped
 counting emits no report. Counting includes role prefixes and special tokens, disables
-padding/truncation, and adds no extra tokenization to search queries. External workers
+padding/truncation, and comes from the tokenization inference makes anyway. External workers
 should run the `audit_plan_tokens` example against their pending plan and tokenizer;
 its default exit status 2 rejects truncation until explicitly accepted.

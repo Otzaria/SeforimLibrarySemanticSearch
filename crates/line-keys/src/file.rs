@@ -215,8 +215,12 @@ impl<'a> BookBlock<'a> {
         self.counts.len()
     }
 
-    /// The indices of `line`'s windows in [`Self::keys`] and [`Self::ordinals`].
+    /// The indices of `line`'s windows in [`Self::keys`] and [`Self::ordinals`]; none for a
+    /// line past the last.
     pub fn windows(&self, line: usize) -> Range<usize> {
+        if line >= self.lines() {
+            return 0..0;
+        }
         let block = line / LINES_PER_MARK * LINES_PER_MARK;
         let start = self.marks[line / LINES_PER_MARK] as usize
             + self.counts[block..line]
@@ -308,14 +312,29 @@ impl KeyFile {
 
     /// Whether the trailer is the SHA-256 of the rest, and every block agrees with its counts.
     pub fn verify(&self) -> Result<(), Error> {
+        self.verify_while(|| true).map(|_| ())
+    }
+
+    /// [`Self::verify`], stopped — `false` — as soon as `go` is.
+    pub(crate) fn verify_while(&self, mut go: impl FnMut() -> bool) -> Result<bool, Error> {
         for i in 0..self.books.len() {
+            if !go() {
+                return Ok(false);
+            }
             self.try_block(i)?.check()?;
         }
         let body = &self.map[..self.map.len() - TRAILER];
-        if Sha256::digest(body)[..] != self.map[body.len()..] {
+        let mut hasher = Sha256::new();
+        for chunk in body.chunks(1 << 20) {
+            if !go() {
+                return Ok(false);
+            }
+            hasher.update(chunk);
+        }
+        if hasher.finalize()[..] != self.map[body.len()..] {
             return Err(bad("its SHA-256 does not match its trailer"));
         }
-        Ok(())
+        Ok(true)
     }
 
     /// The trailer: the SHA-256 of everything before it.
@@ -548,7 +567,8 @@ impl KeyFileWriter {
         let _ = std::fs::remove_file(&self.tmp);
     }
 
-    /// [`Self::finish`], keeping the file only when its SHA-256 is `expected`.
+    /// Writes the table, the footer and the SHA-256, flushes, and renames the file onto its
+    /// path.
     pub fn finish(mut self) -> Result<KeyFileSummary, Error> {
         let table = self.offset;
         let mut books = std::mem::take(&mut self.books);

@@ -90,7 +90,7 @@ and the IVF layout it reads ids from.
 - **Built** in the same server pass that plans the vectors (S1, `build-plan --keys`), so it
   agrees with them by construction, or alone (`build-plan --keys-only`). With
   `--previous-keys` it is published against the last release's file
-  (`line_keys::update::publish`): a book whose block is unchanged keeps its release, so its
+  (`line_keys::delta::publish`): a book whose block is unchanged keeps its release, so its
   block stays before this release's; changed and new books take this release.
 
   | | v44 (Mac M4) | v42 (win-pc, 2 CPUs) |
@@ -214,6 +214,13 @@ and the IVF layout it reads ids from.
   failed is not tried again by the process. GitHub's rate limit reaches the host with when it
   lifts. Every request goes through one client the host may replace: a mirror answers the same
   URLs from somewhere else. No `file://` source is trusted.
+- **What the check repairs.** A download the network cuts off, or whose server answers 408 or 5xx,
+  goes on from where it stopped, and its waits start over whenever it got further. The space check
+  counts the query model and the key directories too. A set whose index is missing or damaged is
+  replaced by its base; a lost or damaged key file or key extras are fetched again on their own,
+  and an open engine's `reload` takes them up. A set this device cannot read (access denied, too
+  many open files) is an I/O error and downloads nothing. A base that still does not open once
+  installed is named in `<set>/base-unopened.json`, and that build does not fetch it again.
 - **The model comes from the catalogue.** The profile's files are downloaded from its
   `baseUrl` and installed before the vectors into `<set>/models/<package checksum>/`: assembled
   under a staging name, its package checksum computed from the files and held to the profile's

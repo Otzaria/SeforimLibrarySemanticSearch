@@ -32,7 +32,8 @@
 //! and the stand-in both enabled the real one wins, since `CANDIDATES` is ordered by
 //! preference.
 
-use crate::errors::EmbeddingError;
+use crate::cancellation::CancellationToken;
+use crate::errors::{EmbeddingError, SemanticSearchError};
 use crate::semantic::embedding::{EmbeddingConfig, EmbeddingDeployment};
 
 /// How a model's per-token hidden states are collapsed into one vector.
@@ -182,11 +183,35 @@ pub trait EmbeddingBackend: Send + Sync {
     /// * at most [`EmbeddingConfig::batch_size`] inputs.
     fn embed_batch_raw(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>, EmbeddingError>;
 
+    /// [`Self::embed_batch_raw`], with each text's [`Self::untruncated_token_count`]: for
+    /// build diagnostics, from the one tokenization the inference needs anyway.
+    #[allow(clippy::type_complexity)]
+    fn embed_batch_counted_raw(
+        &self,
+        texts: &[&str],
+    ) -> Result<(Vec<Vec<f32>>, Vec<Option<usize>>), EmbeddingError> {
+        let counts = texts
+            .iter()
+            .map(|text| self.untruncated_token_count(text))
+            .collect::<Result<_, _>>()?;
+        Ok((self.embed_batch_raw(texts)?, counts))
+    }
+
     /// Like [`Self::embed_batch_raw`] for any number of texts, as fast as the backend can
-    /// make them, padded into one run if it likes: for vectors compared within one call and
-    /// never stored, which may then differ from the unpadded ones by rounding.
-    fn embed_padded_raw(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>, EmbeddingError> {
-        self.embed_batch_raw(texts)
+    /// make them, padded into shared runs if it likes: for vectors compared within one call
+    /// and never stored, which may then differ from the unpadded ones by rounding. Between
+    /// two runs it looks at `cancel` and lets another caller's inference in.
+    fn embed_padded_raw(
+        &self,
+        texts: &[&str],
+        cancel: &CancellationToken,
+    ) -> Result<Vec<Vec<f32>>, SemanticSearchError> {
+        let mut vectors = Vec::with_capacity(texts.len());
+        for text in texts {
+            cancel.checkpoint()?;
+            vectors.extend(self.embed_batch_raw(&[text])?);
+        }
+        Ok(vectors)
     }
 
     /// A per-call cap below the loaded maximum, preserving the tokenizer's special tokens.

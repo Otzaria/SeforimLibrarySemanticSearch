@@ -99,6 +99,7 @@ fn a_merge_in_any_budget_keeps_what_it_is_told_in_the_order_it_is_told() {
             |s, p, l, i| Ok(place(s, p, l, i)),
             &out,
             budget,
+            &CancellationToken::new(),
         )
         .unwrap();
         assert_eq!(count, kept);
@@ -130,6 +131,7 @@ fn indexes_on_two_quantizers_are_not_merged() {
         &[&base, &other],
         |_, p, l, _| Ok(Some((p, l))),
         &dir.join("x"),
+        &CancellationToken::new(),
     )
     .unwrap_err()
     .to_string();
@@ -178,6 +180,7 @@ fn a_relist_in_any_budget_moves_every_kept_code_unchanged_into_its_new_list() {
             |p, l, i| Ok(place(p, l, i)),
             &out,
             budget,
+            &CancellationToken::new(),
         )
         .unwrap();
         assert_eq!(count, kept);
@@ -200,7 +203,15 @@ fn an_index_of_empty_lists_is_relisted_to_one() {
         .flat_map(|v| v.to_le_bytes())
         .collect();
     let out = dir.join("out.ivf.faiss");
-    let count = write_relisted(&empty, &centroids, |p, l, _| Ok(Some((p, l))), &out, 1).unwrap();
+    let count = write_relisted(
+        &empty,
+        &centroids,
+        |p, l, _| Ok(Some((p, l))),
+        &out,
+        1,
+        &CancellationToken::new(),
+    )
+    .unwrap();
     assert_eq!(count, 0);
     let relisted = IvfLayout::open(&out).unwrap();
     assert_eq!(
@@ -218,16 +229,17 @@ fn a_relist_refuses_residual_codes_other_centroids_and_lists_past_the_last() {
     let centroids = vec![0u8; DIM * NLIST * 4];
     let out = dir.join("out.ivf.faiss");
     let zero = |p: u32, _: usize, _: i64| Ok(Some((p, 0)));
+    let cancel = CancellationToken::new();
 
     let old = index(&dir, "residual.ivf.faiss", &residual, 10, 2);
-    let error = write_relisted(&old, &centroids, zero, &out, 64).unwrap_err();
+    let error = write_relisted(&old, &centroids, zero, &out, 64, &cancel).unwrap_err();
     assert!(error.to_string().contains("non-residually"), "{error}");
 
-    let error = write_relisted(&base, &centroids[4..], zero, &out, 64).unwrap_err();
+    let error = write_relisted(&base, &centroids[4..], zero, &out, 64, &cancel).unwrap_err();
     assert!(error.to_string().contains("bytes of centroids"), "{error}");
 
     let past = |p: u32, _: usize, _: i64| Ok(Some((p, NLIST)));
-    let error = write_relisted(&base, &centroids, past, &out, 64).unwrap_err();
+    let error = write_relisted(&base, &centroids, past, &out, 64, &cancel).unwrap_err();
     assert!(error.to_string().contains("past the last"), "{error}");
 }
 
@@ -239,7 +251,60 @@ fn faiss_s_empty_id_is_refused() {
     spec.lists[0] = vec![(vec![1; DIM], 7), (vec![2; DIM], -1)];
     spec.sparse = false;
     let layout = IvfLayout::open(&spec.write(&dir, "empty-id.ivf.faiss")).unwrap();
-    let error =
-        write_merged(&[&layout], |_, p, l, _| Ok(Some((p, l))), &dir.join("x")).unwrap_err();
+    let error = write_merged(
+        &[&layout],
+        |_, p, l, _| Ok(Some((p, l))),
+        &dir.join("x"),
+        &CancellationToken::new(),
+    )
+    .unwrap_err();
     assert!(error.to_string().contains("empty id"), "{error}");
+}
+
+/// A cancel is seen while the codes are read, in either pass, not only once all is written.
+#[test]
+fn a_cancelled_merge_stops_where_it_is() {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    let dir = TempDir::new("ivf_merge_cancel");
+    let quantizer = Spec::random(&mut Random(1), DIM, &[0; NLIST]);
+    let base = index(&dir, "base.ivf.faiss", &quantizer, 400, 2);
+    // The first code of a pass over the ids, then of the pass over the codes.
+    for at in [1u32, 401] {
+        let cancel = CancellationToken::new();
+        let asked = AtomicU32::new(0);
+        let error = write_merged(
+            &[&base],
+            |_, p, l, _| {
+                if asked.fetch_add(1, Ordering::Relaxed) + 1 == at {
+                    cancel.cancel();
+                }
+                Ok(Some((p, l)))
+            },
+            &dir.join("cancelled"),
+            &cancel,
+        )
+        .unwrap_err();
+        assert!(matches!(error, VectorStoreError::Cancelled), "{error}");
+        // The list being read is finished, and no other begun.
+        assert!(asked.load(Ordering::Relaxed) < at + 399, "{at}");
+    }
+}
+
+#[test]
+fn a_full_disk_is_its_own_error() {
+    let dir = TempDir::new("ivf_merge_full");
+    let quantizer = Spec::random(&mut Random(1), DIM, &[0; NLIST]);
+    let base = index(&dir, "base.ivf.faiss", &quantizer, 40, 2);
+    DISK_FULL.with(|full| full.set(true));
+    let error = write_merged(
+        &[&base],
+        |_, p, l, _| Ok(Some((p, l))),
+        &dir.join("full"),
+        &CancellationToken::new(),
+    )
+    .unwrap_err();
+    assert!(
+        matches!(error, VectorStoreError::StorageFull { needed, .. } if needed > 0),
+        "{error}"
+    );
 }

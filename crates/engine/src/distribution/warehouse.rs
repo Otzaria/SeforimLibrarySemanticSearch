@@ -23,11 +23,13 @@
 //! **Checked before reuse.** [`Warehouse::verify`] re-hashes the batches and checks the index;
 //! assembly, the gates and an append run it themselves, and every lookup confirms its key.
 
-use crate::distribution::files::{hex, io_error, malformed, partial_path, read_json, write_json};
+use crate::distribution::files::{
+    hex, io_error, malformed, partial_path, read_json, sha256_while, write_json,
+};
 use crate::distribution::plan::HeldVectors;
 use crate::distribution::shard::{
-    verify_shards, CheckedShard, ParityCertificate, ShardPolicy, WorkerInfo, KEYS_FILE,
-    VECTORS_FILE,
+    verify_shards, CheckedShard, ParityCertificate, ShardManifest, ShardPolicy, WorkerInfo,
+    KEYS_FILE, VECTORS_FILE,
 };
 use crate::errors::PackError;
 use crate::semantic::versioning::{ModelIdentity, ModelPackage};
@@ -99,7 +101,8 @@ impl WarehouseIdentity {
     }
 }
 
-/// One batch a warehouse took in.
+/// What one worker gave in one [`Warehouse::add_shards`]: consecutive shards of the same
+/// worker and parity certificate.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Batch {
     /// The first record it added.
@@ -125,6 +128,17 @@ pub struct WarehouseManifest {
     pub identity: WarehouseIdentity,
     pub records: u64,
     pub batches: Vec<Batch>,
+}
+
+/// What a run of consecutive shards of one worker added.
+struct Appended<'s> {
+    /// The run's first manifest: its worker, certificate and plan are every one's.
+    of: &'s ShardManifest,
+    shards: u64,
+    first: u64,
+    records: u64,
+    vectors_sha256: String,
+    keys_sha256: String,
 }
 
 /// What [`Warehouse::add_shards`] did.
@@ -637,8 +651,8 @@ impl Warehouse {
         self.keys = None;
         self.verified = OnceLock::new();
         let result = self.append(&shards, width);
-        let (entries, vectors_sha256, keys_sha256, records) = match result {
-            Ok(appended) => appended,
+        let (entries, appended, records) = match result {
+            Ok(result) => result,
             Err(error) => {
                 self.truncate(first)?;
                 self.map_data()?;
@@ -661,19 +675,20 @@ impl Warehouse {
         self.index = None;
         commit_index(&partial, &self.dir.join(INDEX))?;
 
-        let reference = &shards[0].manifest;
         self.manifest.records = total;
-        self.manifest.batches.push(Batch {
-            first,
-            records: added,
-            vectors_sha256,
-            keys_sha256,
-            plan_sha256: plan_dir.map(|_| reference.plan_sha256.clone()),
-            shards: shards.len() as u64,
-            worker: reference.worker.clone(),
-            parity: reference.parity.clone(),
-            added_at,
-        });
+        for part in appended {
+            self.manifest.batches.push(Batch {
+                first: part.first,
+                records: part.records,
+                vectors_sha256: part.vectors_sha256,
+                keys_sha256: part.keys_sha256,
+                plan_sha256: plan_dir.map(|_| part.of.plan_sha256.clone()),
+                shards: part.shards,
+                worker: part.of.worker.clone(),
+                parity: part.of.parity.clone(),
+                added_at: added_at.clone(),
+            });
+        }
         write_json(&self.dir.join(MANIFEST_FILE), &self.manifest)?;
         self.map()?;
         Ok(AddReport {
@@ -685,14 +700,14 @@ impl Warehouse {
         })
     }
 
-    /// Append the shards' new records; return their sorted index entries, the digests of
-    /// what was appended, and the records the shards held.
+    /// Append the shards' new records; return their sorted index entries, what each run of
+    /// one worker's shards added, and the records the shards held.
     #[allow(clippy::type_complexity)]
-    fn append(
+    fn append<'s>(
         &self,
-        shards: &[CheckedShard],
+        shards: &'s [CheckedShard],
         width: usize,
-    ) -> Result<(Vec<[u8; ENTRY]>, String, String, u64), PackError> {
+    ) -> Result<(Vec<[u8; ENTRY]>, Vec<Appended<'s>>, u64), PackError> {
         let open = |name: &str| -> Result<BufWriter<File>, PackError> {
             let path = self.dir.join(name);
             Ok(BufWriter::with_capacity(
@@ -704,42 +719,57 @@ impl Warehouse {
             ))
         };
         let (mut vectors_out, mut keys_out) = (open(VECTORS)?, open(KEYS)?);
-        let (mut vectors_hash, mut keys_hash) = (Sha256::new(), Sha256::new());
+        let mut appended = Vec::new();
         let mut entries: Vec<[u8; ENTRY]> = Vec::new();
         let mut next = self.manifest.records;
         let mut records = 0u64;
         let (mut vector, mut key) = (vec![0u8; width], [0u8; 32]);
-        for shard in shards {
-            let reader = |name: &str| -> Result<BufReader<File>, PackError> {
-                let path = shard.dir.join(name);
-                Ok(BufReader::with_capacity(
-                    4 << 20,
-                    File::open(&path).map_err(io_error(format!("reading {}", path.display())))?,
-                ))
-            };
-            let (mut vectors_in, mut keys_in) = (reader(VECTORS_FILE)?, reader(KEYS_FILE)?);
-            for _ in 0..shard.manifest.records {
-                vectors_in
-                    .read_exact(&mut vector)
-                    .and_then(|()| keys_in.read_exact(&mut key))
-                    .map_err(io_error(format!("reading {}", shard.dir.display())))?;
-                records += 1;
-                if self.indexed(&key).is_some() {
-                    continue;
+        for run in shards.chunk_by(|a, b| {
+            (&a.manifest.worker, &a.manifest.parity) == (&b.manifest.worker, &b.manifest.parity)
+        }) {
+            let first = next;
+            let (mut vectors_hash, mut keys_hash) = (Sha256::new(), Sha256::new());
+            for shard in run {
+                let reader = |name: &str| -> Result<BufReader<File>, PackError> {
+                    let path = shard.dir.join(name);
+                    Ok(BufReader::with_capacity(
+                        4 << 20,
+                        File::open(&path)
+                            .map_err(io_error(format!("reading {}", path.display())))?,
+                    ))
+                };
+                let (mut vectors_in, mut keys_in) = (reader(VECTORS_FILE)?, reader(KEYS_FILE)?);
+                for _ in 0..shard.manifest.records {
+                    vectors_in
+                        .read_exact(&mut vector)
+                        .and_then(|()| keys_in.read_exact(&mut key))
+                        .map_err(io_error(format!("reading {}", shard.dir.display())))?;
+                    records += 1;
+                    if self.indexed(&key).is_some() {
+                        continue;
+                    }
+                    let context = || format!("appending to {}", self.dir.display());
+                    vectors_out
+                        .write_all(&vector)
+                        .map_err(io_error(context()))?;
+                    keys_out.write_all(&key).map_err(io_error(context()))?;
+                    vectors_hash.update(&vector);
+                    keys_hash.update(key);
+                    let mut entry = [0u8; ENTRY];
+                    entry[..32].copy_from_slice(&key);
+                    entry[32..].copy_from_slice(&next.to_le_bytes());
+                    entries.push(entry);
+                    next += 1;
                 }
-                let context = || format!("appending to {}", self.dir.display());
-                vectors_out
-                    .write_all(&vector)
-                    .map_err(io_error(context()))?;
-                keys_out.write_all(&key).map_err(io_error(context()))?;
-                vectors_hash.update(&vector);
-                keys_hash.update(key);
-                let mut entry = [0u8; ENTRY];
-                entry[..32].copy_from_slice(&key);
-                entry[32..].copy_from_slice(&next.to_le_bytes());
-                entries.push(entry);
-                next += 1;
             }
+            appended.push(Appended {
+                of: &run[0].manifest,
+                shards: run.len() as u64,
+                first,
+                records: next - first,
+                vectors_sha256: hex(&vectors_hash.finalize()),
+                keys_sha256: hex(&keys_hash.finalize()),
+            });
         }
         for mut out in [vectors_out, keys_out] {
             out.flush()
@@ -756,12 +786,7 @@ impl Warehouse {
                 hex(&pair[0][..32])
             )));
         }
-        Ok((
-            entries,
-            hex(&vectors_hash.finalize()),
-            hex(&keys_hash.finalize()),
-            records,
-        ))
+        Ok((entries, appended, records))
     }
 
     /// Cut both data files back to `records`, undoing an append that failed.
@@ -802,16 +827,9 @@ fn hash_range(path: &Path, offset: u64, len: u64) -> Result<String, PackError> {
     let mut file = File::open(path).map_err(io_error(context()))?;
     file.seek(SeekFrom::Start(offset))
         .map_err(io_error(context()))?;
-    let mut reader = file.take(len);
-    let (mut buffer, mut hasher, mut read) = (vec![0u8; 1 << 20], Sha256::new(), 0u64);
-    loop {
-        let n = reader.read(&mut buffer).map_err(io_error(context()))?;
-        if n == 0 {
-            break;
-        }
-        hasher.update(&buffer[..n]);
-        read += n as u64;
-    }
+    let (sha256, read) = sha256_while(file.take(len), || true)
+        .map_err(io_error(context()))?
+        .expect("never stopped");
     if read != len {
         return Err(malformed(format!(
             "{} ends {} bytes short of the warehouse's count",
@@ -819,7 +837,7 @@ fn hash_range(path: &Path, offset: u64, len: u64) -> Result<String, PackError> {
             len - read
         )));
     }
-    Ok(hex(&hasher.finalize()))
+    Ok(hex(&sha256))
 }
 
 /// `warehouse.json`, of this format, its batches tiling `0..records` in order.

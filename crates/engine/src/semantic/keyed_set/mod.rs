@@ -44,8 +44,8 @@ use crate::semantic::ivf::{prefetch, IvfVectors};
 use crate::semantic::oxv::occurrence::ALIAS_WINDOW;
 use crate::semantic::resolve::{BookSet, VectorHit};
 use crate::semantic::segment_set::files::{
-    self, corrupted, generation_path, read_pointer, Pointer, SetLock, CURRENT, PREVIOUS,
-    SEGMENTS_DIR, SET_FILE,
+    self, corrupted, generation_path, read_pointer, Pointer, PointerFault, SetLock, CURRENT,
+    PREVIOUS, SEGMENTS_DIR, SET_FILE,
 };
 use crate::semantic::segment_set::{
     collect_garbage_of, recover_with, CompactionPolicy, OpenedGeneration, SegmentInfo, SetInfo,
@@ -79,9 +79,29 @@ pub const DIRECTORY_FILE: &str = "keys.okd";
 pub struct Admitted {
     positions: Vec<u32>,
     roles: Vec<u8>,
-    /// Per segment, the runs of its admitted codes and each run's first index into
-    /// `positions`: derived once, by the set the catalog describes.
-    runs: OnceLock<Vec<Vec<(Run, u32)>>>,
+    /// What of each segment is admitted: derived once, by the set the catalog describes.
+    reached: OnceLock<Vec<Reached>>,
+}
+
+/// The codes of one segment a filter admits.
+#[derive(Debug, Default)]
+struct Reached {
+    /// Their runs, in list order, and each run's first index into [`Admitted::positions`].
+    runs: Vec<(Run, u32)>,
+    /// The lists that hold any, ascending, and each one's first run.
+    lists: Vec<(u32, u32)>,
+    count: usize,
+}
+
+impl Reached {
+    /// The runs in the `at`th of its lists.
+    fn runs_of(&self, at: usize) -> &[(Run, u32)] {
+        let end = self
+            .lists
+            .get(at + 1)
+            .map_or(self.runs.len(), |&(_, first)| first as usize);
+        &self.runs[self.lists[at].1 as usize..end]
+    }
 }
 
 impl Admitted {
@@ -93,7 +113,7 @@ impl Admitted {
         Self {
             positions,
             roles,
-            runs: OnceLock::new(),
+            reached: OnceLock::new(),
         }
     }
 
@@ -108,7 +128,7 @@ impl Admitted {
         Self {
             positions,
             roles,
-            runs: OnceLock::new(),
+            reached: OnceLock::new(),
         }
     }
 
@@ -134,6 +154,8 @@ pub trait KeyCatalog: Send + Sync {
     fn admit(&self, books: &BookSet) -> Arc<Admitted>;
     /// Whether some line uses the code at `position`, and it is its key's newest code.
     fn is_live(&self, position: u32) -> bool;
+    /// How many of the generation's codes are not live ([`Self::is_live`]).
+    fn dead(&self) -> u64;
     /// The first window, in the key file's order, that uses the code at `position`; `None`
     /// for a dead one. Orders a compaction's and a retrain's codes.
     fn ordinal(&self, position: u32) -> Option<u32>;
@@ -147,7 +169,16 @@ pub trait KeyCatalog: Send + Sync {
 
 /// Where a set finds the catalog of a generation it opens.
 pub trait KeyCatalogSource: Send + Sync {
+    /// The catalog of `set`'s generation: the same `Arc` for as long as what it is made from
+    /// is the same, so a reload tells by it that a generation's catalog was replaced.
     fn catalog(&self, set: &KeyedSet) -> Result<Arc<dyn KeyCatalog>, String>;
+
+    /// [`Self::catalog`], every byte it answers from checked first: a compaction or a retrain
+    /// drops for good the codes it says no line uses. A source that keeps its catalogs in
+    /// files overrides it.
+    fn checked_catalog(&self, set: &KeyedSet) -> Result<Arc<dyn KeyCatalog>, String> {
+        self.catalog(set)
+    }
 }
 
 /// A file of a segment, as a generation names it.
@@ -252,26 +283,58 @@ pub(crate) fn rotation_file(id: &str) -> String {
     format!("{SEGMENTS_DIR}/{id}.ivf.rot")
 }
 
+/// The error for a file a set names that could not be used: damage when it is missing,
+/// otherwise the disk's own.
+fn unreadable(context: String, source: std::io::Error) -> SemanticSearchError {
+    if source.kind() == std::io::ErrorKind::NotFound {
+        corrupted(format!("{context}: {source}")).into()
+    } else {
+        ArtifactError::Io { context, source }.into()
+    }
+}
+
+/// The error for a pointer of the set at `dir` that was not read.
+fn no_pointer(dir: &Path, fault: PointerFault) -> SemanticSearchError {
+    match fault.io {
+        Some(kind) => unreadable(
+            dir.display().to_string(),
+            std::io::Error::new(kind, fault.reason),
+        ),
+        None => corrupted(format!("{}: {fault}", dir.display())).into(),
+    }
+}
+
+/// The error for an index a generation names that did not open: bytes that are not an index
+/// this build reads are damage, since the install read them.
+fn not_opened(error: VectorStoreError) -> SemanticSearchError {
+    match error {
+        VectorStoreError::OpenFailed { reason } => corrupted(reason).into(),
+        VectorStoreError::Unreadable { context, source } => unreadable(context, source),
+        other => other.into(),
+    }
+}
+
 /// The document `pointer` names, checked against its digest and itself.
-pub(crate) fn read_document(dir: &Path, pointer: &Pointer) -> Result<KeyedDocument, String> {
+pub(crate) fn read_document(
+    dir: &Path,
+    pointer: &Pointer,
+) -> Result<KeyedDocument, SemanticSearchError> {
     let path = dir.join(&pointer.set);
-    let bytes = std::fs::read(&path).map_err(|error| format!("{}: {error}", path.display()))?;
+    let bytes = std::fs::read(&path)
+        .map_err(|error| unreadable(format!("reading {}", path.display()), error))?;
+    let damaged = |reason: String| corrupted(format!("{}: {reason}", path.display()));
     if files::sha256_hex(&bytes) != pointer.set_sha256 {
-        return Err(format!(
-            "{} is not the document its pointer names",
-            path.display()
-        ));
+        return Err(damaged("not the document its pointer names".to_string()).into());
     }
     let document: KeyedDocument =
-        serde_json::from_slice(&bytes).map_err(|error| format!("{}: {error}", path.display()))?;
-    document
-        .check(pointer.generation)
-        .map_err(|reason| format!("{}: {reason}", path.display()))?;
+        serde_json::from_slice(&bytes).map_err(|error| damaged(error.to_string()))?;
+    document.check(pointer.generation).map_err(damaged)?;
     Ok(document)
 }
 
 pub(crate) fn segment_ids(dir: &Path, pointer: &Pointer) -> Result<Vec<String>, String> {
-    Ok(read_document(dir, pointer)?
+    Ok(read_document(dir, pointer)
+        .map_err(|error| error.to_string())?
         .segments
         .into_iter()
         .map(|segment| segment.id)
@@ -342,8 +405,18 @@ fn info_of(document: &KeyedDocument, dead: u64, recovered_from_previous: bool) -
 }
 
 /// What is installed at `dir`, without opening an index: `None` when nothing is.
+/// No code counts as dead: [`info_counting`] is told which are.
 pub fn info(dir: &Path) -> Result<Option<SetInfo>, SemanticSearchError> {
-    across_flips(dir, || info_once(dir))
+    info_counting(dir, &|_, _| None)
+}
+
+/// [`info`], `dead` giving how many of a generation's codes no line uses, from its directory
+/// and how many it holds; `None` counts none.
+pub fn info_counting(
+    dir: &Path,
+    dead: &dyn Fn(&Path, u64) -> Option<u64>,
+) -> Result<Option<SetInfo>, SemanticSearchError> {
+    across_flips(dir, || info_once(dir, dead))
 }
 
 /// Flips by another process an open or [`info`] may meet before it gives up.
@@ -385,32 +458,45 @@ fn between_reads() {
     }
 }
 
-fn info_once(dir: &Path) -> Result<Option<SetInfo>, SemanticSearchError> {
+fn info_once(
+    dir: &Path,
+    dead: &dyn Fn(&Path, u64) -> Option<u64>,
+) -> Result<Option<SetInfo>, SemanticSearchError> {
     let current = read_pointer(dir, CURRENT);
     let previous = read_pointer(dir, PREVIOUS);
     between_reads();
     let read = |pointer: &Pointer| {
         read_document(dir, pointer).and_then(|document| match condemnation(dir, &document) {
-            Some(reason) => Err(reason),
+            Some(reason) => Err(corrupted(reason).into()),
             None => Ok(document),
         })
+    };
+    let info_of = |document: &KeyedDocument, recovered: bool| {
+        let vectors: u64 = document
+            .segments
+            .iter()
+            .map(|segment| segment.vectors)
+            .sum();
+        let dead = dead(&generation_path(dir, document.generation), vectors);
+        info_of(document, dead.unwrap_or(0), recovered)
     };
     match (current, previous) {
         (Ok(None), Ok(None)) => Ok(None),
         (current, previous) => {
             let first = match current {
                 Ok(Some(pointer)) => match read(&pointer) {
-                    Ok(document) => return Ok(Some(info_of(&document, 0, false))),
-                    Err(reason) => reason,
+                    Ok(document) => return Ok(Some(info_of(&document, false))),
+                    Err(error) => error,
                 },
-                Ok(None) => "there is no CURRENT".to_string(),
-                Err(reason) => reason,
+                Ok(None) => corrupted(format!("{}: there is no CURRENT", dir.display())).into(),
+                Err(fault) => no_pointer(dir, fault),
             };
             match previous {
-                Ok(Some(pointer)) => read(&pointer)
-                    .map(|document| Some(info_of(&document, 0, true)))
-                    .map_err(|_| corrupted(format!("{}: {first}", dir.display())).into()),
-                _ => Err(corrupted(format!("{}: {first}", dir.display())).into()),
+                Ok(Some(pointer)) if first.is_damage() => match read(&pointer) {
+                    Ok(document) => Ok(Some(info_of(&document, true))),
+                    Err(_) => Err(first),
+                },
+                _ => Err(first),
             }
         }
     }
@@ -488,16 +574,19 @@ impl OpenSegment {
         }
     }
 
-    /// The best `k` codes for `query` (in the index's space) among the [`NPROBE`] nearest
-    /// lists: `(key, score)`, best first.
-    fn search(&self, query: &[f32], k: usize) -> Result<Vec<(u64, f32)>, VectorStoreError> {
-        let lists = self.prefetch_probed(query)?;
+    /// The best `k` codes for `query` (in the index's space) in `lists`, as [`Self::coarse`]
+    /// gives them: `(key, score)`, best first.
+    fn search(
+        &self,
+        query: &[f32],
+        k: usize,
+        lists: &[(u32, f32)],
+    ) -> Result<Vec<(u64, f32)>, VectorStoreError> {
         #[cfg(feature = "faiss-ivf")]
         {
-            let _ = lists;
             Ok(self
                 .faiss
-                .search(query, k, NPROBE, None)?
+                .search_lists(query, k, lists)?
                 .into_iter()
                 .map(|(id, score)| (id as u64, score))
                 .collect())
@@ -508,7 +597,7 @@ impl OpenSegment {
             let scorer = layout.scorer(query)?;
             let mut found = Vec::new();
             let mut scores = Vec::new();
-            for &(list, _) in &lists {
+            for &(list, _) in lists {
                 let list = list as usize;
                 scores.clear();
                 scorer.score_run(list, 0, layout.list_len(list), &mut scores);
@@ -530,16 +619,17 @@ impl OpenSegment {
         }
     }
 
-    fn prefetch_probed(&self, query: &[f32]) -> Result<Vec<(u32, f32)>, VectorStoreError> {
-        self.prefetch_centroids();
-        let lists = self.coarse(query, NPROBE)?;
+    fn prefetch_lists(&self, lists: &[(u32, f32)]) {
+        // A residual code is scored with its list's centroid.
+        if self.layout().by_residual() {
+            self.prefetch_centroids();
+        }
         let cold = lists
             .iter()
             .map(|&(list, _)| list as usize)
             .filter(|&list| !self.prefetched[list + 1].swap(true, Ordering::Relaxed));
         let layout = self.layout();
         layout.willneed(prefetch::lists(layout, cold, true));
-        Ok(lists)
     }
 
     fn prefetch_centroids(&self) {
@@ -589,6 +679,21 @@ fn better(a: &Found, b: &Found) -> std::cmp::Ordering {
         .then(a.key.cmp(&b.key))
         .then(a.seg.cmp(&b.seg))
         .then(a.position.cmp(&b.position))
+}
+
+/// What one index was asked for, and gave: `(key, score)`, best first.
+struct Fetched {
+    asked: usize,
+    hits: Vec<(u64, f32)>,
+}
+
+/// What of the fetched codes is live and can be among the best.
+struct Ranked {
+    found: Vec<Found>,
+    /// Each index's live codes, as far as the ranking went.
+    live: Vec<usize>,
+    /// The last of the best `k`'s score, once there are `k`.
+    worst: Option<f32>,
 }
 
 /// A score with a total order, for a heap.
@@ -654,8 +759,14 @@ impl Penalties {
 }
 
 impl KeyedSet {
-    /// Open the generation `CURRENT` names — or `PREVIOUS`'s when it does not open — after
+    /// Open the generation `CURRENT` names — or `PREVIOUS`'s when it is damaged — after
     /// cleaning up what a crash left, when the lock is free.
+    ///
+    /// # Errors
+    ///
+    /// [`VectorStoreError::Corrupted`] for damage
+    /// ([`is_damage`](SemanticSearchError::is_damage)); [`ArtifactError::Io`] for a file the
+    /// system would not give; [`ArtifactError::MetadataUnusable`] when nothing is installed.
     pub fn open(dir: &Path) -> Result<Self, SemanticSearchError> {
         if let Ok(Some(_lock)) = SetLock::try_take(dir) {
             if let Err(error) = recover(dir) {
@@ -699,10 +810,11 @@ impl KeyedSet {
                 ))
                 .into()
             }
-            Err(reason) => corrupted(format!("{}: {reason}", dir.display())).into(),
+            Err(fault) => no_pointer(dir, fault),
         };
         match previous {
-            Ok(Some(pointer)) => match Self::open_generation(dir, &pointer) {
+            // A file held or refused now is there the next time: only damage falls back.
+            Ok(Some(pointer)) if first.is_damage() => match Self::open_generation(dir, &pointer) {
                 Ok(mut set) => {
                     log::warn!(
                         "{}: CURRENT does not open ({first}); serving PREVIOUS",
@@ -718,8 +830,7 @@ impl KeyedSet {
     }
 
     fn open_generation(dir: &Path, pointer: &Pointer) -> Result<Self, SemanticSearchError> {
-        let document = read_document(dir, pointer)
-            .map_err(|reason| corrupted(format!("{}: {reason}", dir.display())))?;
+        let document = read_document(dir, pointer)?;
         if let Some(reason) = condemnation(dir, &document) {
             return Err(corrupted(reason).into());
         }
@@ -736,12 +847,12 @@ impl KeyedSet {
                 .into()
             };
             let size = std::fs::metadata(&path)
-                .map_err(|error| corrupted(format!("{}: {error}", path.display())))?
+                .map_err(|error| unreadable(format!("reading {}", path.display()), error))?
                 .len();
             if size != entry.index.size {
                 return Err(disagree(format!("{size} bytes, not {}", entry.index.size)));
             }
-            let vectors = IvfVectors::open(&path)?;
+            let vectors = IvfVectors::open(&path).map_err(not_opened)?;
             let layout = vectors.layout();
             if layout.ntotal() != entry.vectors {
                 return Err(disagree(format!(
@@ -764,6 +875,9 @@ impl KeyedSet {
                 if !layout.same_quantizer(first.layout()) {
                     return Err(disagree("it is not on the base's quantizer".to_string()));
                 }
+                if vectors.rotation_crc32() != first.vectors.rotation_crc32() {
+                    return Err(disagree("its rotation is not the base's".to_string()));
+                }
             }
             let mut starts = Vec::with_capacity(layout.nlist() + 1);
             let mut at = 0u32;
@@ -783,7 +897,19 @@ impl KeyedSet {
                 .map(|_| AtomicBool::new(false))
                 .collect();
             #[cfg(feature = "faiss-ivf")]
-            let faiss = crate::semantic::ivf::faiss::FaissIvf::open(&path)?;
+            let faiss = crate::semantic::ivf::faiss::FaissIvf::open(&path).map_err(|error| {
+                match error {
+                    // Its bytes were just read as an index above: the system refused FAISS
+                    // the file, its mapping or memory.
+                    VectorStoreError::OpenFailed { reason } => {
+                        SemanticSearchError::from(ArtifactError::Io {
+                            context: "opening an index with FAISS".to_string(),
+                            source: std::io::Error::other(reason),
+                        })
+                    }
+                    other => not_opened(other),
+                }
+            })?;
             segments.push(OpenSegment {
                 id: entry.id.clone(),
                 vectors,
@@ -808,10 +934,11 @@ impl KeyedSet {
 
     /// Ties the set to `catalog`, which describes this generation's codes; searches need one.
     pub fn attach(&mut self, catalog: Arc<dyn KeyCatalog>) {
-        let dead = (0..self.positions())
-            .filter(|&position| !catalog.is_live(position))
-            .count() as u64;
-        self.info = info_of(&self.document, dead, self.info.recovered_from_previous);
+        self.info = info_of(
+            &self.document,
+            catalog.dead(),
+            self.info.recovered_from_previous,
+        );
         self.catalog = Some(catalog);
     }
 
@@ -932,8 +1059,9 @@ impl KeyedSet {
     /// its best line's role; a key no line holds is passed over.
     ///
     /// Unfiltered, each index's [`NPROBE`] nearest lists are searched for
-    /// `max(4k, k + 64)` candidates. Filtered, each index scores the codes the books use
-    /// ([`KeyCatalog::admit`]) — all of them up to [`EXACT_FILTER_MAX`], and past that those
+    /// `max(4k, k + 64)` candidates, and for more while dead or superseded codes take the
+    /// place of live ones that could still enter. Filtered, each index scores the codes the
+    /// books use ([`KeyCatalog::admit`]) — all of them up to [`EXACT_FILTER_MAX`], and past that those
     /// in the [`NPROBE`] lists nearest the query among the lists that hold any.
     pub fn search(
         &self,
@@ -959,7 +1087,7 @@ impl KeyedSet {
             None => self.search_all(query, top_k, catalog.as_ref(), penalties, cancel)?,
             Some(books) => {
                 let admitted = catalog.admit(books);
-                self.search_admitted(query, &admitted, penalties, cancel)?
+                self.search_admitted(query, &admitted, penalties, EXACT_FILTER_MAX, cancel)?
             }
         };
         Ok(best(found, top_k)
@@ -986,14 +1114,66 @@ impl KeyedSet {
         cancel: &CancellationToken,
     ) -> Result<Vec<Found>, VectorStoreError> {
         let candidates = (4 * k).max(k + 64);
-        // Every segment's candidates, a key a later delta shipped again served by its
-        // newest code.
+        // One quantizer and one rotation serve every index, so the query is carried to their
+        // space, and the lists ranked for it, once.
+        let first = &self.segments[0];
+        let index_query = first.vectors.index_query(query);
+        first.prefetch_centroids();
+        let lists = first.coarse(&index_query, NPROBE)?;
+        let mut fetched = Vec::with_capacity(self.segments.len());
+        for segment in &self.segments {
+            cancel.check_scan_cancelled()?;
+            segment.prefetch_lists(&lists);
+            fetched.push(Fetched {
+                asked: candidates,
+                hits: segment.search(&index_query, candidates, &lists)?,
+            });
+        }
+        loop {
+            let ranked = self.rank(&fetched, k, catalog, penalties);
+            let mut complete = true;
+            for (seg, segment) in self.segments.iter().enumerate() {
+                let held = &fetched[seg];
+                let codes = segment.layout().ntotal() as usize;
+                let Some(&(_, last)) = held.hits.last() else {
+                    continue;
+                };
+                // Complete: as many live codes as were asked for, or no code left, or none
+                // left that could still enter.
+                if ranked.live[seg] >= candidates
+                    || held.hits.len() < held.asked
+                    || held.asked >= codes
+                    || ranked.worst.is_some_and(|worst| worst > last)
+                {
+                    continue;
+                }
+                cancel.check_scan_cancelled()?;
+                let asked = (2 * held.asked).min(codes);
+                fetched[seg] = Fetched {
+                    asked,
+                    hits: segment.search(&index_query, asked, &lists)?,
+                };
+                complete = false;
+            }
+            if complete {
+                return Ok(ranked.found);
+            }
+        }
+    }
+
+    /// The live codes among each index's `fetched` that can be among the best `k`: a key a
+    /// later delta shipped again served by its newest code.
+    fn rank(
+        &self,
+        fetched: &[Fetched],
+        k: usize,
+        catalog: &dyn KeyCatalog,
+        penalties: Penalties,
+    ) -> Ranked {
         let mut pool: Vec<(f32, u64, u16)> = Vec::new();
         let mut newest: std::collections::HashMap<u64, u16> = std::collections::HashMap::new();
-        for (seg, segment) in self.segments.iter().enumerate().rev() {
-            cancel.check_scan_cancelled()?;
-            let index_query = segment.vectors.index_query(query);
-            for (key, raw) in segment.search(&index_query, candidates)? {
+        for (seg, held) in fetched.iter().enumerate().rev() {
+            for &(key, raw) in &held.hits {
                 newest.entry(key).or_insert(seg as u16);
                 pool.push((raw, key, seg as u16));
             }
@@ -1004,6 +1184,7 @@ impl KeyedSet {
         let mut kept: std::collections::BinaryHeap<std::cmp::Reverse<OrderedScore>> =
             std::collections::BinaryHeap::new();
         let mut found = Vec::new();
+        let mut live = vec![0usize; fetched.len()];
         for (raw, key, seg) in pool {
             if kept.len() == k && kept.peek().is_some_and(|worst| worst.0 .0 > raw) {
                 break;
@@ -1015,6 +1196,7 @@ impl KeyedSet {
             let Some(window) = catalog.role(key) else {
                 continue;
             };
+            live[seg as usize] += 1;
             let score = raw - penalties.of(window);
             kept.push(std::cmp::Reverse(OrderedScore(score)));
             if kept.len() > k {
@@ -1030,13 +1212,20 @@ impl KeyedSet {
                 position: u32::MAX,
             });
         }
-        Ok(found)
+        Ranked {
+            worst: kept
+                .peek()
+                .filter(|_| kept.len() == k)
+                .map(|worst| worst.0 .0),
+            found,
+            live,
+        }
     }
 
-    /// Each segment's runs of `admitted`, with each run's first index into its positions.
-    fn runs<'a>(&self, admitted: &'a Admitted) -> &'a [Vec<(Run, u32)>] {
-        admitted.runs.get_or_init(|| {
-            let mut out = vec![Vec::new(); self.segments.len()];
+    /// What of each segment `admitted` admits.
+    fn reached<'a>(&self, admitted: &'a Admitted) -> &'a [Reached] {
+        admitted.reached.get_or_init(|| {
+            let mut out: Vec<Reached> = self.segments.iter().map(|_| Reached::default()).collect();
             let mut seg = 0usize;
             let mut list = 0usize;
             for (index, &position) in admitted.positions.iter().enumerate() {
@@ -1055,14 +1244,22 @@ impl KeyedSet {
                     list += 1;
                 }
                 let offset = local - segment.starts[list];
-                let runs: &mut Vec<(Run, u32)> = &mut out[seg];
-                match runs.last_mut() {
+                let reached = &mut out[seg];
+                reached.count += 1;
+                if reached
+                    .lists
+                    .last()
+                    .is_none_or(|&(last, _)| last as usize != list)
+                {
+                    reached.lists.push((list as u32, reached.runs.len() as u32));
+                }
+                match reached.runs.last_mut() {
                     Some((run, _))
                         if run.list as usize == list && run.offset + run.count == offset =>
                     {
                         run.count += 1;
                     }
-                    _ => runs.push((
+                    _ => reached.runs.push((
                         Run {
                             list: list as u32,
                             offset,
@@ -1081,39 +1278,44 @@ impl KeyedSet {
         query: &[f32],
         admitted: &Admitted,
         penalties: Penalties,
+        exact_max: usize,
         cancel: &CancellationToken,
     ) -> Result<Vec<Found>, VectorStoreError> {
+        let first = &self.segments[0];
+        let index_query = first.vectors.index_query(query);
+        // Every list, best first: ranked once, and only when a segment needs it.
+        let mut ranked: Option<Vec<(u32, f32)>> = None;
         let mut found = Vec::new();
-        for (seg, runs) in self.runs(admitted).iter().enumerate() {
+        for (seg, reached) in self.reached(admitted).iter().enumerate() {
             cancel.check_scan_cancelled()?;
-            if runs.is_empty() {
+            if reached.runs.is_empty() {
                 continue;
             }
             let segment = &self.segments[seg];
             let layout = segment.layout();
-            let index_query = segment.vectors.index_query(query);
-            let count: usize = runs.iter().map(|(run, _)| run.count as usize).sum();
-            let kept: Vec<&(Run, u32)> = if count > EXACT_FILTER_MAX {
-                let nlist = layout.nlist();
-                let mut reached = vec![false; nlist];
-                for (run, _) in runs {
-                    reached[run.list as usize] = true;
+            let kept: Vec<&(Run, u32)> = if reached.count > exact_max {
+                if ranked.is_none() {
+                    first.prefetch_centroids();
+                    ranked = Some(first.coarse(&index_query, layout.nlist())?);
                 }
-                segment.prefetch_centroids();
-                let mut probed = vec![false; nlist];
-                for (list, _) in segment
-                    .coarse(&index_query, nlist)?
-                    .into_iter()
-                    .filter(|&(list, _)| reached[list as usize])
+                let mut probed: Vec<usize> = ranked
+                    .iter()
+                    .flatten()
+                    .filter_map(|&(list, _)| {
+                        reached
+                            .lists
+                            .binary_search_by_key(&list, |&(held, _)| held)
+                            .ok()
+                    })
                     .take(NPROBE)
-                {
-                    probed[list as usize] = true;
-                }
-                runs.iter()
-                    .filter(|(run, _)| probed[run.list as usize])
+                    .collect();
+                probed.sort_unstable();
+                probed
+                    .into_iter()
+                    .flat_map(|at| reached.runs_of(at))
                     .collect()
             } else {
-                runs.iter().collect()
+                reached.runs.iter().collect()
             };
             let plain: Vec<Run> = kept.iter().map(|(run, _)| *run).collect();
             let cold: Vec<Run> = plain
@@ -1146,6 +1348,42 @@ impl KeyedSet {
             }
         }
         Ok(found)
+    }
+}
+
+/// Every file of `set`'s generation against the SHA-256 it names: a code copied from damage
+/// would land under a checksum computed afresh.
+fn check_sources(set: &KeyedSet, cancel: &CancellationToken) -> Result<(), SemanticSearchError> {
+    for entry in &set.document.segments {
+        for file in std::iter::once(&entry.index).chain(entry.rotation.as_ref()) {
+            let path = set.dir.join(&file.file);
+            if files::hash_file(&path, cancel)? != file.sha256 {
+                return Err(corrupted(format!(
+                    "{} is not the file its generation names; scrub the set",
+                    path.display()
+                ))
+                .into());
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Files under `staging/`, removed when dropped if they are still there: what a write that
+/// failed or was cancelled leaves.
+#[derive(Default)]
+struct Partials(Vec<PathBuf>);
+
+impl Drop for Partials {
+    fn drop(&mut self) {
+        for path in &self.0 {
+            match crate::semantic::segment_set::retry::remove_file(path) {
+                Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                    log::warn!("{} could not be removed: {error}", path.display());
+                }
+                _ => {}
+            }
+        }
     }
 }
 
@@ -1214,7 +1452,7 @@ pub fn retire_previous(
             }
             .into())
         }
-        Err(reason) => return Err(corrupted(format!("{}: {reason}", dir.display())).into()),
+        Err(fault) => return Err(no_pointer(dir, fault)),
     };
     let previous = read_pointer(dir, PREVIOUS);
     let report = |retired, retired_generation| crate::semantic::segment_set::RetireReport {

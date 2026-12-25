@@ -31,12 +31,13 @@ use crate::errors::{ArtifactError, SemanticSearchError, VectorStoreError};
 use crate::semantic::backend::Pooling;
 use crate::semantic::embedding::{EmbeddingConfig, EmbeddingDeployment, EmbeddingRuntime};
 use crate::semantic::keyed_set::{self, KeyCatalogSource, KeyedSet, Penalties};
+use crate::semantic::model_package::{validate_model, OnnxPackage};
 use crate::semantic::oxv::codec::ROT_I8I4_NAME;
 use crate::semantic::oxv::format::{SEGMENT_FORMAT_V3, SEGMENT_FORMAT_VERSION};
 use crate::semantic::oxv::scan::{default_scan_threads, ScanPenalties, ScanRequest};
 use crate::semantic::recipe::{EmbeddingTextRecipe, TextNormalizationRecipe};
 use crate::semantic::resolve::{BookSet, SelectedSlot, SlotRef, VectorHit};
-use crate::semantic::segment_set::{self, SegmentSet, SetInfo, StoredSlot, STORE_BACKEND_ID};
+use crate::semantic::segment_set::{self, SegmentSet, SetInfo, STORE_BACKEND_ID};
 use crate::semantic::types::SemanticStatus;
 use crate::semantic::versioning::{
     IndexVersion, ModelIdentity, ModelPackage, StoreIdentity, TextIdentity,
@@ -234,7 +235,7 @@ struct HighlightSession {
     config: EmbeddingConfig,
     deployment: EmbeddingDeployment,
     /// The query runtime's package, which this one must load too.
-    checksum: String,
+    package: OnnxPackage,
     idle: Duration,
     state: Mutex<HighlightState>,
     changed: Condvar,
@@ -253,20 +254,20 @@ struct HighlightState {
 }
 
 impl LazyHighlightRuntime {
-    fn new(config: EmbeddingConfig, deployment: EmbeddingDeployment, checksum: String) -> Self {
-        Self::with_idle(config, deployment, checksum, HIGHLIGHT_SESSION_IDLE)
+    fn new(config: EmbeddingConfig, deployment: EmbeddingDeployment, package: OnnxPackage) -> Self {
+        Self::with_idle(config, deployment, package, HIGHLIGHT_SESSION_IDLE)
     }
 
     fn with_idle(
         config: EmbeddingConfig,
         deployment: EmbeddingDeployment,
-        checksum: String,
+        package: OnnxPackage,
         idle: Duration,
     ) -> Self {
         Self(Arc::new(HighlightSession {
             config,
             deployment,
-            checksum,
+            package,
             idle,
             state: Mutex::default(),
             changed: Condvar::new(),
@@ -275,11 +276,15 @@ impl LazyHighlightRuntime {
 
     /// The texts embedded by the session, or `None` while it is not loaded, after starting
     /// its load if none is under way.
-    fn try_embed(&self, texts: &[&str]) -> Result<Option<Vec<Vec<f32>>>, SemanticSearchError> {
+    fn try_embed(
+        &self,
+        texts: &[&str],
+        cancel: &CancellationToken,
+    ) -> Result<Option<Vec<Vec<f32>>>, SemanticSearchError> {
         let Some(runtime) = self.called() else {
             return Ok(None);
         };
-        Ok(Some(runtime.embed_padded(texts)?))
+        Ok(Some(runtime.embed_padded(texts, cancel)?))
     }
 
     /// The loaded session, after noting the call; `None` after starting its load if none
@@ -345,14 +350,18 @@ impl HighlightSession {
     }
 
     fn load(&self) -> Result<EmbeddingRuntime, SemanticSearchError> {
+        let mut package = self.package.clone();
+        if !package.is_unchanged() {
+            package = validate_model(&self.config.model_path)?;
+            if package.checksum() != self.package.checksum() {
+                return Err(SemanticSearchError::Config(
+                    "the query package changed after it was opened".to_string(),
+                ));
+            }
+        }
         let mut runtime =
             EmbeddingRuntime::with_deployment(self.config.clone(), self.deployment.clone());
-        runtime.load()?;
-        if runtime.model_checksum() != Some(self.checksum.as_str()) {
-            return Err(SemanticSearchError::Config(
-                "the query package changed after it was opened".to_string(),
-            ));
-        }
+        runtime.load_validated(package)?;
         Ok(runtime)
     }
 
@@ -400,7 +409,8 @@ struct LazyPassageRuntime {
     deployment: EmbeddingDeployment,
     package: ModelPackage,
     tokenizer_checksum: String,
-    runtime: Mutex<Option<EmbeddingRuntime>>,
+    /// Locked while it loads, not while it embeds.
+    runtime: Mutex<Option<Arc<EmbeddingRuntime>>>,
 }
 
 impl LazyPassageRuntime {
@@ -412,13 +422,9 @@ impl LazyPassageRuntime {
         let mut loaded = self.runtime.lock().unwrap_or_else(PoisonError::into_inner);
         cancel.checkpoint()?;
         if loaded.is_none() {
-            let package = crate::semantic::model_package::validate_model(&self.config.model_path)?;
-            let tokenizer = package
-                .files()
-                .iter()
-                .find(|file| file.relpath == "tokenizer.json");
+            let package = validate_model(&self.config.model_path)?;
             if package.checksum() != self.package.checksum
-                || tokenizer.is_none_or(|file| file.sha256 != self.tokenizer_checksum)
+                || package.tokenizer_checksum() != Some(self.tokenizer_checksum.as_str())
             {
                 return Err(SemanticSearchError::Config(
                     "the FP32 passage package is not the family's verified package".to_string(),
@@ -426,23 +432,12 @@ impl LazyPassageRuntime {
             }
             let mut runtime =
                 EmbeddingRuntime::with_deployment(self.config.clone(), self.deployment.clone());
-            runtime.load()?;
-            let after = crate::semantic::model_package::validate_model(&self.config.model_path)?;
-            if after.checksum() != self.package.checksum {
-                return Err(SemanticSearchError::Config(
-                    "the FP32 passage files changed during loading".to_string(),
-                ));
-            }
-            if runtime.model_checksum() != Some(self.package.checksum.as_str())
-                || runtime.tokenizer_checksum() != Some(self.tokenizer_checksum.as_str())
-            {
-                return Err(SemanticSearchError::Config(
-                    "the FP32 passage package changed while loading".to_string(),
-                ));
-            }
-            *loaded = Some(runtime);
+            runtime.load_validated(package)?;
+            *loaded = Some(Arc::new(runtime));
         }
-        use_runtime(loaded.as_ref().expect("loaded above"))
+        let runtime = Arc::clone(loaded.as_ref().expect("loaded above"));
+        drop(loaded);
+        use_runtime(&runtime)
     }
 }
 
@@ -477,7 +472,7 @@ pub enum ReloadOutcome {
 }
 
 /// The vectors an index searches: a server's segments, or a device's keyed indexes.
-enum Vectors {
+pub(crate) enum Vectors {
     Segments(SegmentSet),
     Keyed(KeyedSet),
 }
@@ -698,11 +693,11 @@ impl OfficialSemanticIndex {
                 passage.tokenizer_checksum = expected.model.tokenizer_checksum.clone();
                 passage
             });
-        let highlight = match (&passage, runtime.model_checksum()) {
-            (None, Some(checksum)) => Some(LazyHighlightRuntime::new(
+        let highlight = match (&passage, runtime.package()) {
+            (None, Some(package)) => Some(LazyHighlightRuntime::new(
                 runtime_config,
                 highlight_deployment,
-                checksum.to_string(),
+                package.clone(),
             )),
             _ => None,
         };
@@ -860,7 +855,8 @@ impl OfficialSemanticIndex {
     }
 
     /// The same hits as [`Self::search_hits_with`] with no additional slots, for each query
-    /// vector in input order. See [`SegmentSet::scan_many`].
+    /// vector in input order: one pass over a segment set ([`SegmentSet::scan_many`]), one
+    /// index search per vector on a keyed set.
     pub fn search_hits_many(
         &self,
         query_vectors: &[&[f32]],
@@ -969,62 +965,10 @@ impl OfficialSemanticIndex {
         }
     }
 
-    /// Every record of `book` with the live slot that holds its vector: see
-    /// [`SegmentSet::book_slots`]. Slots of this index's [generation](Self::generation).
-    pub fn book_slots(&self, book: &str) -> Vec<StoredSlot> {
-        match &self.set {
-            Vectors::Segments(set) => set.book_slots(book),
-            Vectors::Keyed(_) => Vec::new(),
-        }
-    }
-
-    /// The vector each of `slots` holds, decoded as [`SegmentSet::decode_slot`] decodes
-    /// it; `None` for one that is not live in this index's generation or holds another key.
-    pub fn decode_slots(&self, slots: &[SlotRef]) -> Vec<Option<Vec<f32>>> {
-        let dim = self.dim();
-        slots
-            .iter()
-            .map(|slot| match &self.set {
-                Vectors::Segments(set) => {
-                    let mut vector = vec![0.0; dim];
-                    set.decode_slot(slot, &mut vector).then_some(vector)
-                }
-                Vectors::Keyed(set) => set.decode(slot.seg, slot.slot, slot.key),
-            })
-            .collect()
-    }
-
-    /// The score each of `slots` has for each query vector, as a scan under
-    /// `window_penalty` gives it: see [`SegmentSet::score_slots_many`].
-    pub fn score_slots_many(
-        &self,
-        query_vectors: &[&[f32]],
-        slots: &[SlotRef],
-        window_penalty: f32,
-        cancel: &CancellationToken,
-    ) -> Result<Vec<Vec<Option<f32>>>, SemanticSearchError> {
-        let Vectors::Segments(set) = &self.set else {
-            return Err(Vectors::unsupported("score"));
-        };
-        Ok(set.score_slots_many(query_vectors, slots, window_penalty, cancel)?)
-    }
-
-    /// The raw scores of these physical slots, as [SegmentSet::score_selected_slots_many].
-    pub(crate) fn score_selected_slots_many(
-        &self,
-        queries: &[&[f32]],
-        slots: &[SlotRef],
-        cancel: &CancellationToken,
-    ) -> Result<Vec<Vec<Option<f32>>>, SemanticSearchError> {
-        let Vectors::Segments(set) = &self.set else {
-            return Err(Vectors::unsupported("score"));
-        };
-        Ok(set.score_selected_slots_many(queries, slots, cancel)?)
-    }
-
     /// Each text embedded as a stored passage is, under the recipe these vectors were built
     /// with, so it compares with a query this index embeds; one vector per text, in order.
-    /// All in one padded run where the graph allows it, so to rounding of a stored one.
+    /// In as few padded runs as pay where the graph allows it, so to rounding of a stored one;
+    /// between two runs a waiting query gets in and `cancel` is seen.
     pub fn embed_passages(
         &self,
         texts: &[&str],
@@ -1045,7 +989,7 @@ impl OfficialSemanticIndex {
         let inputs: Vec<&str> = inputs.iter().map(String::as_str).collect();
         let embed = |runtime: &EmbeddingRuntime| {
             cancel.checkpoint()?;
-            Ok(runtime.embed_padded(&inputs)?)
+            runtime.embed_padded(&inputs, cancel)
         };
         match &self.passage {
             Some(passage) => passage.with_runtime(cancel, embed),
@@ -1078,9 +1022,9 @@ impl OfficialSemanticIndex {
             .collect();
         let inputs: Vec<&str> = inputs.iter().map(String::as_str).collect();
         cancel.checkpoint()?;
-        match highlight.try_embed(&inputs)? {
+        match highlight.try_embed(&inputs, cancel)? {
             Some(vectors) => Ok(vectors),
-            None => Ok(self.runtime.embed_padded(&inputs)?),
+            None => self.runtime.embed_padded(&inputs, cancel),
         }
     }
 
@@ -1096,6 +1040,38 @@ impl OfficialSemanticIndex {
     /// model. The new generation is held to the same identity; until it opens, the old
     /// one stays in service.
     pub fn reload_vectors(&mut self) -> Result<ReloadOutcome, SemanticSearchError> {
+        Ok(match self.open_next()? {
+            Some(set) => self.serve(set),
+            None => ReloadOutcome::Unchanged {
+                generation: self.set.generation(),
+            },
+        })
+    }
+
+    /// Whether the open generation's key catalog is no longer the one a search answers from:
+    /// what it is made from (a key file, its extras) came back or changed, or it was damaged
+    /// and made again.
+    fn catalog_replaced(&self) -> bool {
+        let (Vectors::Keyed(set), Some(catalogs)) = (&self.set, &self.catalogs) else {
+            return false;
+        };
+        match (catalogs.catalog(set), set.catalog()) {
+            (Ok(now), Some(served)) => !Arc::ptr_eq(&now, served),
+            (Ok(_), None) => true,
+            (Err(reason), _) => {
+                log::warn!(
+                    "{}: the open key catalog stays in service: {reason}",
+                    set.dir().display()
+                );
+                false
+            }
+        }
+    }
+
+    /// The generation `CURRENT` names now, opened and verified for [`Self::serve`]; `None`
+    /// when it is the open one, its key catalog too. The long half of [`Self::reload_vectors`] (a key directory may
+    /// have to be built), so a caller can search meanwhile.
+    pub(crate) fn open_next(&self) -> Result<Option<Vectors>, SemanticSearchError> {
         let from_generation = self.set.generation();
         let dir = self.set.dir().to_path_buf();
         let info = if keyed_set::is_keyed(&dir) {
@@ -1110,10 +1086,9 @@ impl OfficialSemanticIndex {
             }
             .into());
         };
-        if info.generation == from_generation && !info.recovered_from_previous {
-            return Ok(ReloadOutcome::Unchanged {
-                generation: from_generation,
-            });
+        let replaced = info.generation == from_generation && self.catalog_replaced();
+        if info.generation == from_generation && !info.recovered_from_previous && !replaced {
+            return Ok(None);
         }
         let set = Vectors::open(&dir, self.read_only, self.catalogs.as_ref())?;
         set.identity().verify_matches(&self.expected)?;
@@ -1138,22 +1113,23 @@ impl OfficialSemanticIndex {
                 })?;
             verify_passage_membership(set.identity(), passage_package)?;
         }
-        if set.generation() == from_generation {
-            return Ok(ReloadOutcome::Unchanged {
-                generation: from_generation,
-            });
-        }
+        Ok((replaced || set.generation() != from_generation).then_some(set))
+    }
+
+    /// Searches `set`, from [`Self::open_next`], from now on.
+    pub(crate) fn serve(&mut self, set: Vectors) -> ReloadOutcome {
+        let from_generation = self.set.generation();
         self.book_count = set.book_count();
         self.set = set;
         log::info!(
             "Reloaded the vector set at {}: generation {from_generation} → {}",
-            dir.display(),
+            self.set.dir().display(),
             self.set.generation()
         );
-        Ok(ReloadOutcome::Reloaded {
+        ReloadOutcome::Reloaded {
             from_generation,
             to_generation: self.set.generation(),
-        })
+        }
     }
 
     /// Operational status, in the same shape the self-built path reports.
@@ -1250,7 +1226,6 @@ mod tests {
     use crate::semantic::chunk_key::ChunkKey;
     use crate::semantic::chunker::ChunkerConfig;
     use crate::semantic::embedding::mock;
-    use crate::semantic::model_package::validate_model;
     use crate::semantic::oxv::testing::TempDir;
     use crate::semantic::segment_set::{install_package, InstallExpectation, InstallSource};
     use crate::semantic::versioning::IdentityField;
@@ -1756,6 +1731,107 @@ mod tests {
         assert!(!staging.exists(), "a plain open, given the lock, recovers");
     }
 
+    /// A catalog of codes every one of which some line uses.
+    struct AllLive;
+
+    impl keyed_set::KeyCatalog for AllLive {
+        fn role(&self, _: u64) -> Option<u8> {
+            Some(0)
+        }
+        fn admit(&self, _: &crate::semantic::resolve::BookSet) -> Arc<keyed_set::Admitted> {
+            Arc::default()
+        }
+        fn is_live(&self, _: u32) -> bool {
+            true
+        }
+        fn dead(&self) -> u64 {
+            0
+        }
+        fn ordinal(&self, position: u32) -> Option<u32> {
+            Some(position)
+        }
+        fn windows(&self) -> u64 {
+            LINES.len() as u64
+        }
+        fn key_file_sha256(&self) -> [u8; 32] {
+            [0; 32]
+        }
+        fn books(&self) -> u32 {
+            2
+        }
+    }
+
+    struct Kept(std::sync::Mutex<Arc<dyn keyed_set::KeyCatalog>>);
+
+    impl KeyCatalogSource for Kept {
+        fn catalog(&self, _: &KeyedSet) -> Result<Arc<dyn keyed_set::KeyCatalog>, String> {
+            Ok(self.0.lock().unwrap().clone())
+        }
+    }
+
+    /// Key extras restored, or a key directory built again, change no generation: a reload
+    /// takes the new catalog all the same, once.
+    #[test]
+    fn a_catalog_made_again_is_reloaded_under_the_same_generation() {
+        use crate::semantic::segment_set::{ReleaseIvf, ReleaseManifest, ReleaseSegment};
+        let dir = TempDir::new("official_catalog_replaced");
+        let (model_path, _, model) = installed(&dir);
+        let out = dir.join("v30");
+        let mut manifest: ReleaseManifest =
+            serde_json::from_slice(&fs::read(out.join(RELEASE_MANIFEST_FILENAME)).unwrap())
+                .unwrap();
+        let index = dir.join("v30.ivf.faiss");
+        let segment =
+            crate::semantic::oxv::reader::Segment::open(&out.join(SEGMENT_FILENAME)).unwrap();
+        crate::semantic::ivf::fixture::index_of_segment(&segment, None, 2, &index).unwrap();
+        let bytes = fs::read(&index).unwrap();
+        manifest.ivf = Some(ReleaseIvf {
+            index: ReleaseSegment {
+                sha256: crate::semantic::segment_set::files::sha256_hex(&bytes),
+                size: bytes.len() as u64,
+            },
+            nlist: 2,
+            rotation: None,
+            base_segment_id: None,
+        });
+        let vectors = dir.join("keyed");
+        keyed_set::install(
+            &vectors,
+            &manifest.to_json(),
+            &keyed_set::IvfFiles {
+                index: &index,
+                rotation: None,
+                index_verified: false,
+            },
+            &InstallExpectation {
+                identity: manifest.identity.clone(),
+                published_manifest_sha256: None,
+            },
+            &CancellationToken::new(),
+        )
+        .unwrap();
+
+        let first: Arc<dyn keyed_set::KeyCatalog> = Arc::new(AllLive);
+        let source = Arc::new(Kept(std::sync::Mutex::new(first)));
+        let mut index = OfficialSemanticIndex::open_keyed(
+            config(&vectors, &model_path, &model, "int8"),
+            source.clone(),
+        )
+        .unwrap();
+        let generation = index.generation();
+        let unchanged = ReloadOutcome::Unchanged { generation };
+        assert_eq!(index.reload_vectors().unwrap(), unchanged);
+        *source.0.lock().unwrap() = Arc::new(AllLive);
+        assert_eq!(
+            index.reload_vectors().unwrap(),
+            ReloadOutcome::Reloaded {
+                from_generation: generation,
+                to_generation: generation,
+            }
+        );
+        assert_eq!(index.reload_vectors().unwrap(), unchanged);
+    }
+
     /// An install beside an open index changes nothing until it reloads; a reload opens the
     /// new generation with the same model; and a generation this installation does not
     /// accept is refused while the open one stays in service.
@@ -1870,9 +1946,21 @@ mod tests {
         index.highlight = Some(LazyHighlightRuntime::with_idle(
             session.config.clone(),
             session.deployment.clone(),
-            session.checksum.clone(),
+            session.package.clone(),
             idle,
         ));
+        // Verified when the index opened: loading it again reads its size and time, not its
+        // bytes, so what is written under the same ones goes unseen.
+        let modified = fs::metadata(&model_path).unwrap().modified().unwrap();
+        let mut bytes = fs::read(&model_path).unwrap();
+        *bytes.last_mut().unwrap() ^= 1;
+        fs::write(&model_path, &bytes).unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&model_path)
+            .unwrap()
+            .set_modified(modified)
+            .unwrap();
         let session = Arc::downgrade(&index.highlight.as_ref().unwrap().0);
         let loaded = || {
             session

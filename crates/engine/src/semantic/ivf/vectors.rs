@@ -39,7 +39,10 @@ pub(crate) fn read_rotation(
     let refuse = |why: String| VectorStoreError::OpenFailed {
         reason: format!("{}: {why}", path.display()),
     };
-    let bytes = std::fs::read(path).map_err(|error| refuse(error.to_string()))?;
+    let bytes = std::fs::read(path).map_err(|source| VectorStoreError::Unreadable {
+        context: format!("reading {}", path.display()),
+        source,
+    })?;
     let d = layout.dim();
     if bytes.len() != ROT_HEADER + 4 * d * d || &bytes[..8] != ROT_MAGIC {
         return Err(refuse(format!("not a {d}-dimensional rotation")));
@@ -115,7 +118,14 @@ impl IvfVectors {
     pub fn open(index: &Path) -> Result<Self, VectorStoreError> {
         let layout = IvfLayout::open(index)?;
         let rotation_file = rotation_path(index);
-        let rotation = if rotation_file.exists() {
+        let rotated =
+            rotation_file
+                .try_exists()
+                .map_err(|source| VectorStoreError::Unreadable {
+                    context: format!("looking for {}", rotation_file.display()),
+                    source,
+                })?;
+        let rotation = if rotated {
             Some(read_rotation(&rotation_file, &layout)?)
         } else {
             None

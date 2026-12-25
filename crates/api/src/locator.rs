@@ -596,6 +596,8 @@ impl Locator {
             .map_err(|e| Failure::Network(format!("GET {url}: {e}")))?;
         throttled(&response, url)?;
         if response.status == 404 {
+            // Read to its end, its connection serves the next request.
+            let _ = read_body(response, url, MAX_MANIFEST_BYTES);
             return Ok(None);
         }
         if !(200..300).contains(&response.status) {

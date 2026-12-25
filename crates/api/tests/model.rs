@@ -209,9 +209,32 @@ mod with_fixture {
         assert!(run(&request(&vectors, &fixture)).is_err());
         let graph = fixture.model_path.file_name().unwrap().to_str().unwrap();
         assert!(fixture.github.log().iter().any(|l| l.ends_with(graph)));
+        let license_bytes = bytes.len() as u64;
         fixture.github.put(&license, bytes);
+        let plan = run(&UpdateRequest {
+            check_only: true,
+            ..request(&vectors, &fixture)
+        })
+        .unwrap()
+        .plan
+        .unwrap();
+        assert_eq!(plan.model_bytes, license_bytes);
+        assert_eq!(plan.bytes, license_bytes + plan.releases[0].bytes);
         fixture.github.clear_log();
-        let model = run(&request(&vectors, &fixture)).unwrap().model.unwrap();
+        let progress = Default::default();
+        let outcome = check_for_updates(
+            &request(&vectors, &fixture),
+            &progress,
+            &CancellationToken::new(),
+        )
+        .unwrap();
+        let progress = progress.into_inner().unwrap();
+        assert_eq!(
+            (progress.bytes_total, progress.bytes_done),
+            (plan.bytes, plan.bytes)
+        );
+        assert_eq!(outcome.downloaded_bytes, plan.bytes);
+        let model = outcome.model.unwrap();
         assert!(model.downloaded);
         let log = fixture.github.log();
         assert!(!log.iter().any(|l| l.ends_with(graph)), "{log:?}");

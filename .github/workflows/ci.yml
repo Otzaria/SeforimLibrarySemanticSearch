@@ -90,6 +90,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4 # stable
         with:
           targets: ${{ matrix.target }}
+          components: clippy
       - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
         with:
           key: faiss-ivf-${{ matrix.target }}
@@ -125,3 +126,13 @@ jobs:
         run: |
           python -m pip install -r crates/engine/tools/ivf/requirements.txt
           python -I -m pytest -q crates/engine/tools/ivf
+      - name: Test releases made with tools/ivf
+        if: runner.os == 'Linux'
+        run: OTZARIA_IVF_PYTHON="$(command -v python)" cargo test --locked -p otzaria-semantic-search --features faiss-ivf --target "$RUST_TARGET" --test ivf_delta_cli -- --ignored
+      # The pair the hosts ship. The runtime is loaded, not linked, so the tests need none.
+      - name: Clippy (shipped features)
+        if: runner.os == 'Linux'
+        run: cargo clippy --locked -p otzaria-semantic-search -p seforim-semantic --all-targets --features onnx-backend,faiss-ivf --target "$RUST_TARGET" -- -D warnings
+      - name: Test (shipped features)
+        if: runner.os == 'Linux'
+        run: cargo test --locked -p seforim-semantic --lib --tests --features onnx-backend,faiss-ivf --target "$RUST_TARGET"

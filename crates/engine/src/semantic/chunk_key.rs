@@ -53,8 +53,9 @@ impl ChunkKey {
     /// key's first eight bytes, big-endian, so the column orders as the keys do.
     ///
     /// `0` is reserved there for "this line is not embedded". A key whose first eight bytes
-    /// are zero would read as that — once in 2⁶⁴ keys, and harmlessly: every displayed
-    /// result is verified against the full 128 bits.
+    /// are zero would read as that, once in 2⁶⁴ keys. These 64 bits are also all a device's
+    /// vector set, its key file and a format-3 segment hold of a key: there, two texts that
+    /// shared them would share a vector.
     pub fn column_value(self) -> u64 {
         u64::from_be_bytes(self.0[..8].try_into().expect("a key holds 16 bytes"))
     }

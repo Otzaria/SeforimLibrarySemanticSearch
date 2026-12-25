@@ -29,6 +29,7 @@ use crate::hybrid::fusion::{
     best_first, normalize_bm25_adaptive, normalize_bm25_scores, normalize_semantic_with_threshold,
 };
 use crate::hybrid::grouping::group_results;
+use crate::hybrid::hebrew_normalizer::HebrewNormalizer;
 use crate::hybrid::ranking::{
     analyze_query, compute_alpha_with, compute_phrase_match_bonus, compute_rare_term_bonus,
     QueryFeatures,
@@ -38,10 +39,9 @@ use crate::semantic::engine::SemanticEngine;
 use crate::semantic::official_index::{OfficialSemanticIndex, QueryTokenCounts, ReloadOutcome};
 use crate::semantic::oxv::occurrence::ALIAS_WINDOW;
 use crate::semantic::oxv::scan::ScanPenalties;
-use crate::semantic::resolve::{
-    BookSet, CandidateResolver, NoResolver, ResolvedLine, SlotRef, VectorHit,
-};
-use crate::semantic::segment_set::{SetInfo, StoredSlot};
+use crate::semantic::recipe::{query_input, EmbeddingTextRecipe, TextNormalizationRecipe};
+use crate::semantic::resolve::{BookSet, CandidateResolver, NoResolver, ResolvedLine, VectorHit};
+use crate::semantic::segment_set::SetInfo;
 use crate::semantic::types::{
     is_foundational, BookForIndexing, FusedCandidate, GroupingMode, HybridMergedSibling,
     HybridResultItem, HybridSearchResult, IndexDiff, IndexingSummary, LexicalCandidate,
@@ -141,14 +141,6 @@ pub struct VectorHitsMany {
     pub per_query: Vec<Vec<VectorHit>>,
 }
 
-/// A book's records and their slots, from [`HybridCoordinator::book_slots`], and the
-/// generation the slots belong to.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct BookSlots {
-    pub generation: u64,
-    pub slots: Vec<StoredSlot>,
-}
-
 /// Which semantic path a coordinator is serving.
 ///
 /// Two variants because they are two different things, not two configurations of one.
@@ -185,29 +177,51 @@ impl From<OfficialSemanticIndex> for SemanticSide {
 
 // Daas removes HTML before marks and NFKC. Legacy pre-cleaning can turn a
 // removable tag into the literal `<>`, so recipe 4 must see the raw query once.
-// Keep legacy inputs unchanged. The same selected input keys the embedding
-// cache; the side's model/recipe are fixed for this coordinator's lifetime.
-fn coordinator_query<'a>(normalization: u32, raw: &'a str, legacy: &'a str) -> &'a str {
+// Keep legacy inputs unchanged.
+fn coordinator_query(normalization: u32, raw: &str) -> Cow<'_, str> {
     if normalization == 4 {
-        raw
+        Cow::Borrowed(raw)
     } else {
-        legacy
+        Cow::Owned(HebrewNormalizer::new().normalize(raw))
     }
 }
 
 impl SemanticSide {
-    fn coordinator_query<'a>(&self, raw: &'a str, legacy: &'a str) -> &'a str {
-        let normalization = match self {
-            Self::SelfBuilt(engine) => engine.config().chunking.normalization_version,
-            Self::Official(index) => index.identity().model.normalization_version,
-        };
-        coordinator_query(normalization, raw, legacy)
+    /// The embedding text and normalization versions the vectors were built under.
+    fn recipe_versions(&self) -> (u32, u32) {
+        match self {
+            Self::SelfBuilt(engine) => {
+                let chunking = &engine.config().chunking;
+                (
+                    chunking.embedding_text_version,
+                    chunking.normalization_version,
+                )
+            }
+            Self::Official(index) => {
+                let model = &index.identity().model;
+                (model.embedding_text_version, model.normalization_version)
+            }
+        }
     }
 
+    /// What the model is given for `query`: the embedding cache's key, so queries typed
+    /// differently that reach the model alike are embedded once. The side's model and
+    /// recipe are fixed for this coordinator's lifetime.
+    fn model_input(&self, query: &str) -> Result<String, SemanticSearchError> {
+        let (text, normalization) = self.recipe_versions();
+        Ok(query_input(
+            EmbeddingTextRecipe::from_version(text)?,
+            TextNormalizationRecipe::from_version(normalization)?,
+            &coordinator_query(normalization, query),
+        )?)
+    }
+
+    /// The vector of a query as the user typed it.
     fn embed_query(&self, query: &str) -> Result<Vec<f32>, SemanticSearchError> {
+        let query = coordinator_query(self.recipe_versions().1, query);
         match self {
-            Self::SelfBuilt(engine) => engine.embed_query(query),
-            Self::Official(index) => index.embed_query(query),
+            Self::SelfBuilt(engine) => engine.embed_query(&query),
+            Self::Official(index) => index.embed_query(&query),
         }
     }
 
@@ -289,7 +303,7 @@ impl SemanticSide {
     }
 
     /// Query the foundational books with `share` of `top_k` and append the lines `main`
-    /// lacks; the hits that query scanned, 0 when it did not run or failed.
+    /// lacks; the hits that query scanned, 0 when it did not run and `None` when it failed.
     ///
     /// Its filter is `filters` and the foundational facet, a subset of the main query's, so
     /// an appended line's place in `main` is its rank among them all. Skipped when `filters`
@@ -307,12 +321,12 @@ impl SemanticSide {
         cancel: &CancellationToken,
         telemetry: &mut SearchTelemetry,
         main: &mut Vec<SemanticCandidate>,
-    ) -> Result<u32, SemanticSearchError> {
+    ) -> Result<Option<u32>, SemanticSearchError> {
         let user_facets = filters
             .and_then(|filters| filters.facets.as_deref())
             .unwrap_or_default();
         if share.is_nan() || share <= 0.0 || is_foundational(user_facets) {
-            return Ok(0);
+            return Ok(Some(0));
         }
         let base_top_k = (top_k as f64 * f64::from(share.min(1.0))).ceil() as usize;
         let mut base_filters = filters.cloned().unwrap_or_default();
@@ -339,7 +353,7 @@ impl SemanticSide {
                     "The foundational-books query failed: {error}. Serving the main query's \
                      candidates."
                 );
-                return Ok(0);
+                return Ok(None);
             }
         };
         let hits = match self {
@@ -383,7 +397,7 @@ impl SemanticSide {
                 .filter_map(|(extra, kept)| kept.then_some(extra)),
         );
         telemetry.foundational_candidates = count_u32(main.len() - before);
-        Ok(hits)
+        Ok(Some(hits))
     }
 
     /// The semantic candidates for one query vector.
@@ -513,17 +527,17 @@ fn candidates_of(
                 return None;
             };
             resolved[line.hit as usize] = true;
-            let key = hit.key.to_hex();
             Some(SemanticCandidate {
                 window: line.window,
                 metadata: VectorMetadata {
-                    semantic_id: key.clone(),
-                    source_doc_key: format!("{}#{}", line.file_path, line.segment),
+                    // The store's own ids: nothing after the scan reads them.
+                    semantic_id: String::new(),
+                    source_doc_key: String::new(),
                     source_book_key: line.file_path,
                     line_id: line.line_id,
                     section_id: line.section_id,
                     line_hash: line.line_hash,
-                    chunk_hash: key,
+                    chunk_hash: String::new(),
                     content_hash: 0,
                     reference: line.reference,
                     segment: line.segment,
@@ -562,27 +576,41 @@ pub struct HybridCoordinator {
     query_cache: crate::hybrid::cache::QueryCache,
     embedding_cache: crate::semantic::embedding_cache::EmbeddingCache,
     telemetry: crate::telemetry::TelemetryCollector,
-    normalizer: crate::hybrid::hebrew_normalizer::HebrewNormalizer,
+    normalizer: HebrewNormalizer,
     metadata_ranker: crate::hybrid::metadata_ranker::MetadataRanker,
 }
 
 /// What every search computes before it looks anything up.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct SearchSetup {
     started: std::time::Instant,
     requested: SearchMode,
     ranking_profile: RankingProfile,
     normalized_query: String,
     raw_query: String,
+    /// [`SemanticSide::model_input`] of the query, once the query cache asked for it.
+    model_input: Option<String>,
     query_features: QueryFeatures,
     requested_alpha: f32,
     telemetry_per_query: bool,
     telemetry: SearchTelemetry,
 }
 
+impl SearchSetup {
+    /// Whether the search leaves the semantic path alone: the caller's choice, or a hybrid
+    /// search whose query gives that side no weight.
+    fn skips_semantic(&self) -> bool {
+        match self.requested {
+            SearchMode::LexicalOnly => true,
+            SearchMode::Hybrid => self.requested_alpha >= 1.0,
+            SearchMode::SemanticOnly => false,
+        }
+    }
+}
+
 /// The semantic half of a search, from [`HybridCoordinator::prepare_semantic`], waiting for
 /// its lexical half in [`HybridCoordinator::fuse_prepared`].
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct PreparedSemantic {
     setup: SearchSetup,
     /// The main query's candidates, then the foundational-books query's that it lacked.
@@ -612,6 +640,20 @@ impl PreparedSemantic {
     /// The main query's candidate window.
     pub fn top_k(&self) -> u32 {
         self.top_k
+    }
+
+    /// Nothing the semantic path was asked for failed, so the same search would find it again.
+    pub fn is_complete(&self) -> bool {
+        self.semantic.complete
+    }
+
+    /// The same half for another search with the same query, starting now.
+    pub fn again(&self) -> Self {
+        let mut again = self.clone();
+        again.setup.started = std::time::Instant::now();
+        again.setup.telemetry.embedding_latency_ms = None;
+        again.fresh_embedding = None;
+        again
     }
 }
 
@@ -649,7 +691,7 @@ impl HybridCoordinator {
             ),
             embedding_cache: crate::semantic::embedding_cache::EmbeddingCache::new(500),
             telemetry: crate::telemetry::TelemetryCollector::new(),
-            normalizer: crate::hybrid::hebrew_normalizer::HebrewNormalizer::new(),
+            normalizer: HebrewNormalizer::new(),
             metadata_ranker: crate::hybrid::metadata_ranker::MetadataRanker::default(),
         }
     }
@@ -725,6 +767,11 @@ impl HybridCoordinator {
         // Hashing them prevents a cache hit after Tantivy produced a new window — and the
         // two generations, one after an index commit or a vector set reload: a
         // semantic-only search has no lexical input to change with them.
+        if cacheable && !setup.skips_semantic() {
+            setup.model_input = semantic_guard
+                .as_ref()
+                .and_then(|side| side.model_input(query).ok());
+        }
         let cache_key = cacheable.then(|| {
             let inputs_hash = hash_search_inputs(
                 &params.filters,
@@ -738,8 +785,14 @@ impl HybridCoordinator {
                         .map_or(0, SemanticSide::vectors_generation),
                 ],
             );
+            // The query as the ranking reads it, and as the model does.
+            let asked = format!(
+                "{}\0{}",
+                setup.normalized_query,
+                setup.model_input.as_deref().unwrap_or(query)
+            );
             crate::hybrid::cache::QueryCache::compute_key(
-                query,
+                &asked,
                 inputs_hash,
                 &setup.requested.to_string(),
                 &format!("{:?}", params.grouping),
@@ -778,6 +831,8 @@ impl HybridCoordinator {
 
         let prepared =
             self.prepare_with(setup, semantic_guard.as_ref(), params, resolver, cancel)?;
+        // A failure may be over by the next search, so its result is not kept.
+        let cache_key = cache_key.filter(|_| prepared.semantic.complete);
         let (final_result, telemetry_record) =
             self.fuse(lexical_candidates, prepared, params, cancel)?;
 
@@ -823,6 +878,38 @@ impl HybridCoordinator {
         self.prepare_with(setup, semantic_guard.as_ref(), params, resolver, cancel)
     }
 
+    /// The semantic half of a search that could not get as far as its scan, for `reason`:
+    /// [`Self::fuse_prepared`] makes of it what a failed semantic path gives.
+    pub fn semantic_failed(
+        &self,
+        query: &str,
+        params: &HybridSearchParams,
+        reason: String,
+    ) -> Result<PreparedSemantic, SemanticSearchError> {
+        log::warn!("Semantic search path failed: {reason}. Serving the lexical results.");
+        let setup = self.setup(query, params)?;
+        let top_k = self.semantic_top_k(params, &setup.ranking_profile);
+        Ok(PreparedSemantic {
+            setup,
+            semantic: SemanticOutcome::failed(reason),
+            fresh_embedding: None,
+            top_k: count_u32(top_k),
+            semantic_hits: 0,
+            foundational_hits: 0,
+        })
+    }
+
+    /// Whether a search for `query` with `params` consults the semantic path at all: not one
+    /// asked for lexically, nor a hybrid one whose query (a quoted phrase, by default) gives
+    /// that side no weight.
+    pub fn consults_semantic(
+        &self,
+        query: &str,
+        params: &HybridSearchParams,
+    ) -> Result<bool, SemanticSearchError> {
+        Ok(!self.setup(query, params)?.skips_semantic())
+    }
+
     /// Fuse `lexical` with what [`Self::prepare_semantic`] found, as
     /// [`Self::search_cancellable`] would have: the same result, telemetry and caching of
     /// the query's embedding, but no query cache.
@@ -837,25 +924,52 @@ impl HybridCoordinator {
             .map(|(result, _)| result)
     }
 
-    /// The query's vector as a search embeds it — normalized, from the embedding cache when
-    /// it holds it — caching one it had to embed.
+    /// The query's vector as a search embeds it, from the embedding cache when it holds what
+    /// the model is given for the query, caching one it had to embed.
     pub fn embed_query_cached(
         &self,
         query: &str,
         cancel: &CancellationToken,
     ) -> Result<Vec<f32>, SemanticSearchError> {
         cancel.checkpoint()?;
-        let normalized_query = self.normalizer.normalize(query);
         let semantic_guard = self.semantic.read().unwrap_or_else(|e| e.into_inner());
         let side = semantic_guard.as_ref().ok_or_else(no_semantic_index)?;
-        let embedding_query = side.coordinator_query(query, &normalized_query);
-        if let Some(vector) = self.embedding_cache.get(embedding_query) {
+        let input = side.model_input(query)?;
+        if let Some(vector) = self.embedding_cache.get(&input) {
             return Ok(vector);
         }
-        let vector = side.embed_query(embedding_query)?;
+        let vector = side.embed_query(query)?;
         cancel.checkpoint()?;
-        self.embedding_cache.insert(embedding_query, vector.clone());
+        self.embedding_cache.insert(&input, vector.clone());
         Ok(vector)
+    }
+
+    /// [`Self::embed_passages`], each vector from the embedding cache when it holds the text,
+    /// caching those it had to embed: for texts that come again with every search (votes).
+    pub fn embed_passages_cached(
+        &self,
+        texts: &[&str],
+        cancel: &CancellationToken,
+    ) -> Result<Vec<Vec<f32>>, SemanticSearchError> {
+        // Apart from the queries' entries, which are the model's input as it is.
+        let key = |text: &str| format!("\0passage\0{text}");
+        let mut vectors: Vec<Option<Vec<f32>>> = texts
+            .iter()
+            .map(|text| self.embedding_cache.get(&key(text)))
+            .collect();
+        let missing: Vec<usize> = (0..texts.len()).filter(|&i| vectors[i].is_none()).collect();
+        let inputs: Vec<&str> = missing.iter().map(|&i| texts[i]).collect();
+        let embedded = if inputs.is_empty() {
+            Vec::new()
+        } else {
+            self.embed_passages(&inputs, cancel)?
+        };
+        cancel.checkpoint()?;
+        for (i, vector) in missing.into_iter().zip(embedded) {
+            self.embedding_cache.insert(&key(texts[i]), vector.clone());
+            vectors[i] = Some(vector);
+        }
+        Ok(vectors.into_iter().flatten().collect())
     }
 
     /// Each text embedded as a stored passage is, by the runtime that embeds queries, so
@@ -908,30 +1022,26 @@ impl HybridCoordinator {
             .collect()
     }
 
-    /// How long each of `texts` is as a query, normalized as [`Self::embed_query_cached`]
-    /// normalizes it: see [`OfficialSemanticIndex::query_token_counts`].
+    /// How long each of `texts` is as a query, cleaned as [`Self::embed_query_cached`]
+    /// cleans it: see [`OfficialSemanticIndex::query_token_counts`].
     pub fn query_token_counts(
         &self,
         texts: &[&str],
     ) -> Result<QueryTokenCounts, SemanticSearchError> {
-        let normalized: Vec<String> = texts
-            .iter()
-            .map(|text| self.normalizer.normalize(text))
-            .collect();
         self.with_official("query_token_counts", |index| {
-            let inputs: Vec<&str> = texts
+            let normalization = index.identity().model.normalization_version;
+            let queries: Vec<Cow<'_, str>> = texts
                 .iter()
-                .zip(&normalized)
-                .map(|(raw, legacy)| {
-                    coordinator_query(index.identity().model.normalization_version, raw, legacy)
-                })
+                .map(|text| coordinator_query(normalization, text))
                 .collect();
+            let inputs: Vec<&str> = queries.iter().map(|query| query.as_ref()).collect();
             index.query_token_counts(&inputs)
         })
     }
 
-    /// The `top_k` hits of each query vector in one pass over the official vector set, as
-    /// [`OfficialSemanticIndex::search_hits_many`] finds them under `window_penalty`
+    /// The `top_k` hits of each query vector, as [`OfficialSemanticIndex::search_hits_many`]
+    /// finds them (one pass over a server's segments, a search per vector on a keyed set)
+    /// under `window_penalty`
     /// ([`DEFAULT_WINDOW_PENALTY`](crate::config::profiles::DEFAULT_WINDOW_PENALTY) is a
     /// search's), with the generation their slots belong to.
     pub fn vector_hits_many(
@@ -957,35 +1067,6 @@ impl HybridCoordinator {
         })
     }
 
-    /// Every record of `book` with the live slot that holds its vector, in the open
-    /// generation: see [`SegmentSet::book_slots`](crate::semantic::segment_set::SegmentSet::book_slots).
-    pub fn book_slots(&self, book: &str) -> Result<BookSlots, SemanticSearchError> {
-        self.with_official("book_slots", |index| {
-            Ok(BookSlots {
-                generation: index.generation(),
-                slots: index.book_slots(book),
-            })
-        })
-    }
-
-    /// The vector each of `slots` holds, as the codec decodes it; `None` for a slot that is
-    /// not live, holds another key, or — every one of them — when `generation` is no longer
-    /// the open one, since its slots may now be other vectors' or none. A host that gets
-    /// those reads [`Self::book_slots`] again.
-    pub fn decode_slots(
-        &self,
-        slots: &[SlotRef],
-        generation: u64,
-    ) -> Result<Vec<Option<Vec<f32>>>, SemanticSearchError> {
-        self.with_official("decode_slots", |index| {
-            Ok(if index.generation() == generation {
-                index.decode_slots(slots)
-            } else {
-                vec![None; slots.len()]
-            })
-        })
-    }
-
     /// The vector of the code at `position` of a keyed set's generation `generation`, as its
     /// index decodes it; `None` when the position holds no code, or `generation` is no
     /// longer the open one.
@@ -1005,45 +1086,6 @@ impl HybridCoordinator {
                     bytes[..8].copy_from_slice(&key.to_be_bytes());
                     set.decode(seg, local, crate::semantic::chunk_key::ChunkKey(bytes))
                 }))
-        })
-    }
-
-    /// The score each of `slots` has for each query vector, as a scan under
-    /// `window_penalty` gives it, one row per query; `None` as [`Self::decode_slots`]
-    /// gives it, and for a duplicate slot that loses to another live copy of its key.
-    pub fn score_slots_many(
-        &self,
-        query_vectors: &[&[f32]],
-        slots: &[SlotRef],
-        generation: u64,
-        window_penalty: f32,
-        cancel: &CancellationToken,
-    ) -> Result<Vec<Vec<Option<f32>>>, SemanticSearchError> {
-        cancel.checkpoint()?;
-        self.with_official("score_slots_many", |index| {
-            if index.generation() != generation {
-                return Ok(vec![vec![None; slots.len()]; query_vectors.len()]);
-            }
-            index.score_slots_many(query_vectors, slots, window_penalty, cancel)
-        })
-    }
-
-    /// Unpenalized scores for these physical slots, one row per query, without resolving
-    /// duplicate keys. If the set has been reloaded since `generation`, every score is
-    /// `None`.
-    pub fn score_selected_slots_many(
-        &self,
-        queries: &[&[f32]],
-        slots: &[SlotRef],
-        generation: u64,
-        cancel: &CancellationToken,
-    ) -> Result<Vec<Vec<Option<f32>>>, SemanticSearchError> {
-        cancel.checkpoint()?;
-        self.with_official("score_selected_slots_many", |index| {
-            if index.generation() != generation {
-                return Ok(vec![vec![None; slots.len()]; queries.len()]);
-            }
-            index.score_selected_slots_many(queries, slots, cancel)
         })
     }
 
@@ -1100,6 +1142,7 @@ impl HybridCoordinator {
             ranking_profile,
             normalized_query,
             raw_query: query.to_string(),
+            model_input: None,
             query_features,
             requested_alpha,
             telemetry,
@@ -1115,9 +1158,6 @@ impl HybridCoordinator {
         resolver: &dyn CandidateResolver,
         cancel: &CancellationToken,
     ) -> Result<PreparedSemantic, SemanticSearchError> {
-        let requested = setup.requested;
-        let skip_semantic_for_exact =
-            requested == SearchMode::Hybrid && setup.requested_alpha >= 1.0;
         let top_k = self.semantic_top_k(params, &setup.ranking_profile);
         let mut semantic_hits = 0;
         let mut foundational_hits = 0;
@@ -1126,7 +1166,7 @@ impl HybridCoordinator {
         // checkpoint has passed: a cancelled search writes to neither cache.
         let mut fresh_embedding = None;
 
-        let semantic = if requested == SearchMode::LexicalOnly || skip_semantic_for_exact {
+        let semantic = if setup.skips_semantic() {
             // Not consulted — this is the caller's choice (or an optimization),
             // not a degradation.
             SemanticOutcome::skipped()
@@ -1134,30 +1174,32 @@ impl HybridCoordinator {
             match side {
                 None => SemanticOutcome::failed("no semantic index is configured".to_string()),
                 Some(side) => {
-                    let embedding_query =
-                        side.coordinator_query(&setup.raw_query, &setup.normalized_query);
                     let query_vector = if let Some(vector) = params.query_vector.as_deref() {
                         side.prepare_supplied_vector(vector)
                     } else {
                         let cache_enabled = setup.ranking_profile.embedding_cache_enabled;
-                        let cached_vector = cache_enabled
-                            .then(|| self.embedding_cache.get(embedding_query))
-                            .flatten();
-                        if let Some(vector) = cached_vector {
-                            Ok(Cow::Owned(vector))
-                        } else {
+                        let input = match setup.model_input.take() {
+                            Some(input) => Ok(input),
+                            None => side.model_input(&setup.raw_query),
+                        };
+                        input.and_then(|input| {
+                            let cached_vector = cache_enabled
+                                .then(|| self.embedding_cache.get(&input))
+                                .flatten();
+                            if let Some(vector) = cached_vector {
+                                return Ok(Cow::Owned(vector));
+                            }
                             let embedding_start = std::time::Instant::now();
-                            let result = side.embed_query(embedding_query);
+                            let result = side.embed_query(&setup.raw_query);
                             setup.telemetry.embedding_latency_ms =
                                 Some(embedding_start.elapsed().as_millis() as u64);
                             if cache_enabled {
                                 if let Ok(vector) = &result {
-                                    fresh_embedding =
-                                        Some((embedding_query.to_string(), vector.clone()));
+                                    fresh_embedding = Some((input, vector.clone()));
                                 }
                             }
                             result.map(Cow::Owned)
-                        }
+                        })
                     };
                     // Embedding is the one stage nothing can interrupt, so look again
                     // before paying for the scan.
@@ -1181,7 +1223,7 @@ impl HybridCoordinator {
                                 SemanticSide::SelfBuilt(_) => count_u32(candidates.len()),
                                 SemanticSide::Official(_) => setup.telemetry.semantic_hits,
                             };
-                            foundational_hits = side.append_foundational(
+                            let foundational = side.append_foundational(
                                 &vector,
                                 top_k,
                                 params.filters.as_ref(),
@@ -1193,7 +1235,8 @@ impl HybridCoordinator {
                                 &mut setup.telemetry,
                                 &mut candidates,
                             )?;
-                            SemanticOutcome::ok(candidates)
+                            foundational_hits = foundational.unwrap_or(0);
+                            SemanticOutcome::ok(candidates, foundational.is_some())
                         }
                         // Abandoned, not failed: nothing to degrade to, because nobody is
                         // waiting for the lexical results either.
@@ -1245,6 +1288,7 @@ impl HybridCoordinator {
             ranking_profile,
             normalized_query: _,
             raw_query: _,
+            model_input: _,
             query_features,
             requested_alpha,
             telemetry_per_query,
@@ -1639,25 +1683,46 @@ impl HybridCoordinator {
             }
         }
         if rrf_k.is_none() {
-            let mut section_counts: HashMap<(String, u64), usize> = HashMap::new();
-            for candidate in &results {
-                *section_counts
-                    .entry((candidate.file_path.clone(), candidate.section_id))
-                    .or_default() += 1;
+            let phrase_bonus = if query_features.quoted_phrases.is_empty() {
+                0.0
+            } else {
+                profile.phrase_match_bonus.max(0.0)
+            };
+            let rare_bonus = if query_features.rare_tokens.is_empty() {
+                0.0
+            } else {
+                profile.rare_term_bonus.max(0.0)
+            };
+            if phrase_bonus > 0.0 || rare_bonus > 0.0 {
+                for candidate in results.iter_mut().filter(|c| !c.text.is_empty()) {
+                    // The form the query's phrases and words were read from.
+                    let text = self.normalizer.normalize(&candidate.text);
+                    candidate.fused_score += phrase_bonus
+                        * compute_phrase_match_bonus(&text, &query_features.quoted_phrases);
+                    candidate.fused_score +=
+                        rare_bonus * compute_rare_term_bonus(&text, &query_features.rare_tokens);
+                }
             }
 
-            for candidate in &mut results {
-                candidate.fused_score += profile.phrase_match_bonus.max(0.0)
-                    * compute_phrase_match_bonus(&candidate.text, &query_features.quoted_phrases);
-                candidate.fused_score += profile.rare_term_bonus.max(0.0)
-                    * compute_rare_term_bonus(&candidate.text, &query_features.rare_tokens);
-                if section_counts
-                    .get(&(candidate.file_path.clone(), candidate.section_id))
-                    .copied()
-                    .unwrap_or(0)
-                    > 1
-                {
-                    candidate.fused_score += profile.section_coverage_bonus.max(0.0);
+            let section_bonus = profile.section_coverage_bonus.max(0.0);
+            if section_bonus > 0.0 {
+                // Section 0 is an unknown one: its lines are not known to share it.
+                let mut lines: HashMap<(&str, u64), usize> = HashMap::new();
+                for candidate in results.iter().filter(|c| c.section_id != 0) {
+                    *lines
+                        .entry((candidate.file_path.as_str(), candidate.section_id))
+                        .or_default() += 1;
+                }
+                let shared: Vec<bool> = results
+                    .iter()
+                    .map(|c| {
+                        lines
+                            .get(&(c.file_path.as_str(), c.section_id))
+                            .is_some_and(|&lines| lines > 1)
+                    })
+                    .collect();
+                for (candidate, _) in results.iter_mut().zip(shared).filter(|(_, shared)| *shared) {
+                    candidate.fused_score += section_bonus;
                 }
             }
         }
@@ -1868,11 +1933,13 @@ impl HybridCoordinator {
     /// drop every cached result — they were computed from the generation before.
     ///
     /// `Ok(None)` when no semantic index is configured; a configuration error for a
-    /// self-built one, which has no vector set to reload. Searches wait while the new generation
-    /// opens, which reads its small sections and maps its vectors: tens of milliseconds.
+    /// self-built one, which has no vector set to reload. Searches go on over the old generation while
+    /// the new one opens, which may build its key directory, and wait only for the swap.
     pub fn reload_semantic_vectors(&self) -> Result<Option<ReloadOutcome>, SemanticSearchError> {
-        let mut guard = self.semantic.write().unwrap_or_else(|e| e.into_inner());
-        let outcome = match guard.as_mut() {
+        // One reload at a time: the later one must not put back the earlier one's set.
+        let _indexing = self.indexing.lock().unwrap_or_else(|e| e.into_inner());
+        let guard = self.semantic.read().unwrap_or_else(|e| e.into_inner());
+        let next = match guard.as_ref() {
             None => return Ok(None),
             Some(SemanticSide::SelfBuilt(_)) => {
                 return Err(SemanticSearchError::Config(
@@ -1881,11 +1948,22 @@ impl HybridCoordinator {
                         .to_string(),
                 ))
             }
-            Some(SemanticSide::Official(index)) => index.reload_vectors()?,
+            Some(SemanticSide::Official(index)) => match index.open_next()? {
+                Some(set) => set,
+                None => {
+                    return Ok(Some(ReloadOutcome::Unchanged {
+                        generation: index.generation(),
+                    }))
+                }
+            },
         };
-        if matches!(outcome, ReloadOutcome::Reloaded { .. }) {
-            self.query_cache.invalidate();
-        }
+        drop(guard);
+        let mut guard = self.semantic.write().unwrap_or_else(|e| e.into_inner());
+        let Some(SemanticSide::Official(index)) = guard.as_mut() else {
+            return Ok(None);
+        };
+        let outcome = index.serve(next);
+        self.query_cache.invalidate();
         Ok(Some(outcome))
     }
 
@@ -1932,7 +2010,7 @@ impl HybridCoordinator {
 }
 
 /// Outcome of consulting the semantic path for one query.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct SemanticOutcome {
     candidates: Vec<SemanticCandidate>,
     /// Whether the semantic path ran and returned successfully. Finding nothing
@@ -1940,14 +2018,17 @@ struct SemanticOutcome {
     healthy: bool,
     /// Why it did not run, when it was expected to.
     failure: Option<String>,
+    /// Nothing asked of it failed, the foundational-books query included.
+    complete: bool,
 }
 
 impl SemanticOutcome {
-    fn ok(candidates: Vec<SemanticCandidate>) -> Self {
+    fn ok(candidates: Vec<SemanticCandidate>, complete: bool) -> Self {
         Self {
             candidates,
             healthy: true,
             failure: None,
+            complete,
         }
     }
 
@@ -1956,6 +2037,7 @@ impl SemanticOutcome {
             candidates: Vec::new(),
             healthy: false,
             failure: Some(reason),
+            complete: false,
         }
     }
 
@@ -1966,6 +2048,7 @@ impl SemanticOutcome {
             candidates: Vec::new(),
             healthy: false,
             failure: None,
+            complete: true,
         }
     }
 }
@@ -2973,13 +3056,15 @@ mod tests {
     fn a_query_cache_hit_is_observable_and_recorded() {
         let coordinator = HybridCoordinator::new(None);
         let candidates = vec![lexical(1, LINE_ONE, 10.0)];
+        let params = HybridSearchParams {
+            force_mode: Some(SearchMode::LexicalOnly),
+            ..Default::default()
+        };
 
         let first = coordinator
-            .search(LINE_ONE, candidates.clone(), &HybridSearchParams::default())
+            .search(LINE_ONE, candidates.clone(), &params)
             .unwrap();
-        let second = coordinator
-            .search(LINE_ONE, candidates, &HybridSearchParams::default())
-            .unwrap();
+        let second = coordinator.search(LINE_ONE, candidates, &params).unwrap();
 
         assert!(!first.telemetry.unwrap().cache_hit);
         assert!(second.telemetry.unwrap().cache_hit);
@@ -2987,6 +3072,42 @@ mod tests {
         assert_eq!(snapshot.total_searches, 2);
         assert_eq!(snapshot.cache_hits, 1);
         assert_eq!(snapshot.cache_misses, 1);
+    }
+
+    /// The bug: a search whose semantic path failed was cached, so the failure went on for the
+    /// cache's life after it was over.
+    #[test]
+    fn a_failed_semantic_search_is_not_cached() {
+        for mode in [SearchMode::SemanticOnly, SearchMode::Hybrid] {
+            // New ones each time: a query's vector stays cached once it was embedded.
+            let (broken_dir, working_dir) = (TempDir::new("failed"), TempDir::new("recovered"));
+            let coordinator = broken_coordinator(&broken_dir);
+            let working = indexed_coordinator(&working_dir);
+            let params = HybridSearchParams {
+                force_mode: Some(mode),
+                ..Default::default()
+            };
+            let search = || {
+                coordinator
+                    .search(LINE_ONE, vec![lexical(1, LINE_ONE, 10.0)], &params)
+                    .unwrap()
+            };
+            assert!(!search().semantic_available, "{mode}");
+            assert!(!search().telemetry.unwrap().cache_hit, "{mode}");
+            // What failed works again, with nothing telling the cache.
+            std::mem::swap(
+                &mut *coordinator.semantic.write().unwrap(),
+                &mut *working.semantic.write().unwrap(),
+            );
+            let recovered = search();
+            assert!(recovered.semantic_available, "{mode}");
+            assert_eq!(recovered.search_mode, mode);
+            assert!(search().telemetry.unwrap().cache_hit, "{mode}");
+            std::mem::swap(
+                &mut *coordinator.semantic.write().unwrap(),
+                &mut *working.semantic.write().unwrap(),
+            );
+        }
     }
 
     #[test]
@@ -4318,6 +4439,7 @@ mod tests {
                     LINE_ONE,
                     candidates.clone(),
                     &HybridSearchParams {
+                        force_mode: Some(SearchMode::LexicalOnly),
                         ranking: Some(RankingProfile {
                             bm25_saturation_k: k,
                             ..RankingProfile::default()
@@ -4333,6 +4455,66 @@ mod tests {
         assert!(!other.telemetry.as_ref().unwrap().cache_hit);
         assert_ne!(first.results[0].fused_score, other.results[0].fused_score);
         assert!(ranked_by(10.0).telemetry.unwrap().cache_hit);
+    }
+
+    /// Lines whose section is unknown (0: a keyed set's lines) are not lines of one section;
+    /// lines of a known one still get the bonus.
+    #[test]
+    fn the_section_bonus_needs_a_known_section() {
+        let coordinator = HybridCoordinator::new(None);
+        let features = analyze_query(LINE_ONE);
+        let scores = |section: u64, bonus: f32| -> Vec<f32> {
+            coordinator
+                .fuse_candidates(
+                    vec![],
+                    vec![
+                        semantic_hit(1, 0.9, "id:1", section, 1),
+                        semantic_hit(2, 0.8, "id:1", section, 2),
+                    ],
+                    FusionContext {
+                        alpha: 0.0,
+                        mode: SearchMode::SemanticOnly,
+                        profile: &RankingProfile {
+                            section_coverage_bonus: bonus,
+                            ..RankingProfile::default()
+                        },
+                        query_features: &features,
+                        query_facets: &[],
+                    },
+                )
+                .iter()
+                .map(|line| line.fused_score)
+                .collect()
+        };
+        assert_eq!(scores(0, 0.03), scores(0, 0.0));
+        let (with, without) = (scores(7, 0.03), scores(7, 0.0));
+        assert!(with.iter().zip(&without).all(|(a, b)| a > b), "{with:?}");
+    }
+
+    /// The phrase and rare-word bonuses find the query's words in a line written with points
+    /// and a Hebrew gershayim.
+    #[test]
+    fn the_text_bonuses_read_a_pointed_line_as_the_query() {
+        let coordinator = HybridCoordinator::new(None);
+        let score = |text: &str| {
+            coordinator
+                .search(
+                    "\"אמר רש״י\" בראשית",
+                    vec![lexical(1, text, 8.0)],
+                    &HybridSearchParams {
+                        force_mode: Some(SearchMode::LexicalOnly),
+                        profile: Some(SearchProfile::Best),
+                        ..Default::default()
+                    },
+                )
+                .unwrap()
+                .results[0]
+                .fused_score
+        };
+        let other = score("שורה אחרת לגמרי");
+        let plain = score("אמר רש\"י בראשית");
+        assert!((plain - other - 0.15).abs() < 1e-6, "{plain} {other}");
+        assert_eq!(score("אָמַר רַשִׁ״י בְּרֵאשִׁית"), plain);
     }
 
     const BASE_BOOK: &str = "otzaria/base/onkelos.txt";
@@ -4932,6 +5114,54 @@ mod tests {
             assert_eq!(coordinator.embedding_cache_stats().misses, before.misses);
             assert_eq!(coordinator.embedding_cache_stats().hits, before.hits + 1);
         }
+    }
+
+    /// Queries the model is given alike are one query: embedded once, and answered from the
+    /// query cache.
+    #[test]
+    fn queries_that_reach_the_model_alike_are_embedded_once() {
+        let dir = TempDir::new("one_model_input");
+        let coordinator = recipe_coordinator(&dir, 4);
+        coordinator.index_books(&[mock_book()]).unwrap().unwrap();
+        let params = HybridSearchParams {
+            force_mode: Some(SearchMode::SemanticOnly),
+            ..Default::default()
+        };
+        let search = |query: &str| coordinator.search(query, Vec::new(), &params).unwrap();
+        let first = search("הלכה");
+        let spaced = search("הלכה ");
+        assert_eq!(coordinator.embedding_cache_stats().size, 1);
+        assert!(!first.telemetry.as_ref().unwrap().cache_hit);
+        assert!(spaced.telemetry.as_ref().unwrap().cache_hit);
+        assert_eq!(ranked(&spaced), ranked(&first));
+
+        let cancel = CancellationToken::new();
+        let misses = coordinator.embedding_cache_stats().misses;
+        coordinator.embed_query_cached(" הלכה", &cancel).unwrap();
+        assert_eq!(coordinator.embedding_cache_stats().misses, misses);
+    }
+
+    /// A passage that comes again is not embedded again, and is never a query's vector.
+    #[test]
+    fn a_cached_passage_is_embedded_once_and_apart_from_the_queries() {
+        let dir = TempDir::new("cached_passages");
+        let coordinator = recipe_coordinator(&dir, 4);
+        let cancel = CancellationToken::new();
+        let expected = coordinator
+            .embed_passages(&[LINE_ONE, LINE_TWO], &cancel)
+            .unwrap();
+        let first = coordinator
+            .embed_passages_cached(&[LINE_ONE], &cancel)
+            .unwrap();
+        let both = coordinator
+            .embed_passages_cached(&[LINE_ONE, LINE_TWO], &cancel)
+            .unwrap();
+        assert_eq!(first[0], expected[0]);
+        assert_eq!(both, expected);
+        let stats = coordinator.embedding_cache_stats();
+        assert_eq!((stats.hits, stats.misses, stats.size), (1, 2, 2));
+        let query = coordinator.embed_query_cached(LINE_ONE, &cancel).unwrap();
+        assert_ne!(query, expected[0]);
     }
 
     #[test]

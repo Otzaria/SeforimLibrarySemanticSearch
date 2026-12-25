@@ -12,9 +12,10 @@
 use crate::catalog::{self, CatalogFile, CatalogProfile};
 use crate::engine::{install, InstallFiles, ModelSpec, LINE_TEXT_VERSION};
 use crate::error::{Error, Result};
-use crate::http::{rate_limited, upd, HttpClient, HttpRequest, HttpResponse, HttpsClient};
+use crate::http::{status_error, upd, HttpClient, HttpRequest, HttpsClient};
 use crate::locator::{
-    Candidate, Locator, VectorsFamily, VectorsFile, VectorsRelease, DELTA_CHAIN_MAX_BASE_SIZE_RATIO,
+    Candidate, Failure, Locator, VectorsFamily, VectorsFile, VectorsRelease,
+    DELTA_CHAIN_MAX_BASE_SIZE_RATIO,
 };
 use crate::model::{self, Installed};
 use crate::release_assets::{self, Extras, Retrain};
@@ -26,18 +27,21 @@ use otzaria_semantic_search::semantic::keyed_set::{
 };
 use otzaria_semantic_search::semantic::official_index::readable_store_for;
 use otzaria_semantic_search::semantic::segment_set::{self, ReleaseManifest, SetInfo};
-use otzaria_semantic_search::semantic::versioning::{IndexVersion, TextIdentity};
+use otzaria_semantic_search::semantic::versioning::{
+    IndexVersion, ModelIdentity, ModelPackage, TextIdentity,
+};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, LazyLock, Mutex};
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
 
 /// `PatchDownloader.defaultNetworkRetryDelays`: the waits before each new try of a download the
-/// network cut off.
+/// network cut off; from the first again once a try brought it further.
 pub const NETWORK_RETRY_DELAYS: [Duration; 3] = [
     Duration::from_secs(2),
     Duration::from_secs(5),
@@ -76,8 +80,9 @@ pub struct UpdateRequest {
     /// The client every request goes through; `None` is HTTPS on the network. A mirror
     /// answers the same URLs from elsewhere.
     pub client: Option<Arc<dyn HttpClient>>,
-    /// The waits before each new try of a download the network cut off; empty tries once. A
-    /// local source is never tried again (`retryDelays`).
+    /// The waits before each new try of a download the network cut off or its server failed,
+    /// from the first again once a try brought it further; empty tries once. A local source is
+    /// never tried again (`retryDelays`).
     pub network_retry_delays: Vec<Duration>,
     /// [`Update`] runs the check again after this while another install, or another app's
     /// check, holds the set (`_scheduleBusyRetry`); `None` fails with [`Error::Busy`] instead.
@@ -160,9 +165,10 @@ pub struct Progress {
     pub packages_total: usize,
     /// Releases installed.
     pub packages_done: usize,
-    /// Bytes to download: the model's missing files and the releases'.
+    /// Bytes to download: the model's missing files, the releases', and a key file or key
+    /// extras the set lost.
     pub bytes_total: u64,
-    /// Bytes downloaded.
+    /// Those of them on the device: downloaded, or left there by an interrupted check.
     pub bytes_done: u64,
     /// Why it failed, once it has.
     pub error: Option<String>,
@@ -186,7 +192,9 @@ pub struct PlannedRelease {
 /// What a check did: see [`Update::wait`].
 #[derive(Debug, Clone, Serialize)]
 pub struct UpdateOutcome {
-    /// Whether a release was installed.
+    /// Whether the installed set changed: a release was installed, or a key file or key extras
+    /// it had lost were fetched again (`packages` is then empty and `to` is `from`). An open
+    /// engine reloads to use it.
     pub updated: bool,
     /// The library version the vectors were for before; `None` when none were installed.
     pub from: Option<u32>,
@@ -194,7 +202,7 @@ pub struct UpdateOutcome {
     pub to: Option<u32>,
     /// The releases installed, in order.
     pub packages: Vec<PlannedRelease>,
-    /// Bytes downloaded.
+    /// Bytes downloaded; what an interrupted check left is not counted again.
     pub downloaded_bytes: u64,
     /// The host's version, when no vectors are published for it yet.
     pub unpublished_version: Option<u32>,
@@ -211,7 +219,8 @@ pub struct UpdateOutcome {
 pub struct UpdatePlan {
     /// The releases it would install, in order (a base, or a chain of deltas).
     pub releases: Vec<PlannedRelease>,
-    /// The bytes it would download: the model's missing files and the releases'.
+    /// The bytes it would download: the model's missing files, the releases', and a key file
+    /// or key extras the set lost.
     pub bytes: u64,
     /// Of those, the model's (0 when the model it needs is installed).
     pub model_bytes: u64,
@@ -255,8 +264,8 @@ fn net(e: impl std::fmt::Display) -> Error {
     Error::Network(e.to_string())
 }
 
-/// Why a download stopped: cut off by the network (`isTransientNetworkError`), worth another
-/// try from where it got to, or failed for good.
+/// Why a download stopped: cut off by the network (`isTransientNetworkError`) or failed by its
+/// server, worth another try from where it got to, or failed for good.
 enum Fetch {
     Interrupted(String),
     Failed(Error),
@@ -268,37 +277,72 @@ impl From<Error> for Fetch {
     }
 }
 
-/// Appends `url`'s bytes from `part`'s current length on (an HTTP range).
+/// A download under way: its file, how much of it is there, and the hash of that, taken as it
+/// is written.
+struct Part {
+    path: PathBuf,
+    len: u64,
+    hasher: Sha256,
+}
+
+impl Part {
+    /// The part at `path`, with what an earlier check left in it.
+    fn open(path: PathBuf, cancel: &CancellationToken) -> Result<Self> {
+        let (hasher, len) = if path.exists() {
+            hash_of(&path, cancel)?
+        } else {
+            (Sha256::new(), 0)
+        };
+        Ok(Self { path, len, hasher })
+    }
+
+    fn sha256(&self) -> String {
+        hex(&self.hasher.clone().finalize())
+    }
+
+    /// Forgets what it holds; the next write is from the start.
+    fn restart(&mut self) {
+        self.len = 0;
+        self.hasher = Sha256::new();
+    }
+}
+
+/// Appends `url`'s bytes from `part`'s length on (an HTTP range); `on_read` gets the bytes each
+/// read brought, and the part's length after it.
 fn fetch_into(
     client: &dyn HttpClient,
     url: &str,
-    part: &Path,
-    on_bytes: &mut dyn FnMut(u64),
+    part: &mut Part,
+    on_read: &mut dyn FnMut(u64, u64),
     cancel: &CancellationToken,
 ) -> std::result::Result<(), Fetch> {
-    let mut offset = fs::metadata(part).map(|m| m.len()).unwrap_or(0);
     let mut request = HttpRequest::get(url);
-    if offset > 0 {
-        request = request.header("Range", format!("bytes={offset}-"));
+    if part.len > 0 {
+        request = request.header("Range", format!("bytes={}-", part.len));
     }
     let response = client
         .send(&request)
         .map_err(|e| Fetch::Interrupted(format!("GET {url}: {e}")))?;
     if !(200..300).contains(&response.status) {
-        return Err(status_error(&response, url).into());
+        return Err(match status_error(&response, url) {
+            Error::Network(message) => Fetch::Interrupted(message),
+            refused => Fetch::Failed(refused),
+        });
     }
-    if offset > 0 && response.status != 206 {
-        offset = 0; // the server sent the whole file
+    if part.len > 0 && response.status != 206 {
+        // The server sent the whole file.
+        part.restart();
+        on_read(0, 0);
     }
     let mut reader = response.body;
     let mut out = OpenOptions::new()
         .create(true)
         .write(true)
         .truncate(false)
-        .open(part)
-        .map_err(|e| local(format!("cannot write {}: {e}", part.display())))?;
-    out.set_len(offset).map_err(local)?;
-    out.seek(SeekFrom::Start(offset)).map_err(local)?;
+        .open(&part.path)
+        .map_err(|e| local(format!("cannot write {}: {e}", part.path.display())))?;
+    out.set_len(part.len).map_err(local)?;
+    out.seek(SeekFrom::Start(part.len)).map_err(local)?;
     let mut buf = vec![0u8; 1 << 20];
     loop {
         if cancel.is_cancelled() {
@@ -311,18 +355,21 @@ fn fetch_into(
             break;
         }
         out.write_all(&buf[..n]).map_err(local)?;
-        on_bytes(n as u64);
+        part.hasher.update(&buf[..n]);
+        part.len += n as u64;
+        on_read(n as u64, part.len);
     }
     Ok(out.sync_all().map_err(local)?)
 }
 
 /// `_withNetworkRetry`: [`fetch_into`] again from where it got to after each wait in `delays`
-/// while the network cuts it off; then the network's error.
+/// while the network cuts it off or its server fails; then the network's error. A try that
+/// brought the part further starts the waits over.
 fn fetch_with_retries(
     client: &dyn HttpClient,
     url: &str,
-    part: &Path,
-    on_bytes: &mut dyn FnMut(u64),
+    part: &mut Part,
+    on_read: &mut dyn FnMut(u64, u64),
     cancel: &CancellationToken,
     delays: &[Duration],
 ) -> Result<()> {
@@ -332,13 +379,18 @@ fn fetch_with_retries(
         delays
     };
     let mut attempt = 0;
+    let mut furthest = part.len;
     loop {
-        match fetch_into(client, url, part, on_bytes, cancel) {
+        match fetch_into(client, url, part, on_read, cancel) {
             Ok(()) => return Ok(()),
             Err(Fetch::Failed(error)) => return Err(error),
             Err(Fetch::Interrupted(message)) => {
                 if cancel.is_cancelled() {
                     return Err(Error::Cancelled);
+                }
+                if part.len > furthest {
+                    furthest = part.len;
+                    attempt = 0;
                 }
                 let Some(&delay) = delays.get(attempt) else {
                     return Err(net(message));
@@ -369,39 +421,31 @@ fn wait(delay: Duration, cancel: &CancellationToken) -> Result<()> {
     Ok(())
 }
 
-fn sha256_of(path: &Path) -> Result<String> {
+/// The hash of the file at `path` so far as it goes, and its length.
+fn hash_of(path: &Path, cancel: &CancellationToken) -> Result<(Sha256, u64)> {
     let mut file = File::open(path).map_err(local)?;
     let mut hasher = Sha256::new();
+    let mut len = 0;
     let mut buf = vec![0u8; 1 << 20];
     loop {
+        if cancel.is_cancelled() {
+            return Err(Error::Cancelled);
+        }
         let n = file.read(&mut buf).map_err(local)?;
         if n == 0 {
-            break;
+            return Ok((hasher, len));
         }
         hasher.update(&buf[..n]);
+        len += n as u64;
     }
-    Ok(hasher
-        .finalize()
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect())
 }
 
-/// `SemanticDownloadClient`: GitHub's rate limit (a bare 429 included) says when to come back;
-/// a timeout or a server error is the network's; anything else is the file's.
-fn status_error(response: &HttpResponse, url: &str) -> Error {
-    if let Some(reset_at) = response.rate_limit(SystemTime::now()) {
-        return rate_limited(reset_at, url);
-    }
-    if response.status == 429 {
-        return rate_limited(None, url);
-    }
-    let message = format!("GET {url}: HTTP {}", response.status);
-    if response.status == 408 || response.status >= 500 {
-        net(message)
-    } else {
-        upd(message)
-    }
+fn sha256_of(path: &Path, cancel: &CancellationToken) -> Result<String> {
+    Ok(hex(&hash_of(path, cancel)?.0.finalize()))
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 /// A file to fetch: where, how big, and its SHA-256.
@@ -425,6 +469,8 @@ struct Fetcher<'a> {
     client: &'a dyn HttpClient,
     incoming: &'a Path,
     progress: &'a Mutex<Progress>,
+    /// The bytes that came over the network.
+    downloaded: &'a AtomicU64,
     cancel: &'a CancellationToken,
     retry_delays: &'a [Duration],
 }
@@ -445,42 +491,47 @@ impl Fetcher<'_> {
         }
         let done = self.incoming.join(format!("dl-{sha}"));
         let part = self.incoming.join(format!("dl-{sha}.part"));
-        if done.exists() && sha256_of(&done)? == sha {
+        if done.exists() && sha256_of(&done, self.cancel)? == sha {
             self.add(file.size);
             return Ok(done);
         }
+        let mut part = Part::open(part, self.cancel)?;
         // A whole or overlong part (a check cut short, a server that sent too much): a range
         // from its end would be refused, so its hash settles it.
-        if fs::metadata(&part).is_ok_and(|m| m.len() >= file.size) {
-            if sha256_of(&part)? == sha {
-                fs::rename(&part, &done).map_err(local)?;
+        if part.len > 0 && part.len >= file.size {
+            if part.sha256() == sha {
+                fs::rename(&part.path, &done).map_err(local)?;
                 self.add(file.size);
                 return Ok(done);
             }
-            fs::remove_file(&part).map_err(local)?;
+            part.restart();
         }
-        self.add(
-            fs::metadata(&part)
-                .map(|m| m.len().min(file.size))
-                .unwrap_or(0),
-        );
+        // What the file counts for in the progress: what is there of it.
+        let mut counted = part.len;
+        self.add(counted);
         fetch_with_retries(
             self.client,
             file.url,
-            &part,
-            &mut |n| self.add(n),
+            &mut part,
+            &mut |read, len| {
+                self.downloaded.fetch_add(read, Ordering::Relaxed);
+                let len = len.min(file.size);
+                let mut progress = self.progress.lock().unwrap_or_else(|e| e.into_inner());
+                progress.bytes_done = progress.bytes_done.saturating_sub(counted) + len;
+                counted = len;
+            },
             self.cancel,
             self.retry_delays,
         )?;
-        let actual = sha256_of(&part)?;
+        let actual = part.sha256();
         if actual != sha {
-            let _ = fs::remove_file(&part);
+            let _ = fs::remove_file(&part.path);
             return Err(upd(format!(
                 "{}: SHA-256 is {actual}, published {sha}",
                 file.url
             )));
         }
-        fs::rename(&part, &done).map_err(local)?;
+        fs::rename(&part.path, &done).map_err(local)?;
         Ok(done)
     }
 
@@ -519,7 +570,7 @@ impl Fetcher<'_> {
             .as_ref()
             .map(|ivf| ivf.index.sha256.to_lowercase());
         if out.exists() {
-            if expected.is_some() && Some(sha256_of(&out)?) == expected {
+            if expected.is_some() && Some(sha256_of(&out, self.cancel)?) == expected {
                 self.add(release.download_size());
                 return Ok(out);
             }
@@ -605,7 +656,7 @@ impl PendingRetrain {
     }
 
     /// Installed on the set; its files are removed once it is, the record too when it is
-    /// broken.
+    /// broken. Without room for the indexes it writes again it stays pending.
     fn install(
         &self,
         vectors_dir: &Path,
@@ -627,7 +678,20 @@ impl PendingRetrain {
             &line_keys::DirectorySource::new(),
             cancel,
         )
-        .map_err(Error::from);
+        .map_err(|error| match Error::from(error) {
+            // The disk filled up under it: how much it lacks, when that can be told.
+            Error::Io(message) => {
+                let set = keyed_set::info(vectors_dir).ok().flatten();
+                let needed = set.map_or(0, |info| info.bytes_on_disk);
+                match free_space(vectors_dir) {
+                    Some(available) if available < needed => {
+                        Error::InsufficientSpace { needed, available }
+                    }
+                    _ => Error::Io(message),
+                }
+            }
+            error => error,
+        });
         match &installed {
             Ok(_) => {
                 for path in [centroids, assignment, incoming.join(PENDING_RETRAIN)] {
@@ -827,38 +891,61 @@ fn prune_keys(vectors_dir: &Path, keep: &[Option<u32>]) {
     }
 }
 
-/// The profile's model, downloaded and installed when no installed one is the profile's
-/// (`_ensureModel`); the second value says whether it was downloaded.
+/// The package of `family` the engine downloads.
+fn default_package(family: &ModelIdentity) -> &ModelPackage {
+    family
+        .query_packages
+        .iter()
+        .find(|p| p.quantization == model::DEFAULT_PRECISION)
+        .expect("a catalogue profile has an int8 package")
+}
+
+/// The files of the profile's model still to download (`_missingModelFiles`): those an earlier
+/// check did not leave whole; `None` when the model is installed.
+fn missing_model_files<'a>(
+    vectors_dir: &Path,
+    profile: &'a CatalogProfile,
+    cancel: &CancellationToken,
+) -> Result<Option<Vec<&'a CatalogFile>>> {
+    if model::choose(&model::installed(vectors_dir), &profile.identity).is_some() {
+        return Ok(None);
+    }
+    let staging = model::staging_dir(vectors_dir, &default_package(&profile.identity).checksum);
+    let mut missing = Vec::new();
+    for file in profile.files() {
+        let there = staging.join(&file.name);
+        let whole = fs::metadata(&there).is_ok_and(|m| m.len() == file.size)
+            && sha256_of(&there, cancel)? == file.sha256;
+        if !whole {
+            missing.push(file);
+        }
+    }
+    Ok(Some(missing))
+}
+
+/// The profile's model, its `missing` files ([`missing_model_files`]) downloaded and the model
+/// installed when no installed one is the profile's (`_ensureModel`); the second value says
+/// whether it was installed now.
 fn ensure_model(
     vectors_dir: &Path,
     profile: &CatalogProfile,
+    missing: Option<&[&CatalogFile]>,
     fetcher: &Fetcher<'_>,
 ) -> Result<(Installed, bool)> {
     let family = &profile.identity;
     if let Some(found) = model::choose(&model::installed(vectors_dir), family) {
         return Ok((found.clone(), false));
     }
-    let package = family
-        .query_packages
-        .iter()
-        .find(|p| p.quantization == model::DEFAULT_PRECISION)
-        .expect("a catalogue profile has an int8 package");
-    let files = profile.files();
+    let package = default_package(family);
     let staging = model::staging(vectors_dir, &package.checksum)?;
-    for file in &files {
-        let target = staging.join(&file.name);
-        if fs::metadata(&target).is_ok_and(|m| m.len() == file.size)
-            && sha256_of(&target)? == file.sha256
-        {
-            continue;
-        }
+    for file in missing.unwrap_or_default() {
         let url = profile.url_of(file);
         let path = fetcher.verified(Remote {
             url: &url,
             size: file.size,
             sha256: &file.sha256,
         })?;
-        fs::rename(&path, &target).map_err(local)?;
+        fs::rename(&path, staging.join(&file.name)).map_err(local)?;
     }
     if fetcher.cancel.is_cancelled() {
         return Err(Error::Cancelled);
@@ -877,15 +964,6 @@ fn ensure_model(
         &license,
     )?;
     Ok((installed, true))
-}
-
-/// The bytes of the profile's model still to download.
-fn missing_model_bytes(vectors_dir: &Path, profile: &CatalogProfile) -> u64 {
-    if model::choose(&model::installed(vectors_dir), &profile.identity).is_some() {
-        0
-    } else {
-        profile.files().iter().map(|f| f.size).sum()
-    }
 }
 
 /// What a release downloads: its manifest's files and what it carries beside them.
@@ -918,26 +996,174 @@ fn candidate(profile: &CatalogProfile) -> Candidate {
     }
 }
 
+/// An error met while opening the set: `Ok` when its files are damaged or gone, which a
+/// download mends; this device's (access denied, too many open files) otherwise.
+fn damage(error: SemanticSearchError) -> Result<()> {
+    if error.is_damage() {
+        log::warn!("The vector set does not open: {error}");
+        return Ok(());
+    }
+    Err(match Error::from(error) {
+        Error::Engine(error) => local(format!("the vector set cannot be read: {error}")),
+        error => error,
+    })
+}
+
+/// An error when `path` is there and this device cannot open it.
+fn readable(path: &Path) -> Result<()> {
+    match File::open(path) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            Err(local(format!("cannot read {}: {e}", path.display())))
+        }
+        _ => Ok(()),
+    }
+}
+
 /// Whether this build opens the set `info` describes, as `Engine::open` checks before it
-/// reads a vector: its line recipe and key function, a store it reads, and the key file of
-/// its version.
-fn opens(vectors_dir: &Path, info: &SetInfo) -> bool {
+/// reads a vector: its line recipe and key function, a store it reads, and its indexes, each
+/// there and whole. An error when this device cannot say, as when it may not read a file.
+fn opens(vectors_dir: &Path, info: &SetInfo) -> Result<bool> {
+    #[cfg(any(test, feature = "test-support"))]
+    if NO_SET_OPENS.with(std::cell::Cell::get) {
+        return Ok(false);
+    }
     let identity = &info.identity;
     let expected = IndexVersion {
         text: TextIdentity::with_line_text_version(LINE_TEXT_VERSION),
         model: identity.model.clone(),
         store: readable_store_for(&identity.store),
     };
-    let keys = crate::resolver::key_file_path(vectors_dir, info.library_version);
-    identity.validate_complete().is_ok()
-        && identity.is_compatible(&expected)
-        && line_keys::KeyFile::open(&keys)
-            .is_ok_and(|file| file.library_version() == info.library_version)
+    if identity.validate_complete().is_err() || !identity.is_compatible(&expected) {
+        return Ok(false);
+    }
+    match KeyedSet::open_without_recovery(vectors_dir) {
+        Ok(set) if info.recovered_from_previous || !set.info().recovered_from_previous => Ok(true),
+        // `PREVIOUS` served in place of the generation `info` describes.
+        Ok(_) => {
+            for segment in &info.segments {
+                let index = vectors_dir
+                    .join("segments")
+                    .join(format!("{}.ivf.faiss", segment.id));
+                readable(&index)?;
+            }
+            Ok(false)
+        }
+        Err(error) => damage(error).map(|()| false),
+    }
+}
+
+/// Written in a set's folder when a base was installed over a set that did not open and the
+/// set still does not: which base, and by which build. That build does not download that base
+/// again; another build, or another base, is tried.
+const UNOPENED_BASE: &str = "base-unopened.json";
+
+fn unopened_base(base: &VectorsRelease) -> String {
+    serde_json::json!({
+        "manifest_sha256": base.published_manifest_sha256,
+        "build": env!("CARGO_PKG_VERSION"),
+    })
+    .to_string()
+}
+
+fn does_not_open(base: &VectorsRelease) -> Error {
+    upd(format!(
+        "{} was installed and does not open; it is not downloaded again",
+        base.release_tag
+    ))
+}
+
+/// Whether the key file or key extras `read` are there, whole, and library `version`'s; an
+/// error when this device cannot read them.
+fn is_whole(
+    what: &str,
+    read: std::result::Result<u32, line_keys::Error>,
+    version: u32,
+) -> Result<bool> {
+    use std::io::ErrorKind::{InvalidData, InvalidInput, NotFound, UnexpectedEof};
+    match read {
+        Ok(held) => Ok(held == version),
+        Err(error) => match error.io_kind() {
+            // An empty file cannot be mapped: invalid input.
+            None | Some(NotFound | UnexpectedEof | InvalidData | InvalidInput) => {
+                log::warn!("The {what} of library {version}: {error}");
+                Ok(false)
+            }
+            Some(_) => Err(local(format!("{what}: {error}"))),
+        },
+    }
+}
+
+/// Writes a release's downloaded file into `keys/`: [`stage_keys`] or [`stage_extras`].
+type Stage = fn(&Path, &VectorsRelease, &Path) -> Result<Staged>;
+
+/// Which of the files that tie the set's vectors to lines are lost or damaged: the key file
+/// (without which the engine opens no set), and the key extras (without which its short lines
+/// are not found). `whole` reads the key file through, as a key delta over it needs.
+struct Lost {
+    keys: bool,
+    extras: bool,
+}
+
+impl Lost {
+    fn of(vectors_dir: &Path, version: u32, whole: bool) -> Result<Self> {
+        let keys = line_keys::KeyFile::open(&crate::resolver::key_file_path(vectors_dir, version))
+            .and_then(|file| {
+                if whole {
+                    file.verify()?;
+                }
+                Ok(file.library_version())
+            });
+        let extras = line_keys::Extras::read(&crate::resolver::extras_path(vectors_dir, version))
+            .map(|extras| extras.library_version);
+        Ok(Self {
+            keys: !is_whole("key file", keys, version)?,
+            extras: !is_whole("key extras", extras, version)?,
+        })
+    }
+
+    fn any(&self) -> bool {
+        self.keys || self.extras
+    }
+
+    /// The lost ones among `base`'s files, and what writes each.
+    fn files(&self, base: Extras) -> Vec<(VectorsFile, Stage)> {
+        let keys = self.keys.then_some((base.keys, stage_keys as Stage));
+        let extras = self
+            .extras
+            .then_some((base.key_extras, stage_extras as Stage));
+        keys.into_iter().chain(extras).collect()
+    }
+}
+
+impl std::fmt::Display for Lost {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match (self.keys, self.extras) {
+            (true, true) => "key file and key extras",
+            (true, false) => "key file",
+            _ => "key extras",
+        })
+    }
+}
+
+/// The lost files of the installed version, to be fetched again from its base release.
+struct Refetch {
+    base: VectorsRelease,
+    files: Vec<(VectorsFile, Stage)>,
+    /// The key directory built over them.
+    directory: u64,
 }
 
 #[cfg(any(test, feature = "test-support"))]
 thread_local! {
     static FREE_SPACE: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+    static NO_SET_OPENS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Makes checks on this thread find that no set opens.
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub fn set_no_set_opens_for_tests(none: bool) {
+    NO_SET_OPENS.with(|opens| opens.set(none));
 }
 
 /// Makes checks on this thread see `bytes` free (`None` is the disk's own answer).
@@ -955,20 +1181,27 @@ fn free_space(dir: &Path) -> Option<u64> {
     otzaria_semantic_search::semantic::segment_set::space::available(dir)
 }
 
-/// The bytes still to download of `files`: a whole download counts as had, a partial one for
-/// what it holds.
-fn still_to_download<'a>(incoming: &Path, files: impl Iterator<Item = &'a VectorsFile>) -> u64 {
+/// The bytes still to download of `files` (each its SHA-256 and size): a whole download counts
+/// as had, a partial one for what it holds.
+fn still_to_download<'a>(incoming: &Path, files: impl Iterator<Item = (&'a str, u64)>) -> u64 {
     files
-        .map(|file| {
-            let sha = file.sha256.to_ascii_lowercase();
+        .map(|(sha256, size)| {
+            let sha = sha256.to_ascii_lowercase();
             let have = if incoming.join(format!("dl-{sha}")).exists() {
-                file.size
+                size
             } else {
                 fs::metadata(incoming.join(format!("dl-{sha}.part"))).map_or(0, |m| m.len())
             };
-            file.size.saturating_sub(have)
+            size.saturating_sub(have)
         })
         .sum()
+}
+
+/// About what the key directory (`gen-N/keys.okd`, [`line_keys::directory`]) over a key file
+/// and key extras of these sizes takes: its 2^20 buckets, 12 bytes a window (one is at least 9
+/// of the key file's), a bit a code, and the pairs of the extras.
+fn directory_bytes(keys: u64, extras: u64) -> u64 {
+    (4 << 20) + keys.div_ceil(9) * 12 + keys / 64 + extras
 }
 
 /// What `plan` writes, beyond what is on disk: its downloads still to come (the manifest's
@@ -976,7 +1209,8 @@ fn still_to_download<'a>(incoming: &Path, files: impl Iterator<Item = &'a Vector
 /// index, and the key file and key extras each writes into `keys/`. A key delta's result is
 /// taken as the key file it applies to and the delta together; a base's key file is moved into
 /// place, not copied. A retrain writes the set's indexes again beside the ones it relists:
-/// `set_bytes`, the set's before the plan, and those the plan adds.
+/// `set_bytes`, the set's before the plan, and those the plan adds. Each generation builds its
+/// key directory: the two largest count, as a flip collects all but it and the one before.
 fn space_needed(
     vectors_dir: &Path,
     incoming: &Path,
@@ -987,44 +1221,50 @@ fn space_needed(
     let mut keys = None;
     let mut extras_len = None;
     let mut indexes = set_bytes;
-    plan.iter()
-        .map(|(release, extras)| {
-            let assets = extras.iter().flat_map(Extras::files);
-            let downloads = still_to_download(incoming, release.files.iter().chain(assets));
-            indexes =
-                release.segment_uncompressed_size + if release.is_delta() { indexes } else { 0 };
-            let relisted = if extras.as_ref().is_some_and(|e| e.retrain.is_some()) {
-                indexes
-            } else {
-                0
-            };
-            let (keys_asset, extras_asset) = extras
-                .as_ref()
-                .map_or((0, 0), |e| (e.keys.size, e.key_extras.size));
-            let from = release.from_library_version;
-            let written = if release.is_delta() {
-                let k = keys
-                    .unwrap_or_else(|| len(crate::resolver::key_file_path(vectors_dir, from)))
-                    + keys_asset;
-                let x = extras_len
-                    .unwrap_or_else(|| len(crate::resolver::extras_path(vectors_dir, from)))
-                    + extras_asset;
-                keys = Some(k);
-                extras_len = Some(x);
-                k + x
-            } else {
-                keys = Some(keys_asset);
-                extras_len = Some(extras_asset);
-                extras_asset
-            };
-            downloads + release.segment_uncompressed_size + written + relisted
-        })
-        .sum()
+    let mut directories = Vec::new();
+    let mut needed = 0;
+    for (release, extras) in plan {
+        let assets = extras.iter().flat_map(Extras::files);
+        let files = release.files.iter().chain(assets);
+        needed += still_to_download(incoming, files.map(|f| (f.sha256.as_str(), f.size)));
+        needed += release.segment_uncompressed_size;
+        indexes = release.segment_uncompressed_size + if release.is_delta() { indexes } else { 0 };
+        let Some(extras) = extras else {
+            continue;
+        };
+        let (keys_asset, extras_asset) = (extras.keys.size, extras.key_extras.size);
+        let from = release.from_library_version;
+        let (k, x) = if release.is_delta() {
+            let k = keys.unwrap_or_else(|| len(crate::resolver::key_file_path(vectors_dir, from)))
+                + keys_asset;
+            let x = extras_len
+                .unwrap_or_else(|| len(crate::resolver::extras_path(vectors_dir, from)))
+                + extras_asset;
+            needed += k + x;
+            (k, x)
+        } else {
+            needed += extras_asset;
+            (keys_asset, extras_asset)
+        };
+        (keys, extras_len) = (Some(k), Some(x));
+        directories.push(directory_bytes(k, x));
+        if extras.retrain.is_some() {
+            needed += indexes;
+            directories.push(directory_bytes(k, x));
+        }
+    }
+    directories.sort_unstable();
+    needed + directories.iter().rev().take(2).sum::<u64>()
 }
 
-/// `_ensureDiskSpace`: all that the plan writes ([`space_needed`]) must fit before anything is
-/// fetched. Where the free space cannot be told, the install finds out.
-fn ensure_disk_space(vectors_dir: &Path, incoming: &Path, plan: &[&VectorsRelease]) -> Result<()> {
+/// `_ensureDiskSpace`: all that the plan writes ([`space_needed`]), and `beside` it, must fit
+/// before anything is fetched. Where the free space cannot be told, the install finds out.
+fn ensure_disk_space(
+    vectors_dir: &Path,
+    incoming: &Path,
+    plan: &[&VectorsRelease],
+    beside: u64,
+) -> Result<()> {
     let Some(available) = free_space(incoming) else {
         return Ok(());
     };
@@ -1036,7 +1276,7 @@ fn ensure_disk_space(vectors_dir: &Path, incoming: &Path, plan: &[&VectorsReleas
         .ok()
         .flatten()
         .map_or(0, |info| info.bytes_on_disk);
-    let needed = space_needed(vectors_dir, incoming, &plan, set_bytes);
+    let needed = beside + space_needed(vectors_dir, incoming, &plan, set_bytes);
     if available < needed {
         return Err(Error::InsufficientSpace { needed, available });
     }
@@ -1058,10 +1298,17 @@ fn download_stems(release: &VectorsRelease) -> Vec<String> {
         .collect()
 }
 
-/// `_removeForeignDownloads`: everything in `incoming` but `plan`'s downloads, partial ones
-/// kept for resuming.
-fn remove_foreign_downloads(incoming: &Path, plan: &[&VectorsRelease]) {
-    let keep: Vec<String> = plan.iter().flat_map(|r| download_stems(r)).collect();
+/// `_removeForeignDownloads`: everything in `incoming` but `plan`'s downloads and those of the
+/// SHA-256s `beside` it, partial ones kept for resuming.
+fn remove_foreign_downloads(incoming: &Path, plan: &[&VectorsRelease], beside: &[&str]) {
+    let beside = beside
+        .iter()
+        .map(|sha| format!("dl-{}", sha.to_ascii_lowercase()));
+    let keep: Vec<String> = plan
+        .iter()
+        .flat_map(|r| download_stems(r))
+        .chain(beside)
+        .collect();
     let Ok(entries) = fs::read_dir(incoming) else {
         return;
     };
@@ -1164,6 +1411,10 @@ impl Job<'_> {
                 manifest: &manifest_path,
                 published_sha256: Some(release.published_manifest_sha256.clone()),
                 ivf_index: &ivf_index,
+                // Taken as downloaded, and the release's SHA-256 is the manifest's.
+                ivf_index_verified: manifest.ivf.as_ref().is_some_and(|ivf| {
+                    matches!(&release.files[..], [file] if file.sha256.eq_ignore_ascii_case(&ivf.index.sha256))
+                }),
                 ivf_rotation: ivf_rotation.as_deref(),
                 cancel: self.fetcher.cancel,
             })
@@ -1216,8 +1467,8 @@ impl Job<'_> {
             None => vec![base],
         };
         let incoming = self.fetcher.incoming;
-        remove_foreign_downloads(incoming, &plan);
-        ensure_disk_space(&self.request.vectors_dir, incoming, &plan)?;
+        remove_foreign_downloads(incoming, &plan, &[]);
+        ensure_disk_space(&self.request.vectors_dir, incoming, &plan, 0)?;
         for (step, release) in plan.iter().enumerate() {
             match self.install_step(release, version) {
                 Ok((reached, retrain)) => {
@@ -1234,7 +1485,7 @@ impl Job<'_> {
                         p.current_version = version;
                     });
                     if plan.len() > 1 {
-                        remove_foreign_downloads(incoming, &plan[step + 1..]);
+                        remove_foreign_downloads(incoming, &plan[step + 1..], &[]);
                     }
                 }
                 Err(error) if chain.is_some() && is_broken_delta(&error) => {
@@ -1250,7 +1501,7 @@ impl Job<'_> {
                 Err(error) => return Err(error),
             }
         }
-        remove_foreign_downloads(incoming, &[]);
+        remove_foreign_downloads(incoming, &[], &[]);
         Ok(version)
     }
 }
@@ -1365,19 +1616,20 @@ pub fn check_for_updates(
     set(&|p| p.phase = UpdatePhase::Index);
     let vectors_dir = &request.vectors_dir;
     let client = request.client();
-    let store = catalog::refreshed(
+    let (store, catalog_error) = catalog::refreshed(
         vectors_dir,
         &request.catalog_url,
         client.as_ref(),
         !read_only,
     );
-    let profile = store
-        .preferred()
-        .cloned()
-        .ok_or_else(|| match &store.current {
-            None => upd("no model catalogue could be read"),
-            Some(_) => upd("the model catalogue recommends no model"),
-        })?;
+    let Some(profile) = store.preferred().cloned() else {
+        return Err(match (&store.current, catalog_error) {
+            (None, Some(offline @ (Error::Network(_) | Error::RateLimited { .. }))) => offline,
+            (None, Some(error)) => upd(format!("no model catalogue could be read: {error}")),
+            (None, None) => upd("no model catalogue could be read"),
+            (Some(_), _) => upd("the model catalogue recommends no model"),
+        });
+    };
     if cancel.is_cancelled() {
         return Err(Error::Cancelled);
     }
@@ -1387,15 +1639,23 @@ pub fn check_for_updates(
     // kept as up to date; a damaged one counts as absent.
     let (set_info, repair) = match keyed_set::info(vectors_dir) {
         Ok(info) => {
-            let repair = info.as_ref().is_some_and(|i| !opens(vectors_dir, i));
+            let repair = match &info {
+                Some(info) => !opens(vectors_dir, info)?,
+                None => false,
+            };
             (info, repair)
         }
         Err(SemanticSearchError::VectorStore(VectorStoreError::Corrupted { reason })) => {
+            readable(&vectors_dir.join("CURRENT"))?;
             log::warn!("The vector set is replaced by a base: {reason}");
             (None, true)
         }
         Err(error) => return Err(error.into()),
     };
+    let unopened = vectors_dir.join(UNOPENED_BASE);
+    if !repair && !request.check_only {
+        let _ = fs::remove_file(&unopened);
+    }
     let repair = repair || retrain_broken;
     let current = set_info.as_ref().map(|info| info.library_version);
     let version = request.library_version;
@@ -1439,15 +1699,68 @@ pub fn check_for_updates(
             Some(r) => release = Some(r),
         }
     }
+    if let Some(base) = release.as_ref().filter(|_| repair) {
+        if fs::read_to_string(&unopened).is_ok_and(|tried| tried == unopened_base(base)) {
+            return Err(does_not_open(base));
+        }
+    }
+    // The key file and key extras of the installed version, from its base release: what a
+    // delta applies to too, and the same files however the set came to that version.
+    let lost = match &set_info {
+        Some(info) if !repair && installed_is_preferred => {
+            let lost = Lost::of(vectors_dir, info.library_version, release.is_some())?;
+            lost.any().then_some((info, lost))
+        }
+        _ => None,
+    };
+    let patchable = lost.is_none();
+    let mut refetch = None;
+    if let Some((info, lost)) = lost {
+        let installed = info.library_version;
+        log::warn!("The {lost} of library {installed} are fetched again");
+        let found = match locator.find_for_library_version(
+            installed,
+            request.library_tag.as_deref(),
+            &[candidate(&profile)],
+        ) {
+            Ok(found) => found,
+            Err(error @ (Failure::Network(_) | Failure::RateLimited { .. })) => {
+                return Err(error.into())
+            }
+            Err(error) => {
+                log::warn!("the release of library {installed}: {error}");
+                None
+            }
+        };
+        if let Some(base) = found {
+            let same = base.identity_digest == info.identity_digest;
+            match release_assets::extras(&base) {
+                Ok(extras) if same => {
+                    refetch = Some(Refetch {
+                        directory: directory_bytes(extras.keys.size, extras.key_extras.size),
+                        files: lost.files(extras),
+                        base,
+                    });
+                }
+                // The host's version, published anew: its base brings its own.
+                _ if installed == version && release.is_none() => release = Some(base),
+                _ => {}
+            }
+        }
+        if refetch.is_none() && release.is_none() {
+            return Err(upd(format!(
+                "the {lost} of library {installed}: missing or damaged, and no release holds them"
+            )));
+        }
+    }
+    let patchable = patchable || refetch.is_some();
+    let downloaded = AtomicU64::new(0);
     let outcome = |model, packages: Vec<PlannedRelease>, to| UpdateOutcome {
         updated: !packages.is_empty(),
         from: current,
         to,
         packages,
-        downloaded_bytes: progress
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .bytes_done,
+        downloaded_bytes: downloaded.load(Ordering::Relaxed),
         unpublished_version,
         model,
         plan: None,
@@ -1458,6 +1771,7 @@ pub fn check_for_updates(
     let chain = match (&release, &set_info) {
         (Some(release), Some(info))
             if !repair
+                && patchable
                 && installed_is_preferred
                 && info.identity_digest == release.identity_digest
                 && !chain_failed_for(vectors_dir, &release.release_tag) =>
@@ -1468,14 +1782,24 @@ pub fn check_for_updates(
         }
         _ => None,
     };
+    // A base brings its own.
+    let refetch = refetch.filter(|_| chain.is_some() || release.is_none());
+    let lost_files: &[(VectorsFile, Stage)] = match &refetch {
+        Some(lost) => &lost.files,
+        None => &[],
+    };
     let plan_bytes: u64 = match (&chain, &release) {
         (Some(chain), _) => chain.iter().map(release_bytes).sum(),
         (None, Some(release)) => release_bytes(release),
         (None, None) => 0,
     };
-    let model_bytes = missing_model_bytes(vectors_dir, &profile);
+    let missing_model = missing_model_files(vectors_dir, &profile, cancel)?;
+    let model_files = missing_model.as_deref().unwrap_or_default();
+    let model_bytes: u64 = model_files.iter().map(|f| f.size).sum();
+    let lost_bytes: u64 = lost_files.iter().map(|(file, _)| file.size).sum();
+    let bytes = model_bytes + plan_bytes + lost_bytes;
     set(&|p| {
-        p.bytes_total = model_bytes + plan_bytes;
+        p.bytes_total = bytes;
         p.packages_total = chain
             .as_ref()
             .map_or(usize::from(release.is_some()), Vec::len);
@@ -1503,10 +1827,10 @@ pub fn check_for_updates(
         })
         .collect();
         let mut checked = outcome(None, Vec::new(), current);
-        if model_bytes + plan_bytes > 0 || !releases.is_empty() {
+        if bytes > 0 || !releases.is_empty() {
             checked.plan = Some(UpdatePlan {
                 releases,
-                bytes: model_bytes + plan_bytes,
+                bytes,
                 model_bytes,
                 model_label: profile.label.clone(),
             });
@@ -1520,21 +1844,52 @@ pub fn check_for_updates(
         client: client.as_ref(),
         incoming: &incoming,
         progress,
+        downloaded: &downloaded,
         cancel,
         retry_delays: &request.network_retry_delays,
     };
+    let plan: Vec<&VectorsRelease> = match &chain {
+        Some(chain) => chain.iter().collect(),
+        None => release.iter().collect(),
+    };
+    let beside: Vec<(&str, u64)> = model_files
+        .iter()
+        .map(|f| (f.sha256.as_str(), f.size))
+        .chain(lost_files.iter().map(|(f, _)| (f.sha256.as_str(), f.size)))
+        .collect();
+    if !plan.is_empty() {
+        let shas: Vec<&str> = beside.iter().map(|&(sha, _)| sha).collect();
+        remove_foreign_downloads(&incoming, &plan, &shas);
+    }
+    // The lost files are downloaded, then written into `keys/`, and their directory built.
+    let beside = still_to_download(&incoming, beside.into_iter())
+        + lost_bytes
+        + refetch.as_ref().map_or(0, |lost| lost.directory);
+    ensure_disk_space(vectors_dir, &incoming, &plan, beside)?;
     set(&|p| p.phase = UpdatePhase::Download);
-    let (installed, downloaded) = ensure_model(vectors_dir, &profile, &fetcher)?;
+    if let Some(Refetch { base, files, .. }) = &refetch {
+        for (file, stage) in files {
+            let download = fetcher.verified(file.into())?;
+            stage(vectors_dir, base, &download)?;
+            let _ = fs::remove_file(download);
+        }
+        build_directory(vectors_dir);
+    }
+    let (installed, model_installed) =
+        ensure_model(vectors_dir, &profile, missing_model.as_deref(), &fetcher)?;
     model::remove_leftovers(vectors_dir);
     let model_outcome = ModelOutcome {
         label: profile.label.clone(),
         family_id: profile.identity.family_id.clone(),
         quantization: installed.record.quantization.clone(),
         checksum: installed.record.checksum.clone(),
-        downloaded,
+        downloaded: model_installed,
     };
     let Some(release) = release else {
-        return Ok(outcome(Some(model_outcome), Vec::new(), current));
+        return Ok(UpdateOutcome {
+            updated: refetch.is_some(),
+            ..outcome(Some(model_outcome), Vec::new(), current)
+        });
     };
     let spec = ModelSpec {
         graph: installed.graph(),
@@ -1548,6 +1903,19 @@ pub fn check_for_updates(
     };
     let mut packages = Vec::new();
     let reached = job.install_release(&release, chain.as_deref(), current, &mut packages)?;
+    if repair {
+        let opened = match line_keys::info(vectors_dir)? {
+            Some(info) => opens(vectors_dir, &info)?,
+            None => false,
+        };
+        if !opened {
+            if let Err(e) = fs::write(&unopened, unopened_base(&release)) {
+                log::warn!("cannot write {}: {e}", unopened.display());
+            }
+            return Err(does_not_open(&release));
+        }
+        let _ = fs::remove_file(&unopened);
+    }
     Ok(outcome(Some(model_outcome), packages, reached))
 }
 
@@ -1638,7 +2006,9 @@ impl Drop for Update {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::http::{rate_limited, HttpResponse};
     use otzaria_semantic_search::errors::{ArtifactError, EmbeddingError};
+    use std::time::SystemTime;
 
     /// As the engine's error reaches the updater.
     fn artifact(error: ArtifactError) -> Error {
@@ -1663,6 +2033,12 @@ mod tests {
             }),
             artifact(io(std::io::ErrorKind::WouldBlock)),
             local("cannot write incoming/dl-x.part"),
+            artifact(io(std::io::ErrorKind::StorageFull)),
+            // What a retrain's relisting reports of a full disk.
+            SemanticSearchError::from(VectorStoreError::CommitFailed {
+                reason: "staging/retrain-0.ivf.faiss.partial: No space left on device".into(),
+            })
+            .into(),
         ] {
             assert!(!is_broken_delta(&kept), "{kept}");
         }
@@ -1813,7 +2189,7 @@ mod tests {
 
     /// `_ensureDiskSpace`, and every file the plan writes: a base's key assets beside its
     /// index, its key extras written out; a delta's key file and key extras built beside the
-    /// ones they patch.
+    /// ones they patch; each generation's key directory, two at most.
     #[test]
     fn the_space_a_plan_needs_counts_its_key_files() {
         let dir = scratch("space");
@@ -1821,13 +2197,13 @@ mod tests {
         let base = release("base", 0, &[("a", 10)], 100);
         assert_eq!(
             space_needed(&dir, &incoming, &[(&base, extras(300, 7))], 0),
-            10 + 100 + 300 + 7 + 7
+            10 + 100 + 300 + 7 + 7 + directory_bytes(300, 7)
         );
         // Half the index downloaded already.
         fs::write(incoming.join(format!("dl-{}.part", "a".repeat(64))), [0; 4]).unwrap();
         assert_eq!(
             space_needed(&dir, &incoming, &[(&base, extras(300, 7))], 0),
-            6 + 100 + 300 + 7 + 7
+            6 + 100 + 300 + 7 + 7 + directory_bytes(300, 7)
         );
 
         fs::create_dir_all(dir.join("keys")).unwrap();
@@ -1842,7 +2218,10 @@ mod tests {
                 &[(&first, extras(3, 2)), (&second, extras(1, 1))],
                 0
             ),
-            (4 + 3 + 2 + 20 + (50 + 3) + (5 + 2)) + (6 + 1 + 1 + 30 + (53 + 1) + (7 + 1))
+            (4 + 3 + 2 + 20 + (50 + 3) + (5 + 2))
+                + (6 + 1 + 1 + 30 + (53 + 1) + (7 + 1))
+                + directory_bytes(53, 7)
+                + directory_bytes(54, 8)
         );
         // A retrain's files, and the set's indexes written again: the set's and the plan's.
         let mut retrained = extras(1, 1);
@@ -1860,7 +2239,11 @@ mod tests {
             ),
             (4 + 3 + 2 + 20 + (50 + 3) + (5 + 2))
                 + (6 + 1 + 1 + (5 + 6 + 7) + 30 + (53 + 1) + (7 + 1) + (1000 + 20 + 30))
+                + 2 * directory_bytes(54, 8)
         );
+        // The real key file and extras of library 44: their directory is 164 MB.
+        let real = directory_bytes(118_000_000, 8_690_000);
+        assert!((164_000_000..190_000_000).contains(&real), "{real}");
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -1869,13 +2252,14 @@ mod tests {
         let dir = scratch("no-space");
         let base = release("base", 0, &[("a", 10)], 100);
         set_free_space_for_tests(Some(5));
-        let error = ensure_disk_space(&dir, &dir.join("incoming"), &[&base]).unwrap_err();
+        let incoming = dir.join("incoming");
+        let error = ensure_disk_space(&dir, &incoming, &[&base], 7).unwrap_err();
         set_free_space_for_tests(None);
         assert!(
             matches!(
                 error,
                 Error::InsufficientSpace {
-                    needed: 110,
+                    needed: 117,
                     available: 5
                 }
             ),
@@ -1884,8 +2268,8 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    /// `_removeForeignDownloads`: what no release of the plan downloads goes; the plan's
-    /// downloads, whole or partial, stay.
+    /// `_removeForeignDownloads`: what neither a release of the plan nor the model downloads
+    /// goes; their downloads, whole or partial, stay.
     #[test]
     fn abandoned_downloads_are_removed() {
         let dir = scratch("foreign");
@@ -1901,22 +2285,28 @@ mod tests {
             fs::write(incoming.join(name), b"x").unwrap();
         }
         fs::create_dir_all(incoming.join("stale-dir")).unwrap();
-        remove_foreign_downloads(&incoming, &[&plan]);
+        let model = "8".repeat(64);
+        remove_foreign_downloads(&incoming, &[&plan], &[&model]);
         let mut left: Vec<String> = fs::read_dir(&incoming)
             .unwrap()
             .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
             .collect();
         left.sort();
-        assert_eq!(left, [names[0].clone(), names[1].clone()]);
-        remove_foreign_downloads(&incoming, &[]);
+        assert_eq!(left, [names[3].clone(), names[0].clone(), names[1].clone()]);
+        remove_foreign_downloads(&incoming, &[], &[]);
         assert_eq!(fs::read_dir(&incoming).unwrap().count(), 0);
         let _ = fs::remove_dir_all(&dir);
     }
 
-    /// A client whose first `cuts` downloads drop after a few bytes, then serves whole.
+    /// A client whose first `busy` answers are HTTP 503, whose next `cuts` downloads drop after
+    /// `step` bytes, and which then serves whole; `whole` ignores a range.
+    #[derive(Default)]
     struct Flaky {
         body: Vec<u8>,
+        busy: Mutex<usize>,
         cuts: Mutex<usize>,
+        step: usize,
+        whole: bool,
         local: bool,
         ranges: Mutex<Vec<Option<String>>>,
     }
@@ -1929,14 +2319,24 @@ mod tests {
                 .find(|(n, _)| n == "Range")
                 .map(|(_, v)| v.clone());
             self.ranges.lock().unwrap().push(range.clone());
+            let mut busy = self.busy.lock().unwrap();
+            if *busy > 0 {
+                *busy -= 1;
+                return Ok(HttpResponse {
+                    status: 503,
+                    headers: Vec::new(),
+                    body: Box::new(std::io::empty()),
+                });
+            }
             let from = range
+                .filter(|_| !self.whole)
                 .and_then(|r| r.strip_prefix("bytes=")?.strip_suffix('-')?.parse().ok())
                 .unwrap_or(0usize);
             let rest = self.body[from..].to_vec();
             let mut cuts = self.cuts.lock().unwrap();
             let body: Box<dyn Read + Send> = if *cuts > 0 {
                 *cuts -= 1;
-                Box::new(std::io::Cursor::new(rest[..3].to_vec()).chain(Cut))
+                Box::new(std::io::Cursor::new(rest[..self.step].to_vec()).chain(Cut))
             } else {
                 Box::new(std::io::Cursor::new(rest))
             };
@@ -1961,48 +2361,89 @@ mod tests {
     }
 
     /// `_withNetworkRetry`: a download the network cuts off is taken up again from where it
-    /// got to after each wait, then given up as the network's; a local source never.
+    /// got to after each wait, for as long as that brings it further, then given up as the
+    /// network's; a local source never.
     #[test]
     fn a_cut_download_is_tried_again_from_where_it_stopped() {
         let dir = scratch("retry");
-        let part = dir.join("incoming").join("x.part");
-        let delays = [Duration::from_millis(1); 3];
-        let flaky = |cuts, local| Flaky {
-            body: (0u8..32).collect(),
-            cuts: Mutex::new(cuts),
-            local,
-            ranges: Mutex::default(),
-        };
+        let path = dir.join("incoming").join("x.part");
         let never = CancellationToken::new();
+        let fetch = |client: &Flaky, on_read: &mut dyn FnMut(u64, u64)| {
+            let mut part = Part::open(path.clone(), &never).unwrap();
+            let delays = [Duration::from_millis(1); 3];
+            fetch_with_retries(client, "u", &mut part, on_read, &never, &delays)
+                .map(|()| part.sha256())
+        };
+        let body: Vec<u8> = (0u8..32).collect();
+        let flaky = |cuts, step| Flaky {
+            body: body.clone(),
+            cuts: Mutex::new(cuts),
+            step,
+            ..Default::default()
+        };
+        let sent = |client: &Flaky| client.ranges.lock().unwrap().len();
 
-        let client = flaky(2, false);
-        let mut got = 0;
-        fetch_with_retries(&client, "u", &part, &mut |n| got += n, &never, &delays).unwrap();
-        assert_eq!(fs::read(&part).unwrap(), (0u8..32).collect::<Vec<_>>());
-        assert_eq!(got, 32);
+        // More cuts than waits, each a little further.
+        let client = flaky(6, 3);
+        let (mut read, mut at) = (0, 0);
+        let sha = fetch(&client, &mut |n, len| {
+            read += n;
+            at = len;
+        })
+        .unwrap();
+        assert_eq!(fs::read(&path).unwrap(), body);
+        assert_eq!(sha, sha256_of(&path, &never).unwrap());
+        assert_eq!((read, at), (32, 32));
         assert_eq!(
-            *client.ranges.lock().unwrap(),
+            client.ranges.lock().unwrap()[..3],
             [None, Some("bytes=3-".into()), Some("bytes=6-".into())]
         );
+        assert_eq!(sent(&client), 7);
 
-        fs::remove_file(&part).unwrap();
-        let client = flaky(4, false);
-        let error =
-            fetch_with_retries(&client, "u", &part, &mut |_| {}, &never, &delays).unwrap_err();
+        // Cuts that bring nothing: the waits run out.
+        fs::remove_file(&path).unwrap();
+        let client = flaky(9, 0);
+        let error = fetch(&client, &mut |_, _| {}).unwrap_err();
         assert!(matches!(error, Error::Network(_)), "{error:?}");
-        assert_eq!(client.ranges.lock().unwrap().len(), 4);
+        assert_eq!(sent(&client), 4);
 
-        fs::remove_file(&part).unwrap();
-        let client = flaky(1, true);
-        let error =
-            fetch_with_retries(&client, "u", &part, &mut |_| {}, &never, &delays).unwrap_err();
+        // Nor do the same bytes again from a server that ignores ranges.
+        fs::remove_file(&path).unwrap();
+        let client = Flaky {
+            whole: true,
+            ..flaky(9, 3)
+        };
+        let error = fetch(&client, &mut |_, _| {}).unwrap_err();
         assert!(matches!(error, Error::Network(_)), "{error:?}");
-        assert_eq!(client.ranges.lock().unwrap().len(), 1);
+        assert_eq!(sent(&client), 4);
+
+        fs::remove_file(&path).unwrap();
+        let client = Flaky {
+            local: true,
+            ..flaky(1, 3)
+        };
+        let error = fetch(&client, &mut |_, _| {}).unwrap_err();
+        assert!(matches!(error, Error::Network(_)), "{error:?}");
+        assert_eq!(sent(&client), 1);
+
+        // A server that fails for a while, over a part an earlier check left.
+        let client = Flaky {
+            busy: Mutex::new(2),
+            ..flaky(0, 0)
+        };
+        let sha = fetch(&client, &mut |_, _| {}).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), body);
+        assert_eq!(sha, sha256_of(&path, &never).unwrap());
+        assert_eq!(sent(&client), 3);
 
         let cancelled = CancellationToken::new();
         cancelled.cancel();
         assert!(matches!(
             wait(Duration::from_secs(60), &cancelled),
+            Err(Error::Cancelled)
+        ));
+        assert!(matches!(
+            sha256_of(&path, &cancelled),
             Err(Error::Cancelled)
         ));
         let _ = fs::remove_dir_all(&dir);

@@ -1,8 +1,7 @@
 //! The artifact contract as a consumer of this crate sees it.
 //!
-//! `otzaria_search_engine` is the consumer: its builder writes a package and its
-//! runtime installs and verifies one, both from outside this crate. These tests run
-//! that path through the public API only — no `cfg(test)` helper, no private
+//! A builder writes a package and a reader verifies one, both from outside this crate.
+//! These tests run that path through the public API only — no `cfg(test)` helper, no private
 //! constructor — so a field that cannot be filled from outside, or a check that cannot
 //! be reached from outside, fails here.
 //!
@@ -10,9 +9,6 @@
 //! reading it belongs to the store backend, whose format version is part of the
 //! identity being verified.
 
-use otzaria_semantic_search::distribution::importer::{
-    previous_path, recover_interrupted_install, ImportConfig, IndexImporter,
-};
 use otzaria_semantic_search::distribution::package::{
     ArtifactExpectation, IndexPackage, PackageCounts, PackageDescription, PackageKind,
     PackageManifest, PayloadDescriptor, VerificationDepth,
@@ -137,24 +133,12 @@ fn build_artifact(root: &Path, identity: IndexVersion, payload: &[u8]) -> String
 }
 
 #[test]
-fn a_matching_artifact_installs_and_verifies_again_from_the_installed_copy() {
-    let dir = TempDir::new("install");
-    let source = dir.path().join("build-output");
+fn a_matching_artifact_verifies_at_either_depth() {
+    let dir = TempDir::new("matching");
     let target = dir.path().join("semantic_index");
-    build_artifact(&source, identity(), b"payload bytes");
+    build_artifact(&target, identity(), b"payload bytes");
 
-    let result = IndexImporter::new(ImportConfig {
-        source_path: source,
-        target_store_path: target.clone(),
-    })
-    .import(&expectation())
-    .unwrap();
-    assert_eq!(result.books_imported, 12);
-    assert_eq!(result.vectors_imported, 340);
-    assert_eq!(result.bytes_imported, 13);
-
-    // What a later session does: verify the installed copy on its own terms — metadata,
-    // identity and payload presence, with nothing rebuilt and no payload byte read.
+    // Metadata, identity and payload presence, with no payload byte read.
     let opened = IndexPackage::verify_for_open(&target, &expectation()).unwrap();
     assert_eq!(opened.identity(), &identity());
     assert_eq!(opened.payload_names(), ["vectors.bin"]);
@@ -176,22 +160,9 @@ fn a_matching_artifact_installs_and_verifies_again_from_the_installed_copy() {
 #[test]
 fn a_published_digest_is_what_makes_a_distributed_artifact_verifiable() {
     let dir = TempDir::new("published");
-    let official = dir.path().join("official");
-    let published = build_artifact(&official, identity(), b"payload bytes");
+    let target = dir.path().join("official");
+    let published = build_artifact(&target, identity(), b"payload bytes");
 
-    let target = dir.path().join("semantic_index");
-    IndexImporter::new(ImportConfig {
-        source_path: official,
-        target_store_path: target.clone(),
-    })
-    .import(&ArtifactExpectation::with_published_digest(
-        identity(),
-        published.clone(),
-    ))
-    .unwrap();
-
-    // The installed copy still answers to the published digest — the install rewrites
-    // the metadata, so this is the property that makes the anchor usable at all.
     let opened = IndexPackage::verify_for_open(
         &target,
         &ArtifactExpectation::with_published_digest(identity(), published.clone()),
@@ -214,37 +185,6 @@ fn a_published_digest_is_what_makes_a_distributed_artifact_verifiable() {
         ),
         Err(ArtifactError::UnexpectedArtifactDigest { .. })
     ));
-}
-
-/// The crash window in the install: killed between the two renames, the target is gone
-/// and the previous artifact is parked. A caller that opens the target without recovering
-/// first would conclude the device has no artifact at all.
-#[test]
-fn an_install_interrupted_by_a_crash_is_recovered_to_the_previous_artifact() {
-    let dir = TempDir::new("recovery");
-    let source = dir.path().join("build-output");
-    let target = dir.path().join("semantic_index");
-    build_artifact(&source, identity(), b"payload bytes");
-
-    IndexImporter::new(ImportConfig {
-        source_path: source,
-        target_store_path: target.clone(),
-    })
-    .import(&expectation())
-    .unwrap();
-
-    // Exactly what a kill between the two renames leaves behind.
-    fs::rename(&target, previous_path(&target).unwrap()).unwrap();
-    assert!(IndexPackage::verify_for_open(&target, &expectation()).is_err());
-
-    let recovery = recover_interrupted_install(&target).unwrap();
-    assert!(recovery.restored_previous);
-    assert!(IndexPackage::verify_for_open(&target, &expectation()).is_ok());
-
-    // And running it again on a healthy target changes nothing.
-    assert!(!recover_interrupted_install(&target)
-        .unwrap()
-        .recovered_anything());
 }
 
 /// One field at a time, from outside the crate: an artifact that disagrees with the
@@ -281,21 +221,6 @@ fn every_identity_group_can_refuse_an_artifact_and_says_which_field_disagreed() 
             }
             other => panic!("{field} must refuse the artifact, got {other:?}"),
         }
-
-        // And the same refusal blocks the install, so the target is never created.
-        let target = dir.path().join(format!("target-{field}"));
-        assert!(matches!(
-            IndexImporter::new(ImportConfig {
-                source_path: source,
-                target_store_path: target.clone(),
-            })
-            .import(&expectation()),
-            Err(ArtifactError::IdentityMismatch { .. })
-        ));
-        assert!(
-            !target.exists(),
-            "{field}: a refused install created a target"
-        );
     }
 
     for group in [
@@ -336,15 +261,6 @@ fn corruption_is_reported_separately_from_incompatibility() {
         }
         other => panic!("expected a checksum rejection, got {other:?}"),
     }
-
-    let target = dir.path().join("semantic_index");
-    assert!(IndexImporter::new(ImportConfig {
-        source_path: source,
-        target_store_path: target.clone(),
-    })
-    .import(&expectation())
-    .is_err());
-    assert!(!target.exists());
 }
 
 /// An installed artifact that is replaced under the runtime's feet does not stay
@@ -355,16 +271,8 @@ fn corruption_is_reported_separately_from_incompatibility() {
 #[test]
 fn an_installed_artifact_that_is_tampered_with_afterwards_stops_verifying() {
     let dir = TempDir::new("tamper");
-    let source = dir.path().join("build-output");
     let target = dir.path().join("semantic_index");
-    build_artifact(&source, identity(), b"payload bytes");
-
-    IndexImporter::new(ImportConfig {
-        source_path: source,
-        target_store_path: target.clone(),
-    })
-    .import(&expectation())
-    .unwrap();
+    build_artifact(&target, identity(), b"payload bytes");
     assert!(IndexPackage::verify_for_install(&target, &expectation()).is_ok());
 
     fs::write(target.join("vectors.bin"), b"payload bytez").unwrap();

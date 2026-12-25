@@ -35,7 +35,7 @@
 mod compact;
 pub(crate) mod files;
 pub(crate) mod install;
-pub(crate) mod retry;
+pub mod retry;
 pub mod space;
 #[cfg(test)]
 mod tests;
@@ -54,7 +54,7 @@ use crate::semantic::oxv::kernel::PreparedQuery;
 use crate::semantic::oxv::reader::Segment;
 use crate::semantic::oxv::scan;
 use crate::semantic::oxv::scan::{
-    DuplicateSlots, Link, ReverseLink, ScanPenalties, ScanRequest, ScanSegment, ScanSet,
+    Link, ReverseLink, ScanPenalties, ScanRequest, ScanSegment, ScanSet,
 };
 use crate::semantic::resolve::{SelectedSlot, SlotRef, VectorHit};
 use crate::semantic::versioning::{
@@ -62,7 +62,8 @@ use crate::semantic::versioning::{
 };
 use files::{
     corrupted, decode_links, generation_dir, io_error, read_generation, read_pointer, Deleted,
-    Pointer, SetDocument, SetLock, CURRENT, INCOMING_DIR, PREVIOUS, SEGMENTS_DIR, STAGING_DIR,
+    Pointer, PointerFault, SetDocument, SetLock, CURRENT, INCOMING_DIR, PREVIOUS, SEGMENTS_DIR,
+    STAGING_DIR,
 };
 /// For tests elsewhere in the crate that play the application beside a reader.
 #[cfg(test)]
@@ -158,7 +159,6 @@ pub struct SegmentSet {
     deleted: Vec<Deleted>,
     links: Vec<Vec<Link>>,
     reverse: Vec<ReverseLink>,
-    duplicate_slots: DuplicateSlots,
     info: SetInfo,
 }
 
@@ -346,7 +346,6 @@ impl SegmentSet {
             deleted,
             links,
             reverse,
-            duplicate_slots: DuplicateSlots::default(),
             info,
         })
     }
@@ -685,54 +684,6 @@ impl SegmentSet {
         true
     }
 
-    /// The score each of `slots` has for each of `queries`, as a full scan gives it — the
-    /// window and alias penalties under `window_penalty` included — in the order given:
-    /// one row per query, one entry per slot. `None` for a slot that is not live in this
-    /// generation or holds another key. A slot named twice scores the same both times; of
-    /// two live slots that hold one key, only the one a scan would return scores.
-    ///
-    /// Scores the requested vectors and any live copies of their keys. The first call
-    /// with a live requested slot indexes duplicate keys for this open generation.
-    pub fn score_slots_many(
-        &self,
-        queries: &[&[f32]],
-        slots: &[SlotRef],
-        window_penalty: f32,
-        cancel: &CancellationToken,
-    ) -> Result<Vec<Vec<Option<f32>>>, VectorStoreError> {
-        let views = self.scan_views();
-        let set = ScanSet {
-            segments: &views,
-            reverse_links: &self.reverse,
-        };
-        scan::score_slots_many(
-            &set,
-            self.codec(),
-            &self.duplicate_slots,
-            queries,
-            slots,
-            window_penalty,
-            cancel,
-        )
-    }
-
-    /// Score the given physical slots against each query, in the supplied order, without
-    /// occurrence penalties. Deleted slots, stale keys and positions outside the set yield
-    /// `None`. Every live copy scores independently. Work is limited to the supplied slots.
-    pub fn score_selected_slots_many(
-        &self,
-        queries: &[&[f32]],
-        slots: &[SlotRef],
-        cancel: &CancellationToken,
-    ) -> Result<Vec<Vec<Option<f32>>>, VectorStoreError> {
-        let views = self.scan_views();
-        let set = ScanSet {
-            segments: &views,
-            reverse_links: &self.reverse,
-        };
-        scan::score_selected_slots_many(&set, self.codec(), queries, slots, cancel)
-    }
-
     pub fn info(&self) -> &SetInfo {
         &self.info
     }
@@ -925,11 +876,11 @@ pub fn info(dir: &Path) -> Result<Option<SetInfo>, SemanticSearchError> {
             .collect();
         info_of(document, &dead, &unresolved, recovered)
     };
-    let usable = |pointer: &Result<Option<Pointer>, String>| -> Result<SetDocument, String> {
+    let usable = |pointer: &Result<Option<Pointer>, PointerFault>| -> Result<SetDocument, String> {
         let pointer = match pointer {
             Ok(Some(pointer)) => pointer,
             Ok(None) => return Err("there is none".to_string()),
-            Err(reason) => return Err(reason.clone()),
+            Err(fault) => return Err(fault.to_string()),
         };
         let document = read_generation(dir, pointer)?;
         match condemnation(dir, &document) {

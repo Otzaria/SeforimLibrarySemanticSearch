@@ -4,7 +4,7 @@
 //! catalogue's location is the host's input; the current model is its `recommended` profile.
 
 use crate::error::{Error, Result};
-use crate::http::{caller_timeout, read_body, HttpClient, HttpRequest};
+use crate::http::{caller_timeout, read_body, status_error, HttpClient, HttpRequest};
 use otzaria_semantic_search::semantic::versioning::ModelIdentity;
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
@@ -661,38 +661,44 @@ impl Drop for CacheLock {
     }
 }
 
-/// The catalogue at `url`, through `client` (`SemanticCatalogClient.fetch`: 10 s, 256 KiB).
+/// The catalogue at `url`, through `client` (`SemanticCatalogClient.fetch`: 10 s, 256 KiB). A
+/// server not reached, or that throttles, is that error; anything else is the catalogue's.
 pub(crate) fn fetch(client: &dyn HttpClient, url: &str) -> Result<String> {
     let mut request = HttpRequest::get(url);
     request.timeout = caller_timeout(client, FETCH_TIMEOUT);
-    let response = client
-        .send(&request)
-        .map_err(|e| bad(&format!("GET {url}: {e}")))?;
+    let response = client.send(&request).map_err(|e| {
+        let detail = format!("GET {url}: {e}");
+        match e.kind() {
+            std::io::ErrorKind::InvalidInput => bad(&detail),
+            _ => Error::Network(format!("the model catalogue: {detail}")),
+        }
+    })?;
     if response.status != 200 {
-        return Err(bad(&format!("GET {url}: HTTP {}", response.status)));
+        return Err(status_error(&response, url));
     }
     let bytes = read_body(response, url, MAX_CATALOG_BYTES as u64)?;
     String::from_utf8(bytes).map_err(|_| bad("it is not UTF-8"))
 }
 
 /// The store for `vectors_dir`, loaded, then refreshed from `url`; a failed or refused
-/// refresh is logged and the last good catalogue stays (`_refreshCatalog`).
+/// refresh is logged and returned, and the last good catalogue stays (`_refreshCatalog`).
 /// `persist` false: nothing is written (the cache stays as it was, or absent).
 pub(crate) fn refreshed(
     vectors_dir: &Path,
     url: &str,
     client: &dyn HttpClient,
     persist: bool,
-) -> CatalogStore {
+) -> (CatalogStore, Option<Error>) {
     let mut store = CatalogStore::new(vectors_dir, url);
     store.persist = persist;
     if let Err(error) = store.load() {
         log::warn!("semantic catalogue cache: {error}");
     }
-    if let Err(error) = fetch(client, url).and_then(|raw| store.refresh(&raw)) {
+    let failed = fetch(client, url).and_then(|raw| store.refresh(&raw)).err();
+    if let Some(error) = &failed {
         log::warn!("semantic catalogue refresh: {error}");
     }
-    store
+    (store, failed)
 }
 
 #[cfg(test)]
@@ -865,13 +871,12 @@ mod tests {
         CatalogStore::new(&dir, "https://x/c.json")
             .refresh(&revised(7, |_| {}))
             .unwrap();
-        let store = refreshed(&dir, "https://x/c.json", &Offline, true);
+        let (store, failed) = refreshed(&dir, "https://x/c.json", &Offline, true);
         assert_eq!(store.current.as_ref().unwrap().revision, 7);
-        assert!(
-            refreshed(&scratch("never"), "https://x/c.json", &Offline, true)
-                .current
-                .is_none()
-        );
+        assert!(matches!(failed, Some(Error::Network(_))), "{failed:?}");
+        let (never, failed) = refreshed(&scratch("never"), "https://x/c.json", &Offline, true);
+        assert!(never.current.is_none());
+        assert!(matches!(failed, Some(Error::Network(_))), "{failed:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

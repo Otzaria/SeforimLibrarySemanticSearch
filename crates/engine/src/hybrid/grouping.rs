@@ -7,6 +7,7 @@
 use crate::hybrid::fusion::best_first;
 use crate::semantic::types::{FusedCandidate, FusedSibling, GroupedResult, GroupingMode};
 use std::collections::HashMap;
+use std::hash::Hash;
 
 /// Upper bound on siblings listed per group.
 ///
@@ -44,17 +45,25 @@ fn sort_groups_by_score(groups: &mut [GroupedResult]) {
     groups.sort_by(|a, b| best_first(&a.representative, &b.representative));
 }
 
-/// Groups candidates by section_id and file_path.
+/// Groups the candidates `key` gives one key; one it gives none stands alone.
 /// The candidate with the highest fused_score becomes the representative.
-pub fn group_by_section(candidates: Vec<FusedCandidate>) -> Vec<GroupedResult> {
-    let mut groups: HashMap<(u64, String), Vec<FusedCandidate>> = HashMap::new();
+fn group_by<K: Eq + Hash>(
+    candidates: Vec<FusedCandidate>,
+    key: impl Fn(&FusedCandidate) -> Option<K>,
+) -> Vec<GroupedResult> {
+    let mut groups: HashMap<K, Vec<FusedCandidate>> = HashMap::new();
+    let mut results = Vec::new();
 
     for candidate in candidates {
-        let key = (candidate.section_id, candidate.file_path.clone());
-        groups.entry(key).or_default().push(candidate);
+        match key(&candidate) {
+            Some(key) => groups.entry(key).or_default().push(candidate),
+            None => results.push(GroupedResult {
+                representative: candidate,
+                siblings: Vec::new(),
+                group_count: 1,
+            }),
+        }
     }
-
-    let mut results = Vec::new();
 
     for mut group in groups.into_values() {
         sort_candidates_by_score(&mut group);
@@ -78,52 +87,19 @@ pub fn group_by_section(candidates: Vec<FusedCandidate>) -> Vec<GroupedResult> {
     results
 }
 
+/// Groups candidates by section_id and file_path.
+/// A section_id of 0 is an unknown section (a keyed set's lines name none) and is never
+/// grouped: two such lines are not known to share one.
+pub fn group_by_section(candidates: Vec<FusedCandidate>) -> Vec<GroupedResult> {
+    group_by(candidates, |c| {
+        (c.section_id != 0).then(|| (c.section_id, c.file_path.clone()))
+    })
+}
+
 /// Groups candidates by identical text based on their line_hash.
 /// A line_hash of 0 is considered too short for dedup and is never grouped.
-/// The candidate with the highest fused_score becomes the representative.
 pub fn group_by_identical_text(candidates: Vec<FusedCandidate>) -> Vec<GroupedResult> {
-    let mut groups: HashMap<u64, Vec<FusedCandidate>> = HashMap::new();
-    let mut ungrouped_results = Vec::new();
-
-    for candidate in candidates {
-        let hash = candidate.line_hash;
-        if hash == 0 {
-            ungrouped_results.push(candidate);
-        } else {
-            groups.entry(hash).or_default().push(candidate);
-        }
-    }
-
-    let mut results = Vec::new();
-
-    for mut group in groups.into_values() {
-        sort_candidates_by_score(&mut group);
-
-        let total_in_group = group.len() as u32;
-        let representative = group.remove(0);
-        let siblings = group
-            .into_iter()
-            .take(MAX_SIBLINGS_PER_GROUP)
-            .map(into_sibling)
-            .collect();
-
-        results.push(GroupedResult {
-            representative,
-            siblings,
-            group_count: total_in_group,
-        });
-    }
-
-    for candidate in ungrouped_results {
-        results.push(GroupedResult {
-            representative: candidate,
-            siblings: Vec::new(),
-            group_count: 1,
-        });
-    }
-
-    sort_groups_by_score(&mut results);
-    results
+    group_by(candidates, |c| (c.line_hash != 0).then_some(c.line_hash))
 }
 
 /// Dispatches grouping to the appropriate method based on the requested GroupingMode.
@@ -168,6 +144,22 @@ mod tests {
             section_id,
             line_hash,
         }
+    }
+
+    /// Lines whose section is unknown are not lines of one section.
+    #[test]
+    fn a_zero_section_is_never_grouped() {
+        let result = group_by_section(vec![
+            mock_candidate(1, 0, 111, 0.9),
+            mock_candidate(2, 0, 222, 0.8),
+            mock_candidate(3, 7, 333, 0.7),
+            mock_candidate(4, 7, 444, 0.6),
+        ]);
+        let groups: Vec<(u64, u32)> = result
+            .iter()
+            .map(|g| (g.representative.line_id, g.group_count))
+            .collect();
+        assert_eq!(groups, [(1, 1), (2, 1), (3, 2)]);
     }
 
     /// Same section but a different file: two different books can share a

@@ -153,10 +153,7 @@ fn settle(
     let clauses = clauses_in_parts(text);
     let shared: Vec<usize> = clauses
         .iter()
-        .map(|(clause, _)| {
-            let words = tokens(&text[clause.clone()]);
-            words.iter().filter(|word| wanted.contains(*word)).count()
-        })
+        .map(|(clause, _)| shared_words(&text[clause.clone()], wanted))
         .collect();
     let known = match decisive(&shared) {
         _ if clauses.is_empty() => None,
@@ -233,11 +230,11 @@ pub(crate) fn highlights(
                 shared,
             } => (key, clauses, shared),
         };
-        let cap = MAX_CLAUSES_PER_LINE.min(MAX_CLAUSES_PER_CALL - inputs.len());
-        if cap < 2 {
+        let chosen = preselect(&shared, MAX_CLAUSES_PER_LINE);
+        // All of a line's clauses or none: what fewer would answer is remembered as its answer.
+        if inputs.len() + chosen.len() > MAX_CLAUSES_PER_CALL {
             continue;
         }
-        let chosen = preselect(&shared, cap);
         inputs.extend(chosen.iter().map(|&c| &text[clauses[c].0.clone()]));
         lines.push(Line {
             text: index,
@@ -299,6 +296,12 @@ fn mark(
         end: utf16_len(&text[..span.end]),
         score,
     }
+}
+
+/// How many different words of the query `clause` holds, however often it repeats one.
+fn shared_words(clause: &str, wanted: &HashSet<String>) -> usize {
+    let words: HashSet<String> = tokens(clause).into_iter().collect();
+    words.intersection(wanted).count()
 }
 
 /// The clause that shares [`DECISIVE_WORDS`] or more of the query's words, `shared[i]` for
@@ -850,6 +853,49 @@ mod tests {
         assert_eq!((again.highlights, again.pending), (found, vec![]));
     }
 
+    /// One query word said twice is one word: too few to choose a clause without the model.
+    #[test]
+    fn a_repeated_query_word_does_not_decide_alone() {
+        let words: Vec<String> = (1..=27).map(|n| format!("מילה{n}")).collect();
+        let text = words.join(" ").replace("מילה4", "מילה3");
+        let query = request("מילה3 אחרת", &[text.as_str()]);
+        let quick = highlights_now(&query, "m", &Cache::default()).unwrap();
+        assert_eq!((quick.highlights, quick.pending), (vec![None], vec![0]));
+    }
+
+    /// A line the call's budget cannot hold whole is left for the next call, not answered,
+    /// and remembered, by some of its clauses.
+    #[test]
+    fn a_line_past_the_budget_is_not_judged_by_fewer_clauses() {
+        let line = |clauses: usize, tag: &str| -> String {
+            (0..clauses)
+                .map(|c| (0..7).map(|w| format!("{tag}{c}{w} ")).collect::<String>() + ". ")
+                .collect()
+        };
+        // 14 lines of three clauses and two of two leave room for two clauses.
+        let mut texts: Vec<String> = (0..14).map(|n| line(3, &format!("שורה{n}א"))).collect();
+        texts.push(line(2, "זוג"));
+        texts.push(line(2, "צמד"));
+        texts.push(line(3, "אחרון"));
+        let texts: Vec<&str> = texts.iter().map(String::as_str).collect();
+        let cache = Cache::default();
+        let run = |texts: &[&str], expected: usize| {
+            highlights(
+                &request("אין", texts),
+                "m",
+                &cache,
+                || unreachable!(),
+                |inputs| {
+                    assert_eq!(inputs.len(), expected);
+                    Ok(towards("אחרון2", inputs))
+                },
+            )
+            .unwrap()
+        };
+        assert_eq!(run(&texts, 46)[16], None);
+        assert_eq!(run(&texts[16..], 3)[0].unwrap().score, Some(1.0));
+    }
+
     #[test]
     fn a_query_vector_is_embedded_only_when_a_line_needs_it() {
         let cache = Cache::default();
@@ -933,10 +979,7 @@ mod tests {
                     .remove(0);
                 let vectors = engine.highlight_vectors(&texts, loaded).unwrap();
                 let wanted: HashSet<String> = tokens(&item.query).into_iter().collect();
-                let shared: Vec<usize> = texts
-                    .iter()
-                    .map(|t| tokens(t).iter().filter(|t| wanted.contains(*t)).count())
-                    .collect();
+                let shared: Vec<usize> = texts.iter().map(|t| shared_words(t, &wanted)).collect();
                 let chosen = preselect(&shared, MAX_CLAUSES_PER_LINE);
                 let scores: Vec<f32> = chosen
                     .iter()

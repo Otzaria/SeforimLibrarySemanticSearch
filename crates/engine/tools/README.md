@@ -1,8 +1,8 @@
-# `tools/` — the ONNX package checksum, the Meivin Round 2 goldens, and the build machine's queue
+# `tools/` — the ONNX package checksum and the Meivin Round 2 goldens
 
 These scripts produce and verify the reference data the Rust ONNX backend — the crate's only
 backend — is asserted against: its goldens, the package checksum, and the fixture its
-ordinary tests run. Under `kaggle/` is the work queue a vector build is spread over.
+ordinary tests run. `faiss/` and `ivf/` have READMEs of their own.
 
 The golden generators never run in CI or at build time. They are developer tools, invoked
 by hand when a graph, the tokenizer or the cases change. The model files they read are
@@ -13,13 +13,12 @@ them is `62f0c44`.
 
 | File | Purpose |
 |---|---|
-| `onnx_package_checksum.py` | The ONNX package checksum (`otzaria-onnx-package-v1`), computed independently of the crate. Standard library only. CI runs it on the real package. |
+| `onnx_package_checksum.py` | The ONNX package checksum (`otzaria-onnx-package-v1`), computed independently of the crate. Standard library only. |
 | `test_onnx_package_checksum.py` | Reproduces the crate's golden digest from the same bytes, and pins which files are in a package and which references are refused. CI runs it. |
 | `golden_corpus.json` | The texts `onnx_golden_cases.json` takes by id. Plain data. It was written for the GGUF goldens: its fields beyond `id` and `text` were theirs, and nothing reads them now. |
 | `onnx_golden_cases.json` | The ONNX goldens' inputs. Most take their text from `golden_corpus.json` by id. Plain data. |
 | `generate_onnx_golden_vectors.py` | The Python reference for the ONNX backend. Writes one golden file per graph: `tests/data/onnx_golden_vectors_int8.json` for the int8 graph (the default identity) and `tests/data/onnx_golden_vectors.json` for the fp32 graph (its reference). |
 | `make_onnx_fixture.py` | Writes the tiny ONNX packages in `tests/data/onnx_fixture/` that the ordinary ONNX tests run — five graphs of about 8 KB, a BERT-style and a production-shaped (Unigram) tokenizer, and `expected.json`, the Python references' ids and vectors. Byte-stable for the package versions in its docstring (`onnx`, `tokenizers`, `onnxruntime`, `numpy`); `--check` compares with the committed files and writes nothing. |
-| `kaggle/queue.py`, `kaggle/smoke.py` | A work queue over Kaggle sessions, across however many accounts hold quota (`kaggle/ACCOUNTS.md`), and the check that an account gets the GPU and the internet it reports. `kaggle/test_queue.py` proves they fail when Kaggle says no; CI runs it. |
 
 ## The package checksum
 
@@ -51,7 +50,7 @@ tokenizer.json                     2,191,362 bytes  sha256 0664287976ecb078bdfd8
 
 From `ArieLLL123/judaic-semantic-round2-onnx-zayit` at
 `1ec8dc68888bcea774ae9f735b2fe7cd9dc7f3ca` on HuggingFace, gated behind a manual approval;
-the project's private mirror, which CI uses, is `otzaria/judaic-semantic-round2-onnx-zayit`
+the project's private mirror is `otzaria/judaic-semantic-round2-onnx-zayit`
 (99b8a61, the same bytes in all eight files). The int8 graph is the default identity and the
 fp32 graph the reference it was quantized from: two models, each with its own golden file.
 Keep a graph and the tokenizer together in one directory — the tokenizer is found beside

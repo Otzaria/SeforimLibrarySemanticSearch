@@ -573,7 +573,7 @@ impl IndexPackage {
     /// Payload names, per-file SHA-256, and the manifest's agreement with the files.
     ///
     /// Separate from [`Self::verify_for_install`] because it is also what the writer runs
-    /// before publishing a package and what the importer runs again on the staged copy.
+    /// before publishing a package.
     pub fn verify_integrity(&self, root: &Path) -> Result<(), ArtifactError> {
         self.walk_payloads(root, VerificationDepth::FullPayload)
     }
@@ -827,10 +827,9 @@ fn validate_payload_table(
 
 /// Streamed, because a payload is sized for a library and not for memory.
 fn sha256_file(path: &Path) -> Result<String, ArtifactError> {
-    let mut file = File::open(path).map_err(io_error(format!("reading {}", path.display())))?;
-    let mut hasher = Sha256::new();
-    io::copy(&mut file, &mut hasher).map_err(io_error(format!("hashing {}", path.display())))?;
-    Ok(format!("{:x}", hasher.finalize()))
+    let (sha256, _) = crate::distribution::sha256_file(path)
+        .map_err(io_error(format!("hashing {}", path.display())))?;
+    Ok(crate::semantic::versioning::hex(&sha256))
 }
 
 fn read_to_string(path: &Path) -> Result<String, ArtifactError> {

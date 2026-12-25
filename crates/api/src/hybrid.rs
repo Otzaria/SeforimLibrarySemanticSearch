@@ -5,9 +5,10 @@
 //! named by `(book.id, lineIndex)`, the key the semantic hits carry too, and the coordinator
 //! merges the two on it.
 
-use crate::engine::{book_keys, cancel_check, check_k, CancellationToken, Engine, MAX_K};
+use crate::engine::{book_keys, cancel_check, check_k, hooked, CancellationToken, Engine, MAX_K};
 use crate::error::{Error, Result};
 use crate::resolver::{book_id_of, book_key, Foundational, ResolverHook};
+use otzaria_semantic_search::config::feature_flags::FeatureFlags;
 pub use otzaria_semantic_search::config::profiles::{
     FusionStrategy, QueryTypeAlphas, RankingProfile, SearchProfile,
 };
@@ -59,7 +60,8 @@ impl From<SearchMode> for HybridMode {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum HybridGrouping {
-    /// Lines of one section of one book (the hosts' `section`) become one hit.
+    /// Lines of one section of one book (the hosts' `section`) become one hit; a line whose
+    /// section is unknown (0) stays its own.
     SameSection,
     /// Lines with the same text (the hosts' `line_hash`) become one hit.
     IdenticalText,
@@ -86,8 +88,9 @@ pub struct LexicalHit {
     /// The line's text: read by the phrase and rare-word bonuses; empty gives none.
     #[serde(default)]
     pub text: String,
-    /// The line's section in its book, for the section bonus and same-section grouping
-    /// (a line only the semantic side found has section 0).
+    /// The line's section in its book, for the section bonus and same-section grouping;
+    /// 0 = unknown, which shares no section. A line only the semantic side found has none,
+    /// unless the host's own resolver ([`ResolverHook`]) sets its `section_id`.
     #[serde(default)]
     pub section: u64,
     /// A hash of the line's text, for the duplicate penalty and identical-text grouping;
@@ -147,7 +150,7 @@ pub fn moved_query(query: &[f32], relevant: &[&[f32]], irrelevant: &[&[f32]]) ->
 }
 
 /// A hybrid search: see [`Engine::hybrid_search`].
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct HybridRequest {
     /// The query text the semantic side embeds; the query type the ranking weighs by is
@@ -282,7 +285,9 @@ pub struct HybridResult {
     pub group_count: Option<u32>,
     /// The mode that ran: `lexical` when a hybrid search had no usable semantic side.
     pub mode: HybridMode,
-    /// `false` when the semantic side could not serve the search; `fallback_reason` says why.
+    /// `false` when the semantic side did not serve the search: it could not, and
+    /// `fallback_reason` says why, or the search did not ask it
+    /// ([`Self::semantic_skipped`]).
     pub semantic_available: bool,
     /// Why the semantic side could not serve it, when it could not.
     pub fallback_reason: Option<String>,
@@ -290,6 +295,15 @@ pub struct HybridResult {
     pub generation: u64,
     /// How long the search took, in milliseconds.
     pub latency_ms: u64,
+}
+
+impl HybridResult {
+    /// The search did not ask the semantic side, which may well be available: `lexical` mode,
+    /// an empty `books`, or a hybrid query whose type gives that side no weight (a quoted
+    /// phrase, by default).
+    pub fn semantic_skipped(&self) -> bool {
+        !self.semantic_available && self.fallback_reason.is_none()
+    }
 }
 
 fn candidates(lexical: &[LexicalHit]) -> Result<Vec<LexicalCandidate>> {
@@ -356,6 +370,12 @@ fn params(request: &HybridRequest) -> Result<HybridSearchParams> {
             }
             ranking
         }),
+        // No host reads the coordinator's telemetry through this API.
+        feature_flags: Some(FeatureFlags {
+            telemetry_enabled: Some(false),
+            telemetry_per_query: Some(false),
+            ..Default::default()
+        }),
         ..Default::default()
     })
 }
@@ -378,12 +398,11 @@ fn run(
     request: &HybridRequest,
     lexical: &[LexicalHit],
     resolver: &dyn CandidateResolver,
-    generation: u64,
+    generation: &dyn Fn() -> u64,
     cancel: &CancellationToken,
 ) -> Result<HybridResult> {
     cancel_check(cancel)?;
     let mut params = params(request)?;
-    params.query_vector = voted_query(coordinator, request, cancel)?;
     let lexical = candidates(lexical)?;
     // An empty `books` leaves the semantic side nothing to search (the coordinator reads an
     // empty filter list as no filter): a hybrid search ranks the lexical hits alone.
@@ -398,16 +417,38 @@ fn run(
                     mode: HybridMode::Semantic,
                     semantic_available: true,
                     fallback_reason: None,
-                    generation,
+                    generation: generation(),
                     latency_ms: 0,
                 })
             }
             HybridMode::Lexical => {}
         }
     }
-    let result: HybridSearchResult =
-        coordinator.search_cancellable(&request.query, lexical, &params, resolver, cancel)?;
-    Ok(finish(&result, generation))
+    let result: HybridSearchResult = match voted_query(coordinator, request, &params, cancel) {
+        Ok(vector) => {
+            params.query_vector = vector;
+            coordinator.search_cancellable(&request.query, lexical, &params, resolver, cancel)?
+        }
+        Err(error) => {
+            let failed = votes_failed(coordinator, request, &params, error)?;
+            coordinator.fuse_prepared(lexical, failed, &params, cancel)?
+        }
+    };
+    Ok(finish(&result, generation()))
+}
+
+/// The semantic half of a search whose votes could not be embedded: like any other failure of
+/// that side, it leaves the lexical hits, with the reason.
+fn votes_failed(
+    coordinator: &HybridCoordinator,
+    request: &HybridRequest,
+    params: &HybridSearchParams,
+    error: Error,
+) -> Result<PreparedSemantic> {
+    match error {
+        Error::Cancelled => Err(error),
+        error => Ok(coordinator.semantic_failed(&request.query, params, error.to_string())?),
+    }
 }
 
 /// The semantic half of a search, for [`run_parallel`]: the votes' vector, then the
@@ -419,24 +460,92 @@ fn prepare(
     resolver: &dyn CandidateResolver,
     cancel: &CancellationToken,
 ) -> Result<PreparedSemantic> {
-    params.query_vector = voted_query(coordinator, request, cancel)?;
-    Ok(coordinator.prepare_semantic(&request.query, params, resolver, cancel)?)
+    match voted_query(coordinator, request, params, cancel) {
+        Ok(vector) => {
+            params.query_vector = vector;
+            Ok(coordinator.prepare_semantic(&request.query, params, resolver, cancel)?)
+        }
+        Err(error) => votes_failed(coordinator, request, params, error),
+    }
+}
+
+/// The semantic half of one search, kept by the host while the user pages through it, so that
+/// a wider window of word hits does not embed, scan and resolve again: pass it to
+/// [`Engine::hybrid_search_pooled`] with every page. It holds one search's candidates and
+/// takes the next search's by itself when anything but the page or the grouping changes (the
+/// votes, the vector set, the resolver's answers).
+#[derive(Debug, Default)]
+pub struct SemanticPool {
+    depth: usize,
+    held: Option<Held>,
+}
+
+#[derive(Debug)]
+struct Held {
+    /// [`search_of`] the request it was found for.
+    search: HybridRequest,
+    generation: u64,
+    resolver: u64,
+    /// The last rank a page may reach.
+    reach: usize,
+    prepared: PreparedSemantic,
+}
+
+/// `request` without what only the fusion reads.
+fn search_of(request: &HybridRequest) -> HybridRequest {
+    HybridRequest {
+        k: 0,
+        offset: 0,
+        grouping: None,
+        ..request.clone()
+    }
+}
+
+impl SemanticPool {
+    /// Each scan reaches the first `depth` ranks at least (at most [`MAX_K`]), so the pages
+    /// up to there share it. 0 scans for the page asked for, as a search without a pool does.
+    pub fn new(depth: usize) -> Self {
+        Self {
+            depth: depth.min(MAX_K),
+            held: None,
+        }
+    }
+
+    /// The held half, when it is this search's and reaches its page.
+    fn held(
+        &self,
+        request: &HybridRequest,
+        generation: u64,
+        resolver: u64,
+    ) -> Option<PreparedSemantic> {
+        self.held
+            .as_ref()
+            .filter(|held| {
+                (held.generation, held.resolver) == (generation, resolver)
+                    && request.offset + request.k <= held.reach
+                    && held.search == search_of(request)
+            })
+            .map(|held| held.prepared.again())
+    }
 }
 
 /// [`run`] with the host's word search (`lexical`) on this thread while the semantic side
 /// runs on another; the two meet in the coordinator's fusion. The outer error is the host's.
+/// With `pool`, the semantic half comes from it when it holds this search's, and goes to it.
+/// `generation`: the set's, final once the semantic side has scanned.
 fn run_parallel<E>(
     coordinator: &HybridCoordinator,
     request: &HybridRequest,
     lexical: impl FnOnce() -> std::result::Result<Vec<LexicalHit>, E>,
     resolver: &dyn CandidateResolver,
-    generation: u64,
+    generation: &dyn Fn() -> u64,
+    pool: Option<&mut SemanticPool>,
     cancel: &CancellationToken,
 ) -> std::result::Result<Result<HybridResult>, E> {
     if let Err(e) = cancel_check(cancel) {
         return Ok(Err(e));
     }
-    let mut params = match params(request) {
+    let params = match params(request) {
         Ok(params) => params,
         Err(e) => return Ok(Err(e)),
     };
@@ -455,15 +564,32 @@ fn run_parallel<E>(
             cancel,
         ));
     }
+    let fuse = |hits: &[LexicalHit], prepared: PreparedSemantic| -> Result<HybridResult> {
+        let lexical = candidates(hits)?;
+        let result = coordinator.fuse_prepared(lexical, prepared, &params, cancel)?;
+        Ok(finish(&result, generation()))
+    };
+    let resolved_by = resolver.generation();
+    if let Some(prepared) = pool
+        .as_ref()
+        .and_then(|pool| pool.held(request, generation(), resolved_by))
+    {
+        return Ok(fuse(&lexical()?, prepared));
+    }
+    // What the scan is for: the page, or as far as the pool is to hold.
+    let mut scan = params.clone();
+    if let Some(pool) = &pool {
+        scan.limit = (request.offset + request.k).max(pool.depth);
+        scan.offset = 0;
+    }
+    let reach = scan.offset + scan.limit;
     let shared = resolver;
     // The semantic side stops with the search, and at once when the word search fails.
     let semantic_cancel = cancel.child();
     let semantic_token = &semantic_cancel;
     let (hits, prepared) = std::thread::scope(|scope| {
-        let semantic = scope.spawn(move || {
-            let prepared = prepare(coordinator, request, &mut params, shared, semantic_token);
-            (prepared, params)
-        });
+        let semantic =
+            scope.spawn(move || prepare(coordinator, request, &mut scan, shared, semantic_token));
         // A panic in the word search unwinds through this guard: the semantic side stops
         // before the scope waits for it.
         let guard = CancelOnDrop(&semantic_cancel);
@@ -472,19 +598,26 @@ fn run_parallel<E>(
         if hits.is_err() {
             semantic_cancel.cancel();
         }
-        let (prepared, params) = semantic
+        let prepared = semantic
             .join()
             .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
-        (hits, prepared.map(|p| (p, params)))
+        (hits, prepared)
     });
     let hits = hits?;
-    let fused = (|| {
-        let (prepared, params) = prepared?;
-        let lexical = candidates(&hits)?;
-        let result = coordinator.fuse_prepared(lexical, prepared, &params, cancel)?;
-        Ok(finish(&result, generation))
-    })();
-    Ok(fused)
+    let prepared = match prepared {
+        Ok(prepared) => prepared,
+        Err(e) => return Ok(Err(e)),
+    };
+    if let Some(pool) = pool {
+        pool.held = prepared.is_complete().then(|| Held {
+            search: search_of(request),
+            generation: generation(),
+            resolver: resolver.generation(),
+            reach,
+            prepared: prepared.again(),
+        });
+    }
+    Ok(fuse(&hits, prepared))
 }
 
 /// The window of the occurrence fusion scored `item` by, when it took one from the semantic side.
@@ -536,21 +669,22 @@ fn finish(result: &HybridSearchResult, generation: u64) -> HybridResult {
     }
 }
 
-/// The query vector the votes move, or `None` without votes (or in `lexical` mode, or with
-/// no semantic side to embed them).
+/// The query vector the votes move, or `None` without votes (or for a search that does not
+/// consult the semantic side, or with none to embed them).
 fn voted_query(
     coordinator: &HybridCoordinator,
     request: &HybridRequest,
+    params: &HybridSearchParams,
     cancel: &CancellationToken,
 ) -> Result<Option<Vec<f32>>> {
     if request.votes.is_empty()
-        || request.mode == HybridMode::Lexical
         || !coordinator.has_semantic_index()
+        || !coordinator.consults_semantic(&request.query, params)?
     {
         return Ok(None);
     }
     let texts: Vec<&str> = request.votes.iter().map(|v| v.text.as_str()).collect();
-    let lines = coordinator.embed_passages(&texts, cancel)?;
+    let lines = coordinator.embed_passages_cached(&texts, cancel)?;
     let query = coordinator.embed_query_cached(&request.query, cancel)?;
     let mut relevant = Vec::new();
     let mut irrelevant = Vec::new();
@@ -569,18 +703,18 @@ impl Engine {
     /// `request.query`, ranked as one list by the coordinator, `request.k` hits from
     /// `request.offset`. Refused when `k` is not 1..=[`MAX_K`], the offset is past it, an id
     /// is out of range or a score is not a number; a semantic side that cannot serve (no key
-    /// file for the set's library version, a failed scan) leaves the lexical hits, with the
-    /// reason.
+    /// file for the set's library version, a query or vote it cannot embed, a failed scan)
+    /// leaves the lexical hits, with the reason.
     pub fn hybrid_search(
         &self,
         request: &HybridRequest,
         lexical: &[LexicalHit],
         cancel: &CancellationToken,
     ) -> Result<HybridResult> {
-        let resolver = self
-            .current_resolver()
-            .ok()
-            .map(|own| with_foundational(request, own));
+        let open = self.open_resolver().ok();
+        let resolver = open
+            .clone()
+            .map(|open| with_foundational(request, self.host_resolver(open)));
         let resolver: &dyn CandidateResolver = match &resolver {
             Some(resolver) => resolver.as_ref(),
             None => &NoResolver,
@@ -590,7 +724,10 @@ impl Engine {
             request,
             lexical,
             resolver,
-            self.generation(),
+            &|| {
+                open.as_ref()
+                    .map_or_else(|| self.generation(), |open| open.set_generation())
+            },
             cancel,
         )
     }
@@ -619,11 +756,38 @@ impl Engine {
         hook: Option<&ResolverHook>,
         cancel: &CancellationToken,
     ) -> std::result::Result<Result<HybridResult>, E> {
-        let resolver = match hook {
-            Some(hook) => self.key_file_resolver().ok().map(hook),
-            None => self.current_resolver().ok(),
-        }
-        .map(|own| with_foundational(request, own));
+        self.hybrid_search_in(request, lexical, hook, None, cancel)
+    }
+
+    /// [`Self::hybrid_search_with_resolver`] whose semantic half `pool` keeps for the next
+    /// page: see [`SemanticPool`]. `total` counts the pool's whole depth from the first page.
+    pub fn hybrid_search_pooled<E>(
+        &self,
+        request: &HybridRequest,
+        lexical: impl FnOnce() -> std::result::Result<Vec<LexicalHit>, E>,
+        hook: Option<&ResolverHook>,
+        pool: &mut SemanticPool,
+        cancel: &CancellationToken,
+    ) -> std::result::Result<Result<HybridResult>, E> {
+        self.hybrid_search_in(request, lexical, hook, Some(pool), cancel)
+    }
+
+    fn hybrid_search_in<E>(
+        &self,
+        request: &HybridRequest,
+        lexical: impl FnOnce() -> std::result::Result<Vec<LexicalHit>, E>,
+        hook: Option<&ResolverHook>,
+        pool: Option<&mut SemanticPool>,
+        cancel: &CancellationToken,
+    ) -> std::result::Result<Result<HybridResult>, E> {
+        let open = self.open_resolver().ok();
+        let resolver = open.clone().map(|open| {
+            let own = match hook {
+                Some(hook) => hooked(open, hook),
+                None => self.host_resolver(open),
+            };
+            with_foundational(request, own)
+        });
         let resolver: &dyn CandidateResolver = match &resolver {
             Some(resolver) => resolver.as_ref(),
             None => &NoResolver,
@@ -633,7 +797,11 @@ impl Engine {
             request,
             lexical,
             resolver,
-            self.generation(),
+            &|| {
+                open.as_ref()
+                    .map_or_else(|| self.generation(), |open| open.set_generation())
+            },
+            pool,
             cancel,
         )
     }
@@ -651,7 +819,7 @@ impl Engine {
             request,
             lexical,
             &NoResolver,
-            0,
+            &|| 0,
             cancel,
         )
     }

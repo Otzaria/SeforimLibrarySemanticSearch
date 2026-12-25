@@ -393,12 +393,6 @@ pub fn build(request: BuildRequest, corpus: &dyn CorpusBooks) -> Result<BuildRep
 
 /// Open the model and prove it is a package of the family the artifact will name.
 ///
-/// The runtime refuses a width or a pooling that disagrees with the loaded backend before
-/// this returns, so two of the comparisons below can only fail through it. They are listed
-/// anyway: this table is the statement of what the loaded runtime can be held to, and
-/// leaving a field out of it because something else happens to cover it today is how such
-/// a check quietly stops covering it.
-///
 /// The package itself has to be one of the family's: its checksum among
 /// `query_packages`, which is also where the precision it is recorded under comes from.
 /// What it is, and the backend that ran it, become the artifact's provenance.
@@ -416,39 +410,7 @@ fn load_model(request: &BuildRequest) -> Result<(EmbeddingRuntime, VectorProvena
     );
     runtime.load()?;
 
-    for (field, declared, loaded) in [
-        (
-            "tokenizer_checksum",
-            declared.tokenizer_checksum.clone(),
-            runtime.tokenizer_checksum().unwrap_or_default().to_string(),
-        ),
-        (
-            "embedding_dim",
-            declared.embedding_dim.to_string(),
-            runtime.dim().to_string(),
-        ),
-        (
-            "pooling",
-            declared.pooling.clone(),
-            runtime.pooling().to_string(),
-        ),
-        (
-            // The backend clamps the request to its model's context length, so a build
-            // that asks for more than the weights allow embeds truncated text while the
-            // artifact declares the cap nobody honoured.
-            "max_tokens",
-            declared.max_tokens.to_string(),
-            runtime.max_tokens().to_string(),
-        ),
-    ] {
-        if declared != loaded {
-            return Err(PackError::ModelDisagreesWithFile {
-                field,
-                declared,
-                loaded,
-            });
-        }
-    }
+    crate::distribution::shard::check_family(&runtime, declared)?;
 
     let checksum = runtime.model_checksum().unwrap_or_default();
     let package = declared
@@ -723,10 +685,10 @@ fn embed_corpus(
 
         for batch in texts.chunks(batch_size) {
             let batch: Vec<&str> = batch.iter().map(String::as_str).collect();
-            for text in &batch {
-                token_audit.observe(runtime, text)?;
+            let (embedded, counts) = runtime.embed_batch_counted(&batch)?;
+            for tokens in counts {
+                token_audit.observe(tokens, runtime.max_tokens())?;
             }
-            let embedded = runtime.embed_batch(&batch)?;
             // The runtime already refuses a short batch from a backend; this is the same
             // invariant one layer up, where the slots would silently shift instead.
             if embedded.len() != batch.len() || embedded.iter().any(|v| v.len() != dim) {

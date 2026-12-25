@@ -2,10 +2,10 @@
 //!
 //! Provides a standalone command-line application for querying, indexing, and
 //! inspecting the Otzaria semantic search engine, and the build-side commands: `build`,
-//! which embeds a corpus into a base vector package, and `export-plan` and `embed-shard`,
+//! which embeds a corpus into a base vector package, and `plan` and `embed-shard`,
 //! which cut that work in two for machines that never meet.
 //!
-//! `export-plan` needs no embedding backend — it never turns text into a vector — so it
+//! `plan` needs no embedding backend — it never turns text into a vector — so it
 //! works in a default build, which is the one a release pipeline has. So does
 //! `model-checksum`, which reads a model without running it. `build` and `embed-shard` do
 //! turn text into vectors, and so need one compiled in.
@@ -42,7 +42,8 @@ Commands:
   version                             Display version and format information.
   status [--dir <path>]               Display search engine index and model status.
   search <query> [options]            Execute a search query against the engine.
-  index-text <key> <title> <text>     Index a plain-text book into the database.
+  index-text <key> <title> <text>     Try indexing a plain-text book: its vectors are kept
+                                      in memory only and end with the command.
   build [options]                     Embed a corpus and write a base vector package.
   plan [options]                      Apply the recipe to a corpus and write a vector
                                       build's plan, split against the release before.
@@ -123,7 +124,9 @@ Options for 'embed-shard':
   --threads <T>              ONNX Runtime threads per process (OTZARIA_ONNX_THREADS)
   --out <dir>                Receives vectors.f32, keys.bin, shard-manifest.json.
                              Leftovers from a session that died are overwritten — retrying a
-                             window is normal — but a finished shard is not.
+                             window is normal — but a finished shard is not: with
+                             --processes, repeating the command keeps the finished
+                             shards of the same plan and windows and embeds the rest.
   --allow-non-semantic       As for 'build'
 
 Options for 'adopt-shard':
@@ -260,16 +263,7 @@ fn main() {
         }
         "status" => {
             let db_dir = parse_arg(&args, "--dir").unwrap_or_else(|| "./semantic_db".to_string());
-            let config = SemanticConfig {
-                root_dir: PathBuf::from(&db_dir),
-                ..Default::default()
-            };
-            let engine_res = SemanticEngine::open(config);
-            let coordinator = match engine_res {
-                Ok(engine) => HybridCoordinator::new(Some(engine)),
-                Err(_) => HybridCoordinator::new(None),
-            };
-            let hybrid = OtzariaHybridEngine::new(coordinator);
+            let hybrid = open_or_report(&db_dir);
             let status = hybrid.get_semantic_status();
 
             println!("=== Otzaria Semantic Engine Status ===");
@@ -299,16 +293,7 @@ fn main() {
                 _ => Some(SearchMode::Hybrid),
             };
 
-            let config = SemanticConfig {
-                root_dir: PathBuf::from(&db_dir),
-                ..Default::default()
-            };
-            let engine_res = SemanticEngine::open(config);
-            let coordinator = match engine_res {
-                Ok(engine) => HybridCoordinator::new(Some(engine)),
-                Err(_) => HybridCoordinator::new(None),
-            };
-            let hybrid = OtzariaHybridEngine::new(coordinator);
+            let hybrid = open_or_report(&db_dir);
 
             let req = SearchRequest {
                 query: query.clone(),
@@ -406,7 +391,8 @@ fn main() {
             match hybrid.index_books(&[book]) {
                 Ok(Some(summary)) => {
                     println!(
-                        "Successfully indexed book '{}': {} chunks written.",
+                        "Indexed book '{}' in memory: {} chunks embedded. Nothing was saved: \
+                         this command's vectors end with it, and 'search' will not find them.",
                         key, summary.chunks_written
                     );
                 }
@@ -441,6 +427,17 @@ fn main() {
             process::exit(1);
         }
     }
+}
+
+/// The engine over `db_dir`, or, saying why on stderr, no semantic side at all.
+fn open_or_report(db_dir: &str) -> OtzariaHybridEngine {
+    let engine = SemanticEngine::open(SemanticConfig {
+        root_dir: PathBuf::from(db_dir),
+        ..Default::default()
+    })
+    .map_err(|error| eprintln!("The semantic engine at {db_dir} did not open: {error}"))
+    .ok();
+    OtzariaHybridEngine::new(HybridCoordinator::new(engine))
 }
 
 /// Validate a model the way `build` and the runtime will, and print what an identity has
@@ -604,7 +601,9 @@ fn run_plan(args: &[String]) {
 /// child process per sub-window, each writing its own.
 fn run_embed_shard(args: &[String]) {
     use otzaria_semantic_search::distribution::plan::EmbedManifest;
-    use otzaria_semantic_search::distribution::shard::{embed_shard, WorkerInfo, MODE_MOCK};
+    use otzaria_semantic_search::distribution::shard::{
+        embed_shard, is_finished, ShardPolicy, WorkerInfo, MODE_MOCK,
+    };
 
     let out = PathBuf::from(require_arg(args, "--out"));
     let plan_dir = PathBuf::from(require_arg(args, "--plan"));
@@ -624,7 +623,10 @@ fn run_embed_shard(args: &[String]) {
     if processes > 1 {
         // Sub-windows as even as integers allow; each child is this command with its own.
         let per = take.div_ceil(processes);
-        let mut children = Vec::new();
+        let policy = ShardPolicy {
+            allow_non_semantic: args.iter().any(|arg| arg == "--allow-non-semantic"),
+        };
+        let mut windows = Vec::new();
         for index in 0..processes {
             let from = skip + index * per;
             let count = per.min((skip + take).saturating_sub(from));
@@ -632,6 +634,17 @@ fn run_embed_shard(args: &[String]) {
                 break;
             }
             let dir = out.join(format!("shard-{index:03}"));
+            // Kept from an earlier run of this command that a worker failed in.
+            if is_finished(&dir, &plan, from, count, &policy)
+                .unwrap_or_else(|error| exit_with("A shard cannot be kept", error))
+            {
+                println!("{} is finished already", dir.display());
+                continue;
+            }
+            windows.push((dir, from, count));
+        }
+        let mut children = Vec::new();
+        for (dir, from, count) in windows {
             let mut command = process::Command::new(
                 env::current_exe().unwrap_or_else(|error| exit_with("Cannot find myself", error)),
             );
@@ -645,7 +658,7 @@ fn run_embed_shard(args: &[String]) {
                 .args(["--skip", &from.to_string(), "--take", &count.to_string()])
                 .arg("--out")
                 .arg(&dir);
-            if args.iter().any(|arg| arg == "--allow-non-semantic") {
+            if policy.allow_non_semantic {
                 command.arg("--allow-non-semantic");
             }
             if let Some(threads) = parse_arg(args, "--threads") {
@@ -770,15 +783,8 @@ fn run_adopt_shard(args: &[String]) {
     let dir = PathBuf::from(require_arg(args, "--dir"));
     let model = read_model(&require_arg(args, "--model"));
     let passage_package = passage_package_of(args, &model);
-    let digest = |name: &str| {
-        let path = dir.join(name);
-        let length = std::fs::metadata(&path)
-            .unwrap_or_else(|error| exit_with(&format!("Could not read {}", path.display()), error))
-            .len();
-        (length, sha256_file(&path))
-    };
-    let (keys_length, keys_sha256) = digest(KEYS_FILE);
-    let (vectors_length, vectors_sha256) = digest(VECTORS_FILE);
+    let (keys_sha256, keys_length) = sha256_file(&dir.join(KEYS_FILE));
+    let (vectors_sha256, vectors_length) = sha256_file(&dir.join(VECTORS_FILE));
     let records = keys_length / 32;
     if keys_length % 32 != 0 || vectors_length != records * u64::from(model.embedding_dim) * 4 {
         exit_with(
@@ -807,7 +813,7 @@ fn run_adopt_shard(args: &[String]) {
         mean_cosine: float("--parity-mean-cosine")
             .unwrap_or_else(|| exit_with("--parity-mean-cosine", "required with a certificate")),
         document_sha256: parse_arg(args, "--parity-document")
-            .map(|path| sha256_file(Path::new(&path))),
+            .map(|path| sha256_file(Path::new(&path)).0),
     });
     let manifest = ShardManifest {
         format: SHARD_FORMAT.to_string(),
@@ -1225,23 +1231,12 @@ fn run_key_ivf(args: &[String]) {
     );
 }
 
-/// SHA-256 of a file, streamed; exits naming the file when it cannot be read.
-fn sha256_file(path: &Path) -> String {
-    use std::io::Read;
-    let mut file = std::fs::File::open(path)
+/// SHA-256 of a file and its size; exits naming the file when it cannot be read.
+fn sha256_file(path: &Path) -> (String, u64) {
+    let (sha256, size) = otzaria_semantic_search::distribution::sha256_file(path)
         .unwrap_or_else(|error| exit_with(&format!("Could not read {}", path.display()), error));
-    let mut hasher = <sha2::Sha256 as sha2::Digest>::new();
-    let mut buffer = vec![0u8; 1 << 20];
-    loop {
-        let read = file.read(&mut buffer).unwrap_or_else(|error| {
-            exit_with(&format!("Could not read {}", path.display()), error)
-        });
-        if read == 0 {
-            break;
-        }
-        sha2::Digest::update(&mut hasher, &buffer[..read]);
-    }
-    format!("{:x}", sha2::Digest::finalize(hasher))
+    let hex = sha256.iter().map(|byte| format!("{byte:02x}")).collect();
+    (hex, size)
 }
 
 fn run_build(args: &[String]) {

@@ -6,10 +6,10 @@
 //! codes lie together and a filter's runs stay few. All the sources must be on one
 //! quantizer and rotation, as a base and the deltas built on it with `--base-index` are.
 
-use super::install::commit;
+use super::install::{commit, settle};
 use super::{
-    index_file, recover, rotation_file, FileRef, KeyCatalogSource, KeyedDocument, KeyedSegment,
-    KeyedSet,
+    check_sources, index_file, recover, rotation_file, FileRef, KeyCatalogSource, KeyedDocument,
+    KeyedSegment, KeyedSet, Partials,
 };
 use crate::cancellation::CancellationToken;
 use crate::distribution::package::PackageKind;
@@ -17,9 +17,10 @@ use crate::errors::{ArtifactError, SemanticSearchError, VectorStoreError};
 use crate::semantic::ivf::layout::IvfLayout;
 use crate::semantic::ivf::merge::write_merged;
 use crate::semantic::segment_set::files::{
-    self, hash_file, io_error, SetLock, SEGMENTS_DIR, STAGING_DIR,
+    self, hash_file, io_error, write_atomically, SetLock, SEGMENTS_DIR, STAGING_DIR,
 };
-use crate::semantic::segment_set::{retry, space, CompactionPolicy};
+use crate::semantic::segment_set::install::space_or_io;
+use crate::semantic::segment_set::{space, CompactionPolicy};
 use crate::semantic::versioning::hex;
 use sha2::{Digest, Sha256};
 use std::fs;
@@ -69,7 +70,7 @@ pub fn compact(
     let catalog = catalogs
         .catalog(&set)
         .map_err(|reason| VectorStoreError::OpenFailed { reason })?;
-    set.attach(catalog.clone());
+    set.attach(catalog);
     let info = set.info().clone();
     let vectors_before = info.slots_live + info.slots_dead;
     let unchanged = |reason: String| KeyedCompactionReport {
@@ -99,24 +100,15 @@ pub fn compact(
         }
     }
 
-    // Every source's bytes, against its generation: a code copied from damage would land
-    // under a checksum computed afresh.
-    for entry in &set.document().segments {
-        let path = dir.join(&entry.index.file);
-        if hash_file(&path, cancel)? != entry.index.sha256 {
-            return Err(VectorStoreError::Corrupted {
-                reason: format!(
-                    "{} is not the index its generation names; scrub the set",
-                    path.display()
-                ),
-            }
-            .into());
-        }
-    }
+    check_sources(&set, cancel)?;
+    let catalog = catalogs
+        .checked_catalog(&set)
+        .map_err(|reason| VectorStoreError::OpenFailed { reason })?;
 
     let staging = dir.join(STAGING_DIR);
-    fs::create_dir_all(&staging).map_err(io_error(format!("creating {}", staging.display())))?;
+    fs::create_dir_all(&staging).map_err(space_or_io(&staging, 0))?;
     let partial = staging.join("compacted.ivf.faiss.partial");
+    let _cleanup = Partials(vec![partial.clone()]);
     let sources: Vec<&IvfLayout> = (0..set.document().segments.len())
         .map(|seg| set.layout(seg))
         .collect();
@@ -132,15 +124,8 @@ pub fn compact(
                 .map(|ordinal| (ordinal, list)))
         },
         &partial,
-    );
-    let kept = match kept {
-        Ok(kept) => kept,
-        Err(error) => {
-            let _ = retry::remove_file(&partial);
-            return Err(error.into());
-        }
-    };
-    cancel.checkpoint()?;
+        cancel,
+    )?;
     let sha256 = hash_file(&partial, cancel)?;
     let size = fs::metadata(&partial)
         .map_err(io_error(format!("inspecting {}", partial.display())))?
@@ -160,11 +145,10 @@ pub fn compact(
         .map_err(io_error(format!("placing {}", target.display())))?;
     let rotation = match rotation {
         Some(source) => {
+            let from = dir.join(&source.file);
+            let bytes = fs::read(&from).map_err(io_error(format!("reading {}", from.display())))?;
             let to = dir.join(rotation_file(&id));
-            if !to.exists() {
-                fs::copy(dir.join(&source.file), &to)
-                    .map_err(io_error(format!("writing {}", to.display())))?;
-            }
+            write_atomically(&to, &bytes).map_err(space_or_io(&to, bytes.len()))?;
             Some(FileRef {
                 file: rotation_file(&id),
                 ..source
@@ -172,6 +156,7 @@ pub fn compact(
         }
         None => None,
     };
+    settle(dir, &id, &sha256)?;
     let committed = commit(
         dir,
         KeyedDocument {
@@ -199,6 +184,7 @@ pub fn compact(
         dir.display(),
         info.segments.len()
     );
+    prepare_catalog(dir, catalogs);
     Ok(KeyedCompactionReport {
         compacted: true,
         reason,
@@ -209,4 +195,16 @@ pub fn compact(
         vectors_after: kept,
         elapsed_ms: started.elapsed().as_millis() as u64,
     })
+}
+
+/// Have `catalogs` derive what the generation just made needs — a key directory, seconds of
+/// work — here, before a host reopens the set under the lock its searches wait for.
+pub(super) fn prepare_catalog(dir: &Path, catalogs: &dyn KeyCatalogSource) {
+    let prepared = KeyedSet::open_unlocked(dir)
+        .map_err(|error| error.to_string())
+        .and_then(|set| catalogs.catalog(&set).map(|_| ()));
+    if let Err(reason) = prepared {
+        // The next open derives it, or says why it cannot.
+        log::warn!("{}: no catalog was prepared: {reason}", dir.display());
+    }
 }

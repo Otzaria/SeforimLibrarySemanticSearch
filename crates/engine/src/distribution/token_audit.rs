@@ -103,12 +103,13 @@ pub(crate) struct BuildTokenAuditAccumulator {
 }
 
 impl BuildTokenAuditAccumulator {
+    /// One passage's count before the cap of `max_tokens`; `None` from a backend that
+    /// counts none.
     pub(crate) fn observe(
         &mut self,
-        runtime: &crate::semantic::embedding::EmbeddingRuntime,
-        text: &str,
+        tokens: Option<usize>,
+        max_tokens: usize,
     ) -> Result<(), EmbeddingError> {
-        let tokens = runtime.untruncated_token_count(text)?;
         let supported = tokens.is_some();
         if self.supported.is_some_and(|previous| previous != supported) {
             return Err(EmbeddingError::InferenceFailed {
@@ -124,7 +125,7 @@ impl BuildTokenAuditAccumulator {
             passages: 0,
             over_budget_passages: 0,
             discarded_tokens: 0,
-            max_tokens: runtime.max_tokens(),
+            max_tokens,
             max_observed: 0,
         });
         report.passages += 1;

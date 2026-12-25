@@ -1600,101 +1600,15 @@ fn many_vector_hits_are_the_set_s_hits_for_each_vector() {
     for (hits, text) in many.per_query.iter().zip(&queries) {
         assert_eq!(hits[0].key, ChunkKey::of(text));
     }
-}
-
-/// A host reads a book's slots, decodes them and scores them through the coordinator: the
-/// decoded vectors rank as the scan does, the scores are the scan's, and slots of a
-/// generation that is no longer open read as nothing rather than as other vectors.
-#[test]
-fn a_book_s_slots_decode_and_score_as_the_scan_reads_them() {
-    use otzaria_semantic_search::config::profiles::DEFAULT_WINDOW_PENALTY;
-    let dir = TempDir::new("book_slots");
-    let (model_path, vectors) = install(&dir);
-    let coordinator = HybridCoordinator::with_official_index(open_official(&vectors, &model_path));
-    let cancel = CancellationToken::new();
-
-    let book = coordinator.book_slots(GENESIS).unwrap();
-    let genesis: Vec<&str> = LINES
-        .iter()
-        .filter(|(_, book, _)| *book == GENESIS)
-        .map(|(_, _, text)| *text)
-        .collect();
-    assert_eq!(
-        book.slots
-            .iter()
-            .map(|stored| stored.slot.key)
-            .collect::<Vec<_>>(),
-        genesis
-            .iter()
-            .map(|text| ChunkKey::of(text))
-            .collect::<Vec<_>>(),
-        "in the book's order"
-    );
-    assert_eq!(
-        book.slots.iter().map(|s| s.hint).collect::<Vec<_>>(),
-        [0, 1, 2]
-    );
-    assert!(coordinator
-        .book_slots("no/such/book.txt")
-        .unwrap()
-        .slots
-        .is_empty());
-
-    let slots: Vec<SlotRef> = book.slots.iter().map(|stored| stored.slot).collect();
-    let query = coordinator.embed_queries(&[LINES[1].2], &cancel).unwrap();
-    let query: Vec<&[f32]> = query.iter().map(Vec::as_slice).collect();
-    let hits = coordinator
-        .vector_hits_many(&query, 100, None, DEFAULT_WINDOW_PENALTY, &cancel)
-        .unwrap();
-    let scan_score = |slot: &SlotRef| {
-        hits.per_query[0]
-            .iter()
-            .find(|hit| (hit.seg, hit.slot) == (slot.seg, slot.slot))
-            .map(|hit| hit.score)
-            .unwrap()
-    };
-
-    let decoded = coordinator.decode_slots(&slots, book.generation).unwrap();
-    for (vector, slot) in decoded.iter().zip(&slots) {
-        let vector = vector.as_ref().expect("a live slot decodes");
-        let dot: f32 = vector.iter().zip(query[0]).map(|(a, b)| a * b).sum();
-        assert!((dot - scan_score(slot)).abs() < 1e-4, "{slot:?}");
-    }
-
-    let scored = coordinator
-        .score_slots_many(
-            &query,
-            &slots,
-            book.generation,
-            DEFAULT_WINDOW_PENALTY,
-            &cancel,
-        )
-        .unwrap();
-    for (score, slot) in scored[0].iter().zip(&slots) {
-        assert_eq!(score.map(f32::to_bits), Some(scan_score(slot).to_bits()));
-    }
-
-    let stale = book.generation + 1;
-    assert!(coordinator
-        .decode_slots(&slots, stale)
-        .unwrap()
-        .iter()
-        .all(Option::is_none));
-    assert_eq!(
-        coordinator
-            .score_slots_many(&query, &slots, stale, DEFAULT_WINDOW_PENALTY, &cancel)
-            .unwrap(),
-        vec![vec![None; slots.len()]]
-    );
-
     // Without a vector set there is nothing to read.
-    let none = HybridCoordinator::new(None);
     assert!(matches!(
-        none.book_slots(GENESIS),
-        Err(SemanticSearchError::Config(_))
-    ));
-    assert!(matches!(
-        none.vector_hits_many(&query, 1, None, DEFAULT_WINDOW_PENALTY, &cancel),
+        HybridCoordinator::new(None).vector_hits_many(
+            &views,
+            1,
+            None,
+            DEFAULT_WINDOW_PENALTY,
+            &cancel
+        ),
         Err(SemanticSearchError::Config(_))
     ));
 }

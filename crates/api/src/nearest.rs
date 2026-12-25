@@ -192,7 +192,6 @@ impl Engine {
             }
             None => None,
         };
-        let resolver = self.current_resolver()?;
         let info = self
             .coordinator
             .vector_set_info()
@@ -200,6 +199,7 @@ impl Engine {
         let generation = info.generation;
         let changed =
             || Error::NotFound("the vector generation changed during nearest; try again".into());
+        let resolver = self.resolver_at(generation)?;
 
         // The points' vectors: texts embedded by their role, vectors checked and scaled.
         let embed_started = Instant::now();

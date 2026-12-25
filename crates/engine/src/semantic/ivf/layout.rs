@@ -394,24 +394,26 @@ impl IvfLayout {
     ///
     /// # Errors
     ///
-    /// [`VectorStoreError::OpenFailed`] when the file cannot be opened or mapped, or is an
-    /// index this reader does not read — another index type, quantizer, code or metric —
-    /// and [`VectorStoreError::Corrupted`], naming the file and what is wrong, for anything
-    /// else about its bytes.
+    /// [`VectorStoreError::Unreadable`] when the file cannot be opened or mapped,
+    /// [`VectorStoreError::OpenFailed`] when it is an index this reader does not read —
+    /// another index type, quantizer, code or metric — and [`VectorStoreError::Corrupted`],
+    /// naming the file and what is wrong, for anything else about its bytes.
     pub fn open(path: &Path) -> Result<Self, VectorStoreError> {
         if cfg!(target_endian = "big") {
             return Err(VectorStoreError::OpenFailed {
                 reason: "FAISS index files are little-endian, and this host is not".to_string(),
             });
         }
-        let file = File::open(path).map_err(|error| VectorStoreError::OpenFailed {
-            reason: format!("{}: {error}", path.display()),
+        let file = File::open(path).map_err(|source| VectorStoreError::Unreadable {
+            context: format!("opening {}", path.display()),
+            source,
         })?;
         // SAFETY: as for a segment (`Segment::open`): an index is written beside its
         // segment once, renamed into place complete and never opened for writing again.
         // Another process editing it in place would be damage this crate cannot prevent.
-        let map = unsafe { Mmap::map(&file) }.map_err(|error| VectorStoreError::OpenFailed {
-            reason: format!("{}: could not be mapped: {error}", path.display()),
+        let map = unsafe { Mmap::map(&file) }.map_err(|source| VectorStoreError::Unreadable {
+            context: format!("mapping {}", path.display()),
+            source,
         })?;
         Self::parse(path, map).map_err(|fault| match fault {
             Fault::Unsupported(reason) => VectorStoreError::OpenFailed {

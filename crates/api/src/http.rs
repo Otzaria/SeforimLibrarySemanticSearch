@@ -5,6 +5,7 @@
 
 use crate::error::{Error, Result};
 use std::io::Read;
+use std::sync::LazyLock;
 use std::time::{Duration, SystemTime};
 
 /// An HTTP method the updater uses.
@@ -106,6 +107,8 @@ pub(crate) fn rate_limited(reset_at: Option<SystemTime>, url: &str) -> Error {
 /// Sends the updater's requests; [`HttpsClient`] unless the host passes another.
 pub trait HttpClient: Send + Sync {
     /// Sends `request`; an HTTP error status is a response, not an error.
+    /// [`std::io::ErrorKind::InvalidInput`] is a request the client refuses; any other error is
+    /// the network's.
     fn send(&self, request: &HttpRequest) -> std::io::Result<HttpResponse>;
 
     /// Answers from a local source, not the network: no cached release list, no page probe,
@@ -120,44 +123,50 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 /// The app's downloader's: how long the built-in client waits for the next bytes.
 const STALL_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// HTTPS through rustls with the ring provider, installed once for the process.
+/// HTTPS through rustls with the ring provider, installed once for the process. Requests to one
+/// host share its connections, whichever client sends them.
 pub struct HttpsClient;
+
+/// The one agent, for its pool of connections; what differs by request is set on the request.
+static AGENT: LazyLock<ureq::Agent> = LazyLock::new(|| {
+    // ring, not aws-lc: no C build for every mobile target; it lacks only post-quantum key
+    // exchange, which rustls marks with a deprecation.
+    #[allow(deprecated)]
+    let provider = rustls::crypto::ring::default_provider();
+    let _ = provider.install_default();
+    ureq::Agent::new_with_config(
+        ureq::Agent::config_builder()
+            .https_only(true)
+            .http_status_as_error(false)
+            .max_redirects_will_error(false)
+            .timeout_connect(Some(CONNECT_TIMEOUT))
+            .timeout_per_read(Some(STALL_TIMEOUT))
+            .build(),
+    )
+});
 
 impl HttpClient for HttpsClient {
     fn send(&self, request: &HttpRequest) -> std::io::Result<HttpResponse> {
-        static PROVIDER: std::sync::Once = std::sync::Once::new();
-        // ring, not aws-lc: no C build for every mobile target; it lacks only post-quantum key
-        // exchange, which rustls marks with a deprecation.
-        #[allow(deprecated)]
-        PROVIDER.call_once(|| {
-            let _ = rustls::crypto::ring::default_provider().install_default();
-        });
         if !request.url.starts_with("https://") {
-            return Err(std::io::Error::other(format!(
-                "{} is not an https:// URL",
-                request.url
-            )));
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("{} is not an https:// URL", request.url),
+            ));
         }
-        let agent = ureq::Agent::new_with_config(
-            ureq::Agent::config_builder()
-                .https_only(true)
-                .http_status_as_error(false)
+        let call = |builder: ureq::RequestBuilder<ureq::typestate::WithoutBody>| {
+            let mut builder = builder
+                .config()
                 .max_redirects(if request.follow_redirects { 10 } else { 0 })
-                .max_redirects_will_error(false)
                 .timeout_global(request.timeout)
-                .timeout_connect(Some(CONNECT_TIMEOUT))
-                .timeout_per_read(Some(STALL_TIMEOUT))
-                .build(),
-        );
-        let call = |mut builder: ureq::RequestBuilder<ureq::typestate::WithoutBody>| {
+                .build();
             for (name, value) in &request.headers {
                 builder = builder.header(name, value);
             }
             builder.call()
         };
         let response = match request.method {
-            Method::Get => call(agent.get(&request.url)),
-            Method::Head => call(agent.head(&request.url)),
+            Method::Get => call(AGENT.get(&request.url)),
+            Method::Head => call(AGENT.head(&request.url)),
         }
         .map_err(std::io::Error::other)?;
         let status = response.status().as_u16();
@@ -188,6 +197,23 @@ pub(crate) fn upd(e: impl std::fmt::Display) -> Error {
     Error::Update(e.to_string())
 }
 
+/// `SemanticDownloadClient`: GitHub's rate limit (a bare 429 included) says when to come back;
+/// a timeout or a server error is the network's; anything else is the file's.
+pub(crate) fn status_error(response: &HttpResponse, url: &str) -> Error {
+    if let Some(reset_at) = response.rate_limit(SystemTime::now()) {
+        return rate_limited(reset_at, url);
+    }
+    if response.status == 429 {
+        return rate_limited(None, url);
+    }
+    let message = format!("GET {url}: HTTP {}", response.status);
+    if response.status == 408 || response.status >= 500 {
+        Error::Network(message)
+    } else {
+        upd(message)
+    }
+}
+
 /// A 2xx response's body, up to `limit` bytes.
 pub(crate) fn read_body(response: HttpResponse, url: &str, limit: u64) -> Result<Vec<u8>> {
     let mut bytes = Vec::new();
@@ -195,7 +221,7 @@ pub(crate) fn read_body(response: HttpResponse, url: &str, limit: u64) -> Result
         .body
         .take(limit + 1)
         .read_to_end(&mut bytes)
-        .map_err(|e| upd(format!("GET {url}: {e}")))?;
+        .map_err(|e| Error::Network(format!("GET {url}: {e}")))?;
     if bytes.len() as u64 > limit {
         return Err(upd(format!("GET {url}: the response is too large")));
     }

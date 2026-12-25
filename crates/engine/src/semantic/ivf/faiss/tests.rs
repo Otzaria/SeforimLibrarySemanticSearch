@@ -114,6 +114,9 @@ fn the_mapped_index_answers_as_the_one_in_memory() {
             let mapped = ivf.search(query, 10, nprobe, None).unwrap();
             assert_eq!(mapped.len(), 10);
             assert_eq!(mapped, built.search(query, 10, nprobe, None));
+            // The lists ranked beforehand give the same.
+            let lists = ivf.coarse(query, nprobe).unwrap();
+            assert_eq!(ivf.search_lists(query, 10, &lists).unwrap(), mapped);
         }
     }
 }
@@ -215,15 +218,15 @@ fn a_non_residual_index_answers_as_in_memory_and_as_its_bytes_score() {
     }
 }
 
-/// A library under a Hebrew folder name: FAISS opens files through narrow-character
-/// APIs, which on Windows read the path in the ANSI code page, not UTF-8.
+/// A library under a folder name no single ANSI code page holds: FAISS's own file calls
+/// read a path in the process's.
 #[test]
 fn an_index_under_a_hebrew_path_opens() {
     let built = Built::ivf();
     let dir = TempDir::new("hebrew_path");
     let written = dir.join("segment.ivf");
     built.write(&written);
-    let hebrew = dir.join("\u{05e1}\u{05e4}\u{05e8}\u{05d9}\u{05dd}");
+    let hebrew = dir.join("\u{05e1}\u{05e4}\u{05e8}\u{05d9}\u{05dd} \u{4e66}\u{0416}");
     std::fs::create_dir(&hebrew).unwrap();
     let path = hebrew.join("segment.ivf");
     std::fs::rename(&written, &path).unwrap();

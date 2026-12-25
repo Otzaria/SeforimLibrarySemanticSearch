@@ -373,6 +373,7 @@ fn install_index(set: &Path, release: &str) {
         &IvfFiles {
             index: &segment.with_extension("ivf.faiss"),
             rotation: None,
+            index_verified: false,
         },
         &InstallExpectation {
             identity: manifest.identity.clone(),
@@ -393,6 +394,7 @@ struct ExactCatalog {
     by_position: BTreeMap<u32, u64>,
     order: BTreeMap<u64, u32>,
     keys_sha256: [u8; 32],
+    positions: u32,
 }
 
 fn exact_records(exact: &SegmentSet) -> (BTreeMap<u64, u8>, BTreeMap<u64, BTreeSet<String>>) {
@@ -441,6 +443,7 @@ impl ExactCatalog {
             by_position,
             order,
             keys_sha256,
+            positions: set.positions(),
         }
     }
 }
@@ -464,6 +467,10 @@ impl KeyCatalog for ExactCatalog {
         self.by_position
             .get(&position)
             .is_some_and(|key| self.roles.contains_key(key))
+    }
+
+    fn dead(&self) -> u64 {
+        (0..self.positions).filter(|&p| !self.is_live(p)).count() as u64
     }
 
     fn ordinal(&self, position: u32) -> Option<u32> {

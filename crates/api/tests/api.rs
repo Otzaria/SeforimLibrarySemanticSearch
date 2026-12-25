@@ -49,6 +49,46 @@ fn errors_name_the_problem() {
     let _ = std::fs::remove_dir_all(&vectors);
 }
 
+/// With no catalogue saved, a server that cannot be reached is the network's error, as is one
+/// that fails; not a catalogue that does not read.
+#[test]
+fn an_unreachable_catalogue_is_the_network_s() {
+    struct Down(Option<u16>);
+    impl HttpClient for Down {
+        fn send(&self, _: &HttpRequest) -> std::io::Result<HttpResponse> {
+            match self.0 {
+                Some(status) => Ok(HttpResponse {
+                    status,
+                    headers: Vec::new(),
+                    body: Box::new(std::io::empty()),
+                }),
+                None => Err(std::io::Error::other("offline")),
+            }
+        }
+    }
+    let vectors = std::env::temp_dir().join(format!("sem-api-offline-{}", std::process::id()));
+    for status in [None, Some(503)] {
+        let _ = std::fs::remove_dir_all(&vectors);
+        let error = Engine::check_for_updates(UpdateRequest {
+            client: Some(std::sync::Arc::new(Down(status))),
+            ..UpdateRequest::new(
+                &vectors,
+                30,
+                github::CATALOG_URL,
+                ReleaseSource {
+                    api_base: github::API_BASE.into(),
+                    web_base: None,
+                    cached_releases: None,
+                },
+            )
+        })
+        .wait()
+        .unwrap_err();
+        assert!(matches!(error, Error::Network(_)), "{status:?}: {error:?}");
+    }
+    let _ = std::fs::remove_dir_all(&vectors);
+}
+
 #[test]
 fn the_built_in_client_speaks_https_only() {
     let request = UpdateRequest::new(
@@ -609,20 +649,31 @@ mod with_fixture {
             ),
             (None, None)
         );
-        // Semantic grouping: every grouped line the semantic side found carries its own best
-        // vector score and window.
-        let semantic_grouped = engine
-            .hybrid_search(
-                &HybridRequest {
-                    mode: HybridMode::Semantic,
-                    grouping: Some(HybridGrouping::SameSection),
-                    k: 50,
-                    ..request.clone()
-                },
-                &[],
-                &never(),
-            )
-            .unwrap();
+        // The set names no sections, so its lines stay apart...
+        let by_section = || {
+            engine
+                .hybrid_search(
+                    &HybridRequest {
+                        mode: HybridMode::Semantic,
+                        grouping: Some(HybridGrouping::SameSection),
+                        k: 50,
+                        ..request.clone()
+                    },
+                    &[],
+                    &never(),
+                )
+                .unwrap()
+        };
+        assert!(by_section().hits.iter().all(|h| h.merged_count == 1));
+        // ...until the host's resolver does. Every grouped line the semantic side found then
+        // carries its own best vector score and window.
+        let one_section: std::sync::Arc<ResolverHook> = std::sync::Arc::new(|inner| {
+            std::sync::Arc::new(OneSection(inner))
+                as std::sync::Arc<dyn resolver::CandidateResolver>
+        });
+        engine.set_resolver(Some(one_section));
+        let semantic_grouped = by_section();
+        engine.set_resolver(None);
         let members: Vec<_> = semantic_grouped
             .hits
             .iter()
@@ -1051,12 +1102,12 @@ mod with_fixture {
         );
     }
 
-    /// A set this build does not open (damaged, of a line recipe it no longer writes, or
-    /// without its key file) is not up to date: the check installs the base again
+    /// A set this build does not open (damaged, or of a line recipe it no longer writes) is not
+    /// up to date: the check installs the base again
     /// (`_needsRepair`), even at the version it stands at.
     #[test]
     fn a_set_this_build_does_not_open_is_replaced_by_its_base() {
-        for case in ["damaged", "line-recipe", "keys"] {
+        for case in ["damaged", "line-recipe", "no-index", "short-index"] {
             let (_scratch, fixture, vectors, engine) = installed(&format!("repair-{case}"));
             drop(engine);
             match case {
@@ -1077,7 +1128,19 @@ mod with_fixture {
                     std::fs::write(&set_path, bytes).unwrap();
                     std::fs::write(&pointer_path, serde_json::to_vec(&pointer).unwrap()).unwrap();
                 }
-                _ => std::fs::remove_file(vectors.join("keys/v30.olk")).unwrap(),
+                _ => {
+                    let index = std::fs::read_dir(vectors.join("segments"))
+                        .unwrap()
+                        .map(|entry| entry.unwrap().path())
+                        .find(|path| path.to_string_lossy().ends_with(".ivf.faiss"))
+                        .unwrap();
+                    if case == "no-index" {
+                        std::fs::remove_file(index).unwrap();
+                    } else {
+                        let bytes = std::fs::read(&index).unwrap();
+                        std::fs::write(&index, &bytes[..bytes.len() / 2]).unwrap();
+                    }
+                }
             }
             assert!(open(&vectors).is_err(), "{case}");
             let outcome = run(&request(&vectors, &fixture, 30)).unwrap();
@@ -1096,6 +1159,319 @@ mod with_fixture {
             );
             assert!(!run(&request(&vectors, &fixture, 30)).unwrap().updated);
         }
+    }
+
+    /// The files a check fetched since `fixture`'s log was cleared, manifests left out.
+    fn fetched(fixture: &fixture::Fixture) -> Vec<String> {
+        fixture
+            .github
+            .log()
+            .into_iter()
+            .filter(|l| l.contains("/releases/download/") && !l.ends_with(".manifest.json"))
+            .collect()
+    }
+
+    /// A set whose key extras are gone or damaged is not up to date: that one file is fetched
+    /// again from its version's base, and a delta then applies to it. With no release to fetch
+    /// it from, the check says so.
+    #[test]
+    fn lost_key_extras_are_fetched_again() {
+        for case in ["missing", "damaged"] {
+            let (_scratch, fixture, vectors, engine) = installed(&format!("extras-{case}"));
+            drop(engine);
+            let extras = vectors.join("keys/v30.oka");
+            let whole = std::fs::read(&extras).unwrap();
+            let lose = || match case {
+                "missing" => std::fs::remove_file(&extras).unwrap(),
+                _ => std::fs::write(&extras, &whole[..whole.len() - 1]).unwrap(),
+            };
+
+            lose();
+            let plan = run(&UpdateRequest {
+                check_only: true,
+                ..request(&vectors, &fixture, 30)
+            })
+            .unwrap()
+            .plan
+            .unwrap();
+            assert!(plan.releases.is_empty(), "{case}");
+            assert_eq!(plan.bytes, whole.len() as u64, "{case}");
+            fixture.github.clear_log();
+            let outcome = run(&request(&vectors, &fixture, 30)).unwrap();
+            assert!(outcome.updated && outcome.packages.is_empty(), "{case}");
+            assert_eq!((outcome.from, outcome.to), (Some(30), Some(30)), "{case}");
+            assert_eq!(outcome.downloaded_bytes, whole.len() as u64, "{case}");
+            let files = fetched(&fixture);
+            assert!(
+                files.len() == 1 && files[0].ends_with(line_keys::extras::FILE_NAME),
+                "{case}: {files:?}"
+            );
+            assert_eq!(std::fs::read(&extras).unwrap(), whole, "{case}");
+            assert_eq!(
+                std::fs::read_dir(vectors.join("incoming")).unwrap().count(),
+                0
+            );
+
+            lose();
+            fixture.publish_base(31);
+            fixture.publish_delta(30, 31);
+            let outcome = run(&request(&vectors, &fixture, 31)).unwrap();
+            assert_eq!(outcome.packages.len(), 1, "{case}");
+            assert_eq!(outcome.packages[0].release_tag, fixture::delta_tag(31));
+            let engine = open(&vectors).unwrap();
+            assert_eq!(hits(&engine, fixture::ADDED.1)[0].0, 2, "{case}");
+            drop(engine);
+
+            std::fs::remove_file(vectors.join("keys/v31.oka")).unwrap();
+            fixture.github.unpublish(&fixture::release_tag(31));
+            let error = run(&request(&vectors, &fixture, 31)).unwrap_err();
+            assert!(
+                matches!(&error, Error::Update(m) if m.contains("key extras of library 31")),
+                "{case}: {error:?}"
+            );
+        }
+    }
+
+    /// `verify` reads the files that tie the vectors to the lines too; what it finds damaged, the
+    /// next open or update check replaces.
+    #[test]
+    fn a_damaged_line_file_is_found_and_replaced() {
+        let (_scratch, fixture, vectors, engine) = installed("damaged-lines");
+        let directory = vectors.join("gen-000001/keys.okd");
+        assert!(directory.exists());
+        for file in [
+            directory.clone(),
+            vectors.join("keys/v30.oka"),
+            vectors.join("keys/v30.olk"),
+        ] {
+            engine.verify(&never()).unwrap();
+            let mut bytes = std::fs::read(&file).unwrap();
+            let at = bytes.len() - 5;
+            bytes[at] ^= 1;
+            // A new file under the name: the engine has the old one mapped.
+            let damaged = file.with_extension("damaged");
+            std::fs::write(&damaged, bytes).unwrap();
+            std::fs::rename(&damaged, &file).unwrap();
+            assert!(engine.verify(&never()).is_err(), "{}", file.display());
+            assert!(!file.exists(), "{}", file.display());
+            if file != directory {
+                fixture.github.clear_log();
+                let outcome = run(&request(&vectors, &fixture, 30)).unwrap();
+                assert!(outcome.updated && outcome.packages.is_empty());
+                let name = match file.extension().unwrap().to_str() {
+                    Some("oka") => line_keys::extras::FILE_NAME,
+                    _ => line_keys::FILE_NAME,
+                };
+                let files = fetched(&fixture);
+                assert!(
+                    files.len() == 1 && files[0].ends_with(name),
+                    "{}: {files:?}",
+                    file.display()
+                );
+                assert!(file.exists(), "{}", file.display());
+                assert!(!run(&request(&vectors, &fixture, 30)).unwrap().updated);
+            }
+        }
+        let engine = open(&vectors).unwrap();
+        engine.verify(&never()).unwrap();
+    }
+
+    /// Key extras fetched again under an open engine: the check says the set changed, and a
+    /// reload, the generation the same, finds the short lines again.
+    #[test]
+    fn a_reload_takes_up_key_extras_fetched_again() {
+        let scratch = Scratch::new("extras-reload");
+        let fixture = fixture::write(&scratch.0.join("fixture"));
+        let vectors = scratch.0.join("vectors");
+        fixture.publish_base_with_a_short_line(30);
+        run(&request(&vectors, &fixture, 30)).unwrap();
+        let finds = |engine: &Engine| {
+            hits(engine, fixture::LINES[2].1)
+                .iter()
+                .any(|hit| (hit.0, hit.1) == fixture::SHORT_LINE)
+        };
+        assert!(finds(&open(&vectors).unwrap()));
+
+        std::fs::remove_file(vectors.join("keys/v30.oka")).unwrap();
+        let engine = open(&vectors).unwrap();
+        assert!(!finds(&engine));
+        assert!(!engine.reload().unwrap().reloaded);
+        let generation = engine.generation();
+        let outcome = run(&request(&vectors, &fixture, 30)).unwrap();
+        assert!(outcome.updated && outcome.packages.is_empty());
+        let reload = engine.reload().unwrap();
+        assert!(reload.reloaded);
+        assert_eq!(reload.generation, generation);
+        assert!(finds(&engine));
+        assert!(!engine.reload().unwrap().reloaded);
+    }
+
+    /// A damaged key file whose header reads is found before a delta is applied to it: that
+    /// file and the delta are fetched, not the base.
+    #[test]
+    fn a_delta_over_a_damaged_key_file_fetches_that_file_only() {
+        let (_scratch, fixture, vectors, engine) = installed("keys-delta");
+        drop(engine);
+        let keys = vectors.join("keys/v30.olk");
+        let mut bytes = std::fs::read(&keys).unwrap();
+        let at = bytes.len() - 5;
+        bytes[at] ^= 1;
+        std::fs::write(&keys, bytes).unwrap();
+        fixture.publish_base(31);
+        fixture.publish_delta(30, 31);
+        fixture.github.clear_log();
+        let outcome = run(&request(&vectors, &fixture, 31)).unwrap();
+        assert_eq!(outcome.packages.len(), 1);
+        assert_eq!(outcome.packages[0].release_tag, fixture::delta_tag(31));
+        let of_v30: Vec<String> = fetched(&fixture)
+            .into_iter()
+            .filter(|l| l.contains(&format!("/{}/", fixture::release_tag(30))))
+            .collect();
+        assert!(
+            of_v30.len() == 1 && of_v30[0].ends_with(line_keys::FILE_NAME),
+            "{of_v30:?}"
+        );
+        let engine = open(&vectors).unwrap();
+        assert_eq!(hits(&engine, fixture::ADDED.1)[0].0, 2);
+    }
+
+    /// A file of the set this device cannot read (here a link to itself) is the disk's error:
+    /// nothing is downloaded, and the set is as it was once the file reads again.
+    #[cfg(unix)]
+    #[test]
+    fn a_set_the_device_cannot_read_is_not_downloaded_again() {
+        let (_scratch, fixture, vectors, engine) = installed("unreadable");
+        drop(engine);
+        let index = std::fs::read_dir(vectors.join("segments"))
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|path| path.to_string_lossy().ends_with(".ivf.faiss"))
+            .unwrap();
+        for file in [
+            index,
+            vectors.join("keys/v30.olk"),
+            vectors.join("keys/v30.oka"),
+        ] {
+            let aside = vectors.join("aside");
+            std::fs::rename(&file, &aside).unwrap();
+            std::os::unix::fs::symlink(&file, &file).unwrap();
+            fixture.github.clear_log();
+            let error = run(&request(&vectors, &fixture, 30)).unwrap_err();
+            assert!(
+                matches!(error, Error::Io(_)),
+                "{}: {error:?}",
+                file.display()
+            );
+            assert!(fetched(&fixture).is_empty(), "{}", file.display());
+            std::fs::remove_file(&file).unwrap();
+            std::fs::rename(&aside, &file).unwrap();
+            assert!(!run(&request(&vectors, &fixture, 30)).unwrap().updated);
+        }
+    }
+
+    /// A base installed over a set that did not open, which does not open either: the check
+    /// says so, and later ones do not download that base again. A newer one is tried.
+    #[cfg(feature = "test-support")]
+    #[test]
+    fn a_base_that_does_not_open_is_downloaded_once() {
+        let (_scratch, fixture, vectors, engine) = installed("unopened");
+        drop(engine);
+        let failed = |version| {
+            fixture.github.clear_log();
+            update::set_no_set_opens_for_tests(true);
+            let error = run(&request(&vectors, &fixture, version)).unwrap_err();
+            update::set_no_set_opens_for_tests(false);
+            assert!(
+                matches!(&error, Error::Update(m) if m.contains("does not open")),
+                "{error:?}"
+            );
+            !fetched(&fixture).is_empty()
+        };
+        assert!(failed(30));
+        assert!(!failed(30));
+        assert!(!failed(30));
+        fixture.publish_base(31);
+        assert!(failed(31));
+        assert!(!failed(31));
+
+        // It opens after all: nothing to do, and the next damage is repaired.
+        assert!(!run(&request(&vectors, &fixture, 31)).unwrap().updated);
+        assert!(!vectors.join("base-unopened.json").exists());
+        assert!(failed(31));
+    }
+
+    /// Searches go on while a reload waits for one under way to end.
+    #[test]
+    fn a_waiting_reload_does_not_hold_up_a_search_s_start() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let (_scratch, fixture, vectors, engine) = installed("reload-waits");
+        fixture.publish_base(31);
+        run(&request(&vectors, &fixture, 31)).unwrap();
+        let asked = Asked::default();
+        let host = host_hook(false, &asked);
+        let started = std::sync::Arc::new(AtomicUsize::new(0));
+        let count = started.clone();
+        // Called when a search has the engine's resolver.
+        let hook = move |inner: std::sync::Arc<dyn resolver::CandidateResolver>| {
+            count.fetch_add(1, Ordering::SeqCst);
+            host(inner)
+        };
+        engine.set_resolver(Some(std::sync::Arc::new(hook)));
+        let pause = || std::thread::sleep(std::time::Duration::from_millis(300));
+        let request = SearchRequest {
+            books: Some(vec![1]),
+            ..query()
+        };
+        std::thread::scope(|scope| {
+            // The first search stops in the host's resolver, the vectors in use.
+            let held = asked.lock().unwrap();
+            let first = scope.spawn(|| engine.search(&request, &never()).map(drop));
+            pause();
+            let reload = scope.spawn(|| engine.reload());
+            pause();
+            let second = scope.spawn(|| engine.search(&request, &never()).map(drop));
+            let mut both = false;
+            for _ in 0..20 {
+                both = both || started.load(Ordering::SeqCst) == 2;
+                if !both {
+                    pause();
+                }
+            }
+            drop(held);
+            first.join().unwrap().unwrap();
+            second.join().unwrap().unwrap();
+            assert!(reload.join().unwrap().unwrap().reloaded);
+            assert!(both, "the second search waited for the reload");
+        });
+    }
+
+    /// A reload that comes between a search taking its resolver and scanning: the hits, their
+    /// lines and the generation reported are the new one's, whether or not the host's resolver
+    /// passes on what the engine tells it.
+    #[test]
+    fn a_search_a_reload_overtakes_is_of_one_generation() {
+        let (_scratch, fixture, vectors, engine) = installed("overtaken");
+        fixture.publish_base(31);
+        run(&request(&vectors, &fixture, 31)).unwrap();
+        let engine = std::sync::Arc::new(engine);
+        let host = host_hook(false, &Asked::default());
+        let reloading = std::sync::Arc::downgrade(&engine);
+        let first = std::sync::atomic::AtomicBool::new(true);
+        // Made when the search has its resolver and has not yet scanned.
+        let hook = move |inner: std::sync::Arc<dyn resolver::CandidateResolver>| {
+            if first.swap(false, std::sync::atomic::Ordering::Relaxed) {
+                let engine = reloading.upgrade().unwrap();
+                assert!(engine.reload().unwrap().reloaded);
+            }
+            host(inner)
+        };
+        engine.set_resolver(Some(std::sync::Arc::new(hook)));
+        let found = engine
+            .search(&SearchRequest::new(fixture::ADDED.1), &never())
+            .unwrap();
+        assert!(found.semantic_available, "{:?}", found.fallback_reason);
+        assert_eq!((found.hits[0].book_id, found.hits[0].line_index), (2, 2));
+        assert_eq!(found.generation, engine.generation());
     }
 
     /// A check-only update plans without downloading: the releases it would install, the
@@ -1226,6 +1602,9 @@ mod with_fixture {
             "{error}"
         );
         assert!(Engine::vectors_info(&vectors).unwrap().is_none());
+        let log = fixture.github.log();
+        assert!(!log.iter().any(|l| l.contains("/model-test/")), "{log:?}");
+        assert!(base_downloads(&fixture, 30).is_empty());
 
         run(&request(&vectors, &fixture, 30)).unwrap();
         fixture.publish_base(31);
@@ -1307,6 +1686,10 @@ mod with_fixture {
         assert_eq!(outcome.to, Some(fixture::LIBRARY_VERSION));
         let progress = progress.into_inner().unwrap();
         assert_eq!(progress.bytes_done, progress.bytes_total);
+        assert_eq!(
+            outcome.downloaded_bytes,
+            progress.bytes_total - (bytes.len() / 2) as u64
+        );
         let ranged = fixture
             .github
             .log()
@@ -2325,6 +2708,35 @@ mod with_fixture {
         }
     }
 
+    /// The engine's resolver, with every line in section 1 of its book.
+    struct OneSection(std::sync::Arc<dyn resolver::CandidateResolver>);
+
+    impl resolver::CandidateResolver for OneSection {
+        fn generation(&self) -> u64 {
+            self.0.generation() ^ 2
+        }
+
+        fn admissible_books(
+            &self,
+            filters: Option<&resolver::SearchFilters>,
+        ) -> std::result::Result<Option<resolver::BookSet>, resolver::ResolveError> {
+            self.0.admissible_books(filters)
+        }
+
+        fn resolve(
+            &self,
+            hits: &[resolver::VectorHit],
+            filters: Option<&resolver::SearchFilters>,
+            cancel: &CancellationToken,
+        ) -> std::result::Result<Vec<resolver::ResolvedLine>, resolver::ResolveError> {
+            let mut lines = self.0.resolve(hits, filters, cancel)?;
+            for line in &mut lines {
+                line.section_id = 1;
+            }
+            Ok(lines)
+        }
+    }
+
     /// Lines a host inserted at the start of book 1 (more than the book has: no line of the
     /// set is at a shifted place).
     const SHIFT: u64 = 100;
@@ -2443,6 +2855,111 @@ mod with_fixture {
         // Off: the word line at the new place is another line than the set's (1, 1).
         assert!(unmoved.hits.iter().all(|h| h.source != HitSource::Both));
         assert_eq!(at(&unmoved, (1, 1)), Some(HitSource::Semantic));
+    }
+
+    /// Votes on a query the model cannot embed leave the lexical hits with the reason, as the
+    /// same query without votes does; a phrase or lexical search says the side was not asked.
+    #[test]
+    fn votes_that_fail_leave_the_lexical_hits() {
+        let (_scratch, _fixture, _vectors, engine) = installed("votes-fail");
+        let word = [LexicalHit {
+            book_id: 1,
+            line_index: 1,
+            score: 9.0,
+            text: String::new(),
+            section: 0,
+            line_hash: 0,
+            facets: Vec::new(),
+        }];
+        let request = HybridRequest {
+            votes: vec![Vote {
+                text: fixture::LINES[1].1.into(),
+                relevant: true,
+            }],
+            ..HybridRequest::new(" ")
+        };
+        let beside = |request: &HybridRequest| {
+            engine
+                .hybrid_search_with(request, || Ok::<_, String>(word.to_vec()), &never())
+                .unwrap()
+                .unwrap()
+        };
+        let serial = engine.hybrid_search(&request, &word, &never()).unwrap();
+        for result in [serial, beside(&request)] {
+            assert_eq!(places(&result), [(1, 1)]);
+            assert_eq!(result.mode, HybridMode::Lexical);
+            assert!(!result.semantic_available && result.fallback_reason.is_some());
+            assert!(!result.semantic_skipped());
+        }
+        for skipped in [
+            HybridRequest {
+                mode: HybridMode::Lexical,
+                ..request.clone()
+            },
+            HybridRequest {
+                query: format!("\"{}\"", fixture::LINES[1].1),
+                ..request.clone()
+            },
+        ] {
+            let result = beside(&skipped);
+            assert_eq!(places(&result), [(1, 1)]);
+            assert!(result.semantic_skipped(), "{:?}", result.fallback_reason);
+        }
+    }
+
+    /// Pages of one search share the pool's scan, and are the pages of one long list; another
+    /// search, or a page past its depth, scans.
+    #[test]
+    fn a_pool_scans_once_for_the_pages_it_reaches() {
+        let (_scratch, _fixture, _vectors, engine) = installed("pool");
+        let asked = Asked::default();
+        engine.set_resolver(Some(host_hook(false, &asked)));
+        let scans = || std::mem::take(&mut *asked.lock().unwrap()).len();
+        let request = HybridRequest {
+            k: 4,
+            mode: HybridMode::Semantic,
+            ..HybridRequest::new(fixture::LINES[1].1)
+        };
+        let whole = engine.hybrid_search(&request, &[], &never()).unwrap();
+        assert_eq!(whole.hits.len(), 4);
+        assert_eq!(scans(), 1);
+
+        let mut pool = SemanticPool::new(4);
+        let mut page = |request: &HybridRequest| {
+            engine
+                .hybrid_search_pooled(
+                    request,
+                    || Ok::<_, String>(Vec::new()),
+                    None,
+                    &mut pool,
+                    &never(),
+                )
+                .unwrap()
+                .unwrap()
+        };
+        let at = |offset| HybridRequest {
+            k: 2,
+            offset,
+            ..request.clone()
+        };
+        assert_eq!(page(&at(0)).hits, whole.hits[..2]);
+        assert_eq!(scans(), 1);
+        assert_eq!(page(&at(2)).hits, whole.hits[2..]);
+        assert_eq!(scans(), 0, "the same search");
+        page(&at(3));
+        assert_eq!(scans(), 1, "past its depth");
+        let voted = HybridRequest {
+            votes: vec![Vote {
+                text: fixture::LINES[2].1.into(),
+                relevant: true,
+            }],
+            ..at(0)
+        };
+        page(&voted);
+        assert_eq!(scans(), 1, "another search");
+        page(&voted);
+        assert_eq!(scans(), 0);
+        engine.set_resolver(None);
     }
 
     /// Foundational books are an option: without them the foundational query does not run

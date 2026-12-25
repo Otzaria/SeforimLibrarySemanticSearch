@@ -15,25 +15,43 @@ pub struct FileDigest {
     pub size: u64,
 }
 
+/// SHA-256 of a whole file and its size, streamed: the one implementation for every file
+/// this repository hashes on its own.
+pub fn sha256_file(path: &Path) -> io::Result<([u8; 32], u64)> {
+    let digest = sha256_while(File::open(path)?, || true)?;
+    Ok(digest.expect("never stopped"))
+}
+
+/// SHA-256 of what is left in `reader` and its length, asking `go_on` before each 1 MiB;
+/// `None` once it says no.
+pub fn sha256_while(
+    mut reader: impl Read,
+    mut go_on: impl FnMut() -> bool,
+) -> io::Result<Option<([u8; 32], u64)>> {
+    let mut hasher = Sha256::new();
+    let mut buffer = vec![0u8; 1 << 20];
+    let mut size = 0u64;
+    while go_on() {
+        match reader.read(&mut buffer) {
+            Ok(0) => return Ok(Some((hasher.finalize().into(), size))),
+            Ok(read) => {
+                hasher.update(&buffer[..read]);
+                size += read as u64;
+            }
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(None)
+}
+
 impl FileDigest {
     /// Hash `path`, streamed.
     pub fn of(path: &Path) -> Result<Self, PackError> {
-        let mut file = File::open(path).map_err(io_error(format!("reading {}", path.display())))?;
-        let mut hasher = Sha256::new();
-        let mut buffer = vec![0u8; 1 << 20];
-        let mut size = 0u64;
-        loop {
-            let read = file
-                .read(&mut buffer)
-                .map_err(io_error(format!("reading {}", path.display())))?;
-            if read == 0 {
-                break;
-            }
-            hasher.update(&buffer[..read]);
-            size += read as u64;
-        }
+        let (sha256, size) =
+            sha256_file(path).map_err(io_error(format!("reading {}", path.display())))?;
         Ok(Self {
-            sha256: format!("{:x}", hasher.finalize()),
+            sha256: hex(&sha256),
             size,
         })
     }
@@ -154,3 +172,25 @@ impl Hasher for KeyHasher {
 
 pub(crate) type KeyMap<K, V> = std::collections::HashMap<K, V, KeyHash>;
 pub(crate) type KeySet<K> = std::collections::HashSet<K, KeyHash>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_file_hashes_as_its_bytes_and_stops_when_told() {
+        let dir = crate::distribution::testing::TempDir::new("sha256_file");
+        let path = dir.join("file");
+        // Past the read buffer, and not a multiple of it.
+        let bytes: Vec<u8> = (0..(2usize << 20) + 5).map(|i| (i % 251) as u8).collect();
+        std::fs::write(&path, &bytes).unwrap();
+        let whole = (sha256(&bytes), bytes.len() as u64);
+        assert_eq!(sha256_file(&path).unwrap(), whole);
+        let mut looks = 0;
+        let stopped = sha256_while(File::open(&path).unwrap(), || {
+            looks += 1;
+            looks < 2
+        });
+        assert_eq!((stopped.unwrap(), looks), (None, 2));
+    }
+}

@@ -4,28 +4,32 @@
 use crate::error::{Error, Result};
 use crate::highlight::{self, Highlight, HighlightRequest, QuickHighlights};
 use crate::model::{self, LicenseText};
-use crate::resolver::{book_id_of, book_key, resolver_for, ResolverHook};
+use crate::resolver::{
+    book_id_of, book_key, resolver_for, BookSet, CandidateResolver, ResolveError, ResolvedLine,
+    ResolverHook, SearchFilters, SelectedSlot, SlotRef, VectorHit,
+};
 use crate::update::{Update, UpdateRequest};
 use line_keys::DirectorySource;
 pub use otzaria_semantic_search::cancellation::CancellationToken;
+use otzaria_semantic_search::errors::{SemanticSearchError, VectorStoreError};
 use otzaria_semantic_search::hybrid::coordinator::{HybridCoordinator, HybridSearchParams};
 use otzaria_semantic_search::semantic::embedding::EmbeddingDeployment;
 use otzaria_semantic_search::semantic::keyed_set::{self, IvfFiles};
 use otzaria_semantic_search::semantic::official_index::{
     readable_store_for, LocalModel, OfficialIndexConfig, OfficialSemanticIndex, ReloadOutcome,
 };
-use otzaria_semantic_search::semantic::resolve::CandidateResolver;
 use otzaria_semantic_search::semantic::segment_set::{
-    CompactionPolicy, InstallExpectation, ReleaseManifest,
+    CompactionPolicy, InstallExpectation, ReleaseManifest, ScrubReport,
 };
-use otzaria_semantic_search::semantic::types::{SearchFilters, SearchMode};
+use otzaria_semantic_search::semantic::types::SearchMode;
 use otzaria_semantic_search::semantic::versioning::{
     IndexVersion, ModelIdentity, ModelPackage, TextIdentity,
 };
 use serde::{Deserialize, Serialize};
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
+use std::time::Instant;
 
 /// The line recipe the server builds the vectors under (`crates/seforim-text`).
 pub const LINE_TEXT_VERSION: u32 = 4;
@@ -308,8 +312,9 @@ pub struct Engine {
     pub(crate) vectors_dir: PathBuf,
     /// Each generation's key directory, opened or built as the engine opens it.
     pub(crate) directories: Arc<DirectorySource>,
-    /// The key file's resolver of the open generation's library version; `None` without one.
-    pub(crate) resolver: RwLock<Option<Arc<dyn CandidateResolver>>>,
+    /// The open generation and the key file's resolver of its library version; `None` without
+    /// one. Written for the whole of a reload.
+    resolver: RwLock<Option<(u64, Arc<dyn CandidateResolver>)>>,
     /// The host's own resolver ([`Engine::set_resolver`]); `None` (the default) uses the key
     /// file's.
     resolver_hook: RwLock<Option<Arc<ResolverHook>>>,
@@ -322,6 +327,159 @@ pub struct Engine {
 struct OpenedModel {
     spec: ModelSpec,
     license: Vec<String>,
+}
+
+/// One search's key file resolver. A reload may come between a search taking its resolver and
+/// scanning: the coordinator names the generation it scans to
+/// [`CandidateResolver::selected_slots`] first, and every answer from then on is that one's.
+pub(crate) struct OpenResolver {
+    directories: Arc<DirectorySource>,
+    vectors_dir: PathBuf,
+    /// The generation it answers for, and that one's resolver.
+    of: Mutex<(u64, Arc<dyn CandidateResolver>)>,
+}
+
+impl OpenResolver {
+    fn now(&self) -> (u64, Arc<dyn CandidateResolver>) {
+        self.of
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// The generation searched: the one the coordinator scanned, once it has.
+    pub(crate) fn set_generation(&self) -> u64 {
+        self.now().0
+    }
+
+    /// Answers for `generation`, which the caller holds open, from now on.
+    fn follow(&self, generation: u64) -> std::result::Result<(), ResolveError> {
+        let mut of = self.of.lock().unwrap_or_else(PoisonError::into_inner);
+        if of.0 != generation {
+            let resolver = resolver_for(&self.directories, &self.vectors_dir, generation)
+                .ok_or_else(|| ResolveError::Index {
+                    reason: "the vector set changed during the search; search again".into(),
+                })?;
+            *of = (generation, resolver);
+        }
+        Ok(())
+    }
+}
+
+impl CandidateResolver for OpenResolver {
+    fn generation(&self) -> u64 {
+        self.now().1.generation()
+    }
+
+    fn selected_slots(
+        &self,
+        filters: Option<&SearchFilters>,
+        set_generation: u64,
+        cancel: &CancellationToken,
+    ) -> std::result::Result<Option<Vec<SelectedSlot>>, ResolveError> {
+        self.follow(set_generation)?;
+        self.now().1.selected_slots(filters, set_generation, cancel)
+    }
+
+    fn admissible_books(
+        &self,
+        filters: Option<&SearchFilters>,
+    ) -> std::result::Result<Option<BookSet>, ResolveError> {
+        self.now().1.admissible_books(filters)
+    }
+
+    fn resolve(
+        &self,
+        hits: &[VectorHit],
+        filters: Option<&SearchFilters>,
+        cancel: &CancellationToken,
+    ) -> std::result::Result<Vec<ResolvedLine>, ResolveError> {
+        self.now().1.resolve(hits, filters, cancel)
+    }
+
+    fn unreached(
+        &self,
+        filters: Option<&SearchFilters>,
+        set_generation: u64,
+        cancel: &CancellationToken,
+    ) -> std::result::Result<Vec<SlotRef>, ResolveError> {
+        self.now().1.unreached(filters, set_generation, cancel)
+    }
+}
+
+/// The host's resolver over `open`, which is told the generation scanned whether or not the
+/// host's passes [`CandidateResolver::selected_slots`] on.
+struct Hooked {
+    open: Arc<OpenResolver>,
+    host: Arc<dyn CandidateResolver>,
+}
+
+impl CandidateResolver for Hooked {
+    fn generation(&self) -> u64 {
+        self.host.generation()
+    }
+
+    fn selected_slots(
+        &self,
+        filters: Option<&SearchFilters>,
+        set_generation: u64,
+        cancel: &CancellationToken,
+    ) -> std::result::Result<Option<Vec<SelectedSlot>>, ResolveError> {
+        self.open.follow(set_generation)?;
+        self.host.selected_slots(filters, set_generation, cancel)
+    }
+
+    fn admissible_books(
+        &self,
+        filters: Option<&SearchFilters>,
+    ) -> std::result::Result<Option<BookSet>, ResolveError> {
+        self.host.admissible_books(filters)
+    }
+
+    fn resolve(
+        &self,
+        hits: &[VectorHit],
+        filters: Option<&SearchFilters>,
+        cancel: &CancellationToken,
+    ) -> std::result::Result<Vec<ResolvedLine>, ResolveError> {
+        self.host.resolve(hits, filters, cancel)
+    }
+
+    fn unreached(
+        &self,
+        filters: Option<&SearchFilters>,
+        set_generation: u64,
+        cancel: &CancellationToken,
+    ) -> std::result::Result<Vec<SlotRef>, ResolveError> {
+        self.host.unreached(filters, set_generation, cancel)
+    }
+}
+
+/// `hook`'s resolver over `open`.
+pub(crate) fn hooked(open: Arc<OpenResolver>, hook: &ResolverHook) -> Arc<dyn CandidateResolver> {
+    let host = hook(open.clone());
+    Arc::new(Hooked { open, host })
+}
+
+/// `scrub`'s report on the set at `vectors_dir`, and whether `CURRENT` changed while it read;
+/// without a report when a generation collected meanwhile stopped it.
+fn scrubbed(
+    vectors_dir: &Path,
+    scrub: impl FnOnce() -> std::result::Result<ScrubReport, SemanticSearchError>,
+) -> Result<(Option<ScrubReport>, bool)> {
+    let current = || std::fs::read(vectors_dir.join("CURRENT")).ok();
+    let before = current();
+    let report = scrub();
+    let superseded = current() != before;
+    match report {
+        Ok(report) => Ok((Some(report), superseded)),
+        Err(
+            error @ (SemanticSearchError::Cancelled
+            | SemanticSearchError::VectorStore(VectorStoreError::Corrupted { .. })),
+        ) => Err(error.into()),
+        Err(_) if superseded => Ok((None, true)),
+        Err(error) => Err(error.into()),
+    }
 }
 
 pub(crate) fn check_id(id: u64) -> Result<u64> {
@@ -507,7 +665,9 @@ impl Engine {
                 family.tokenizer_checksum, loaded.tokenizer_checksum
             )));
         }
-        let resolver = resolver_for(&directories, &request.vectors_dir, index.generation());
+        let generation = index.generation();
+        let resolver = resolver_for(&directories, &request.vectors_dir, generation)
+            .map(|resolver| (generation, resolver));
         Ok(Self {
             coordinator: HybridCoordinator::with_official_index(index),
             vectors_dir: request.vectors_dir,
@@ -528,7 +688,7 @@ impl Engine {
 
     /// What `vectors_dir` holds, without opening it; `None` when nothing is installed.
     pub fn vectors_info(vectors_dir: &Path) -> Result<Option<VectorsInfo>> {
-        Ok(keyed_set::info(vectors_dir)?.map(|info| VectorsInfo {
+        Ok(line_keys::info(vectors_dir)?.map(|info| VectorsInfo {
             models_installed: model::precisions(vectors_dir, &info.identity.model),
             generation: info.generation,
             library_version: info.library_version,
@@ -548,21 +708,26 @@ impl Engine {
             .map_or(0, |info| info.generation)
     }
 
-    /// The open generation's resolver; refused when its library version has no key file, as
-    /// no hit can be tied to a line without one.
-    pub(crate) fn current_resolver(&self) -> Result<Arc<dyn CandidateResolver>> {
-        let own = self.key_file_resolver()?;
-        Ok(
-            match self
-                .resolver_hook
-                .read()
-                .unwrap_or_else(|e| e.into_inner())
-                .as_ref()
-            {
-                Some(hook) => hook(own),
-                None => own,
-            },
-        )
+    /// This engine's resolver for generation `generation`, which is open; refused once it
+    /// is not.
+    pub(crate) fn resolver_at(&self, generation: u64) -> Result<Arc<dyn CandidateResolver>> {
+        let open = self.open_resolver()?;
+        open.follow(generation)
+            .map_err(|e| Error::NotFound(e.to_string()))?;
+        Ok(self.host_resolver(open))
+    }
+
+    /// `open` through the host's resolver ([`Self::set_resolver`]), when one is set.
+    pub(crate) fn host_resolver(&self, open: Arc<OpenResolver>) -> Arc<dyn CandidateResolver> {
+        let hook = self
+            .resolver_hook
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        match hook {
+            Some(hook) => hooked(open, &*hook),
+            None => open,
+        }
     }
 
     /// Gives searches the host's own resolver, made by `hook` from the engine's resolver of
@@ -577,23 +742,30 @@ impl Engine {
         self.coordinator.clear_query_cache();
     }
 
-    /// The open generation's key file resolver, with no host hook.
-    pub(crate) fn key_file_resolver(&self) -> Result<Arc<dyn CandidateResolver>> {
-        self.resolver
+    /// The open generation's key file resolver for one search, with no host hook: it says what
+    /// generation the search was of.
+    pub(crate) fn open_resolver(&self) -> Result<Arc<OpenResolver>> {
+        let open = self
+            .resolver
             .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
-            .ok_or_else(|| {
-                let version = self
-                    .coordinator
-                    .vector_set_info()
-                    .map_or(String::new(), |info| format!(" {}", info.library_version));
-                Error::NotFound(format!(
-                    "the vectors at {} have no key file for their library version{version}: \
-                     no result can be tied to a line; check for updates",
-                    self.vectors_dir.display()
-                ))
-            })
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        let Some(of) = open else {
+            let version = self
+                .coordinator
+                .vector_set_info()
+                .map_or(String::new(), |info| format!(" {}", info.library_version));
+            return Err(Error::NotFound(format!(
+                "the vectors at {} have no key file for their library version{version}: \
+                 no result can be tied to a line; check for updates",
+                self.vectors_dir.display()
+            )));
+        };
+        Ok(Arc::new(OpenResolver {
+            directories: self.directories.clone(),
+            vectors_dir: self.vectors_dir.clone(),
+            of: Mutex::new(of),
+        }))
     }
 
     /// The library version the open data is for; the host compares it with its own
@@ -646,7 +818,8 @@ impl Engine {
         }
     }
 
-    /// Opens the generation `CURRENT` names now, after an update or a compaction. Vectors
+    /// Opens the generation `CURRENT` names now, after an update or a compaction, or the open
+    /// one again when its key file or key extras were fetched again. Vectors
     /// that need another model are refused: open the engine again.
     pub fn reload(&self) -> Result<ReloadResult> {
         if let Some(info) = keyed_set::info(&self.vectors_dir)? {
@@ -663,11 +836,20 @@ impl Engine {
                 )));
             }
         }
+        // Searches go on meanwhile; one that starts before the resolver below is the new one
+        // follows the generation it scans ([`OpenResolver::follow`]).
         let outcome = self.coordinator.reload_semantic_vectors()?;
         let reloaded = matches!(outcome, Some(ReloadOutcome::Reloaded { .. }));
         if reloaded {
-            let resolver = resolver_for(&self.directories, &self.vectors_dir, self.generation());
-            *self.resolver.write().unwrap_or_else(|e| e.into_inner()) = resolver;
+            let mut resolver = self
+                .resolver
+                .write()
+                .unwrap_or_else(PoisonError::into_inner);
+            // Read under the lock, so the later of two reloads leaves the open one's.
+            let generation = self.generation();
+            *resolver = resolver_for(&self.directories, &self.vectors_dir, generation)
+                .map(|resolver| (generation, resolver));
+            drop(resolver);
             self.coordinator.clear_query_cache();
         }
         Ok(ReloadResult {
@@ -685,14 +867,12 @@ impl Engine {
         cancel: &CancellationToken,
     ) -> Result<SearchResult> {
         check_k(request.k)?;
-        let resolver = self.current_resolver()?;
         self.run(
             &request.query,
             None,
             request.k,
             request.offset,
             request.books.as_deref(),
-            resolver.as_ref(),
             cancel,
         )
     }
@@ -704,17 +884,25 @@ impl Engine {
         cancel: &CancellationToken,
     ) -> Result<SearchResult> {
         check_k(request.k)?;
-        let resolver = self.current_resolver()?;
-        let vector = self.line_vector(request.book_id, request.line_index)?;
-        let mut result = self.run(
-            "",
-            Some(vector),
-            request.k + 1,
-            0,
-            request.books.as_deref(),
-            resolver.as_ref(),
-            cancel,
-        )?;
+        let mut result = loop {
+            let generation = self.generation();
+            let found = self
+                .line_vector(request.book_id, request.line_index, generation)
+                .and_then(|vector| {
+                    self.run(
+                        "",
+                        Some(vector),
+                        request.k + 1,
+                        0,
+                        request.books.as_deref(),
+                        cancel,
+                    )
+                });
+            // The line's place is its generation's: again when a reload came between.
+            if self.generation() == generation || matches!(found, Err(Error::Cancelled)) {
+                break found?;
+            }
+        };
         result
             .hits
             .retain(|h| (h.book_id, h.line_index) != (request.book_id, request.line_index));
@@ -748,9 +936,8 @@ impl Engine {
     }
 
     /// The stored vector of a line: the code its first window with one uses, through the
-    /// key directory of the open generation.
-    fn line_vector(&self, book_id: u64, line_index: u64) -> Result<Vec<f32>> {
-        let generation = self.generation();
+    /// key directory of `generation`, the open one.
+    fn line_vector(&self, book_id: u64, line_index: u64, generation: u64) -> Result<Vec<f32>> {
         let directory = self
             .directories
             .cached(&self.vectors_dir.join(format!("gen-{generation:06}")))
@@ -772,7 +959,6 @@ impl Engine {
             })
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn run(
         &self,
         query: &str,
@@ -780,17 +966,16 @@ impl Engine {
         k: usize,
         offset: usize,
         books: Option<&[u64]>,
-        resolver: &dyn CandidateResolver,
         cancel: &CancellationToken,
     ) -> Result<SearchResult> {
+        let open = self.open_resolver()?;
         if offset > MAX_K {
             return Err(Error::Invalid(format!("offset must be at most {MAX_K}")));
         }
-        let generation = self.generation();
         if books.is_some_and(<[u64]>::is_empty) {
             return Ok(SearchResult {
                 hits: Vec::new(),
-                generation,
+                generation: open.set_generation(),
                 semantic_available: true,
                 fallback_reason: None,
                 latency_ms: 0,
@@ -812,9 +997,14 @@ impl Engine {
             query_vector,
             ..Default::default()
         };
-        let result =
-            self.coordinator
-                .search_cancellable(query, Vec::new(), &params, resolver, cancel)?;
+        let resolver = self.host_resolver(open.clone());
+        let result = self.coordinator.search_cancellable(
+            query,
+            Vec::new(),
+            &params,
+            resolver.as_ref(),
+            cancel,
+        )?;
         let hits = result
             .results
             .iter()
@@ -829,7 +1019,7 @@ impl Engine {
             .collect();
         Ok(SearchResult {
             hits,
-            generation,
+            generation: open.set_generation(),
             semantic_available: result.semantic_available,
             fallback_reason: result.fallback_reason,
             latency_ms: result.latency_ms,
@@ -940,15 +1130,29 @@ impl Engine {
         })
     }
 
-    /// Reads every block of the set against its checksums (the whole set).
+    /// Reads every byte of the set against its checksums (the whole set: the indexes, the key
+    /// file, the key extras and the key directory). A damaged file is taken away or condemned, so
+    /// the next update check or open replaces it.
     pub fn verify(&self, cancel: &CancellationToken) -> Result<VerifyResult> {
-        let report = keyed_set::scrub(&self.vectors_dir, cancel)?;
+        let started = Instant::now();
+        let (report, superseded) = scrubbed(&self.vectors_dir, || {
+            line_keys::scrub(&self.vectors_dir, cancel)
+        })?;
+        let Some(report) = report else {
+            return Ok(VerifyResult {
+                generation: self.generation(),
+                segments: 0,
+                bytes_checked: 0,
+                elapsed_ms: started.elapsed().as_millis() as u64,
+                superseded,
+            });
+        };
         Ok(VerifyResult {
             generation: report.generation,
             segments: report.segments,
             bytes_checked: report.bytes_checked,
             elapsed_ms: report.elapsed_ms,
-            superseded: report.superseded,
+            superseded: superseded || report.superseded,
         })
     }
 
@@ -979,6 +1183,8 @@ pub(crate) struct InstallFiles<'a> {
     pub manifest: &'a Path,
     pub published_sha256: Option<String>,
     pub ivf_index: &'a Path,
+    /// The index's bytes were checked against the manifest's SHA-256 as they came.
+    pub ivf_index_verified: bool,
     pub ivf_rotation: Option<&'a Path>,
     pub cancel: &'a CancellationToken,
 }
@@ -1011,9 +1217,67 @@ pub(crate) fn install(files: &InstallFiles<'_>) -> Result<u32> {
         &IvfFiles {
             index: files.ivf_index,
             rotation: files.ivf_rotation,
+            index_verified: files.ivf_index_verified,
         },
         &expect,
         files.cancel,
     )?;
     Ok(report.library_version)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use otzaria_semantic_search::errors::ArtifactError;
+
+    /// A flip of `CURRENT` during a scrub is reported, also when it took away the files being
+    /// read; damage and a cancel stay errors.
+    #[test]
+    fn a_set_that_changes_while_it_is_verified_is_superseded() {
+        let dir = std::env::temp_dir().join(format!("sem-engine-scrub-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let current = dir.join("CURRENT");
+        std::fs::write(&current, "1").unwrap();
+        let flip = || std::fs::write(&current, "2").unwrap();
+        let back = || std::fs::write(&current, "1").unwrap();
+        let report = || ScrubReport {
+            generation: 1,
+            segments: 1,
+            bytes_checked: 8,
+            elapsed_ms: 0,
+            superseded: false,
+        };
+        let gone = || {
+            SemanticSearchError::from(ArtifactError::Io {
+                context: "reading segments/x".into(),
+                source: std::io::Error::from(std::io::ErrorKind::NotFound),
+            })
+        };
+
+        let (read, superseded) = scrubbed(&dir, || Ok(report())).unwrap();
+        assert!(read.is_some() && !superseded);
+        let (read, superseded) = scrubbed(&dir, || {
+            flip();
+            Ok(report())
+        })
+        .unwrap();
+        assert!(read.is_some() && superseded);
+        back();
+        let (read, superseded) = scrubbed(&dir, || {
+            flip();
+            Err(gone())
+        })
+        .unwrap();
+        assert!(read.is_none() && superseded);
+        back();
+        assert!(scrubbed(&dir, || Err(gone())).is_err());
+        let damaged = scrubbed(&dir, || {
+            flip();
+            Err(SemanticSearchError::from(VectorStoreError::Corrupted {
+                reason: "damage".into(),
+            }))
+        });
+        assert!(damaged.is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

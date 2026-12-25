@@ -1,13 +1,10 @@
 //! Abandoning a query nobody is waiting for any more.
 //!
 //! The application searches as the user types — a query per keystroke — so every query
-//! but the last is obsolete by the time the next one arrives. A semantic query does not
-//! finish quickly on its own: it embeds the text and then scans every stored vector, with
-//! no index to narrow the scan (`O(N·D)`; see
-//! [`VectorSearchBackend`](crate::semantic::store_backend::VectorSearchBackend)). Over a
-//! library-sized artifact that is on the order of a second: `benches/vector_search.rs`
-//! extrapolates 1.1 s for the 6,058,210-line library at the production model's 256
-//! dimensions, single-threaded, on an Apple M4. Left to run, the queries a fast typist
+//! but the last is obsolete by the time the next one arrives. A semantic query embeds the
+//! text and then searches every index of the vector set
+//! ([`KeyedSet::search`](crate::semantic::keyed_set::KeyedSet::search)): tens of milliseconds
+//! over the library, more when its pages are cold. Left to run, the queries a fast typist
 //! abandons queue up, and the one that matters waits behind all of them.
 //!
 //! A [`CancellationToken`] is how a caller says "stop". It hands the token in with the
@@ -20,13 +17,15 @@
 //! * before anything else — before the result cache is consulted and before the query is
 //!   embedded — so a query cancelled before it starts costs nothing;
 //! * after the query is embedded, before the scan;
-//! * inside every vector scan, once per [`SCAN_CHECK_INTERVAL`] records;
+//! * inside the vector search: before each index file, and, under a filter, once per
+//!   [`SCAN_CHECK_INTERVAL`] runs of the codes it admits; in the exact scan of a server's
+//!   segments, once per [`SCAN_CHECK_INTERVAL`] records;
 //! * after the scan, before fusion;
 //! * after fusion, before the result is cached, counted, or handed back to be hydrated.
 //!
-//! Embedding a query is one inference call, which nothing outside it can interrupt, so the
-//! stretch between the first two checkpoints is the one place a cancelled query keeps
-//! running: for the length of one query embedding.
+//! Embedding a query is one inference call, and searching one index file one FAISS call,
+//! which nothing outside them can interrupt: a cancelled query runs on for the length of
+//! the one it is in.
 //!
 //! # Not a failure
 //!
@@ -48,17 +47,13 @@ use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-/// How many records a vector scan visits between two looks at its token.
+/// How many records an exact scan — or runs of codes a filtered search — visits between two
+/// looks at its token.
 ///
-/// A look is one relaxed load of a flag that is written at most once, so it is an L1 hit:
-/// about a nanosecond. A record is a dot product over every dimension plus the walk to it
-/// and the heap bookkeeping around it: ~180 ns at the production model's 256 dimensions and
-/// ~370 ns at 1,024 (`benches/vector_search.rs` on an Apple M4: 300,000 vectors in 52–57 ms,
-/// 100,000 in 36–38 ms). Looking at every record would already cost under 1%; looking every
-/// 1,024 costs one load per 0.2–0.4 ms of scanning, and the benchmark's scans measured the
-/// same with the looks as without them, within run-to-run noise. That is also how late a
-/// cancel can be noticed — 0.2–0.4 ms, far below anything a keystroke can tell apart. A
-/// power of two, so the test is a mask and not a division.
+/// A look is one relaxed load of a flag that is written at most once, about a nanosecond; a
+/// record is a dot product over every dimension, ~180 ns at 256 dimensions on an Apple M4. So
+/// the looks cost nothing that shows, and an exact scan notices a cancel within a fraction of
+/// a millisecond. A power of two, so the test is a mask and not a division.
 pub const SCAN_CHECK_INTERVAL: usize = 1024;
 
 /// A caller's way to abandon a search it no longer wants.

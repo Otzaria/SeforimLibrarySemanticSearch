@@ -42,6 +42,7 @@ use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::io::{Read, Seek};
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 /// Whether `model_path` names an ONNX graph: its extension is `onnx`, in any ASCII case.
 ///
@@ -156,6 +157,31 @@ pub struct OnnxPackage {
     files: Vec<PackageFile>,
     checksum: String,
     facts: GraphFacts,
+    stamps: Vec<Stamp>,
+}
+
+/// What the file system said of a file before it was hashed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Stamp {
+    path: PathBuf,
+    size: u64,
+    /// `None` where the file system keeps no such time.
+    modified: Option<SystemTime>,
+}
+
+impl Stamp {
+    fn new(path: &Path, metadata: &std::fs::Metadata) -> Self {
+        Self {
+            path: path.to_path_buf(),
+            size: metadata.len(),
+            modified: metadata.modified().ok(),
+        }
+    }
+
+    fn holds(&self) -> bool {
+        std::fs::metadata(&self.path)
+            .is_ok_and(|metadata| Self::new(&self.path, &metadata) == *self)
+    }
 }
 
 impl OnnxPackage {
@@ -182,6 +208,20 @@ impl OnnxPackage {
     /// The package checksum — what the manifest records as `model_checksum`.
     pub fn checksum(&self) -> &str {
         &self.checksum
+    }
+
+    /// SHA-256 of `tokenizer.json`.
+    pub fn tokenizer_checksum(&self) -> Option<&str> {
+        self.files
+            .iter()
+            .find(|file| file.relpath == ONNX_TOKENIZER_FILE)
+            .map(|file| file.sha256.as_str())
+    }
+
+    /// Whether every file still has the size and modification time it had before it was
+    /// hashed: what saves hashing hundreds of megabytes again in the process that did.
+    pub fn is_unchanged(&self) -> bool {
+        self.stamps.iter().all(Stamp::holds)
     }
 
     /// The exact text the checksum is the SHA-256 of.
@@ -307,8 +347,9 @@ pub fn validate_onnx_package(graph: &Path) -> Result<OnnxPackage, EmbeddingError
 
     // ── 1. the tokenizer is there at all ──
     let tokenizer = root.join(ONNX_TOKENIZER_FILE);
+    let mut stamps = vec![Stamp::new(graph, &graph_metadata)];
     match std::fs::metadata(&tokenizer) {
-        Ok(metadata) if metadata.is_file() => {}
+        Ok(metadata) if metadata.is_file() => stamps.push(Stamp::new(&tokenizer, &metadata)),
         Ok(_) => {
             return Err(invalid(format!(
                 "its tokenizer {} is not a regular file",
@@ -337,6 +378,7 @@ pub fn validate_onnx_package(graph: &Path) -> Result<OnnxPackage, EmbeddingError
         &graph_relpath,
         &tokenizer,
         &walked.summary.external,
+        &mut stamps,
     )
     .map_err(|failure| match failure {
         GraphFailure::Invalid(reason) => invalid(reason),
@@ -368,6 +410,7 @@ pub fn validate_onnx_package(graph: &Path) -> Result<OnnxPackage, EmbeddingError
         files,
         checksum,
         facts,
+        stamps,
     })
 }
 
@@ -1455,6 +1498,7 @@ fn resolve_external_data(
     graph_relpath: &str,
     tokenizer: &Path,
     references: &[ExternalReference],
+    stamps: &mut Vec<Stamp>,
 ) -> Result<Vec<PackageFile>, GraphFailure> {
     if references.is_empty() {
         return Ok(Vec::new());
@@ -1543,6 +1587,7 @@ fn resolve_external_data(
                 reference.tensor
             )));
         }
+        stamps.push(Stamp::new(&path, &metadata));
 
         let (sha256, size) = HashingReader::new(std::fs::File::open(&canonical)?).finish()?;
         if size < reference.needs_bytes {
@@ -1839,6 +1884,29 @@ mod tests {
         );
         assert_eq!(package.graph_path(), graph);
         assert_eq!(package.tokenizer_path(), dir.path().join("tokenizer.json"));
+    }
+
+    #[test]
+    fn a_validated_package_notices_a_file_that_changed_since() {
+        let dir = TempDir::new("stamp");
+        let graph = mock::write_stub_onnx_package(dir.path());
+        let package = validate_onnx_package(&graph).unwrap();
+        assert!(package.is_unchanged());
+        assert_eq!(
+            package.tokenizer_checksum(),
+            Some(sha256_hex(mock::STUB_TOKENIZER_JSON.as_bytes()).as_str())
+        );
+        // Same size, another time.
+        std::fs::File::options()
+            .write(true)
+            .open(&graph)
+            .unwrap()
+            .set_modified(SystemTime::now() - std::time::Duration::from_secs(60))
+            .unwrap();
+        assert!(!package.is_unchanged());
+        let package = validate_onnx_package(&graph).unwrap();
+        std::fs::remove_file(package.tokenizer_path()).unwrap();
+        assert!(!package.is_unchanged());
     }
 
     #[test]

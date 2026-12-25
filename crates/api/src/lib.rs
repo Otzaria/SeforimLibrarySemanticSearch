@@ -38,8 +38,8 @@ pub use highlight::{
 pub use http::{HttpClient, HttpRequest, HttpResponse, HttpsClient};
 pub use hybrid::{
     moved_query, FusionStrategy, GroupedLine, HitSource, HybridGrouping, HybridHit, HybridMode,
-    HybridRequest, HybridResult, LexicalHit, QueryTypeAlphas, RankingProfile, SearchProfile, Vote,
-    VOTE_IRRELEVANT_WEIGHT, VOTE_RELEVANT_WEIGHT,
+    HybridRequest, HybridResult, LexicalHit, QueryTypeAlphas, RankingProfile, SearchProfile,
+    SemanticPool, Vote, VOTE_IRRELEVANT_WEIGHT, VOTE_RELEVANT_WEIGHT,
 };
 pub use model::LicenseText;
 pub use nearest::{

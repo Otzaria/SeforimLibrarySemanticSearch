@@ -314,6 +314,70 @@ mod with_a_backend {
         }
     }
 
+    /// One worker of `embed-shard --processes 2` left no finished shard: the same command
+    /// again embeds that one alone and succeeds, whatever runs it.
+    #[test]
+    fn repeating_a_split_embedding_keeps_the_finished_shards() {
+        let dir = TempDir::new("embed_shard_retry");
+        let (model_file, checksum) = write_model_file(dir.path());
+        let chunking = ChunkerConfig::default();
+        let fixture = write_fixture(dir.path(), &stub_identity(&checksum, &chunking), &chunking);
+        let (plan, out) = (dir.path().join("plan"), dir.path().join("shards"));
+        let run = |args: &[&str]| {
+            let output = cli().args(args).output().expect("the CLI binary runs");
+            let text = String::from_utf8_lossy(&output.stdout).to_string()
+                + &String::from_utf8_lossy(&output.stderr);
+            assert!(output.status.success(), "{args:?}:\n{text}");
+            text
+        };
+        run(&[
+            "plan",
+            "--corpus-identity",
+            fixture.corpus_identity.to_str().unwrap(),
+            "--corpus-lines",
+            fixture.corpus_lines.to_str().unwrap(),
+            "--model",
+            fixture.model.to_str().unwrap(),
+            "--chunking",
+            fixture.chunking.to_str().unwrap(),
+            "--passage-quantization",
+            "int8",
+            "--out",
+            plan.to_str().unwrap(),
+        ]);
+        let embed = [
+            "embed-shard",
+            "--plan",
+            plan.to_str().unwrap(),
+            "--model-file",
+            model_file.to_str().unwrap(),
+            "--processes",
+            "2",
+            "--allow-non-semantic",
+            "--out",
+            out.to_str().unwrap(),
+        ];
+        run(&embed);
+        let manifest = |shard: &str| out.join(shard).join("shard-manifest.json");
+        let kept = std::fs::metadata(manifest("shard-000"))
+            .unwrap()
+            .modified()
+            .unwrap();
+        std::fs::remove_file(manifest("shard-001")).unwrap();
+
+        let text = run(&embed);
+        assert_eq!(text.matches("is finished already").count(), 1, "{text}");
+        assert!(manifest("shard-001").exists());
+        assert_eq!(
+            std::fs::metadata(manifest("shard-000"))
+                .unwrap()
+                .modified()
+                .unwrap(),
+            kept
+        );
+        assert_eq!(run(&embed).matches("is finished already").count(), 2);
+    }
+
     /// The lines the recipe embeds: everything in `LINES` but the one below
     /// `min_embeddable_chars`. Their texts are all different, so each is its own vector.
     const EMBEDDED: usize = 4;
@@ -507,8 +571,8 @@ mod with_a_backend {
 /// the production identity declares.
 ///
 /// `#[ignore]`d and **skips loudly**, matching the rest of the crate's real-model tests:
-/// the ordinary suite stays green without the gated download, and CI's `golden-onnx` job
-/// runs it with `--ignored` after fetching the package and the runtime.
+/// the ordinary suite stays green without the gated download, and it is run by hand with
+/// `--ignored` (`docs/ONNX_BACKEND.md` §8).
 #[cfg(all(feature = "onnx-backend", not(feature = "mock-embedding")))]
 #[test]
 #[ignore = "needs a Meivin graph and ONNX Runtime; set OTZARIA_TEST_ONNX_MODEL and OTZARIA_ONNX_RUNTIME"]

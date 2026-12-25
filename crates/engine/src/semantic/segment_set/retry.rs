@@ -36,12 +36,12 @@ thread_local! {
 }
 
 /// `fs::rename`.
-pub(crate) fn rename(from: &Path, to: &Path) -> io::Result<()> {
+pub fn rename(from: &Path, to: &Path) -> io::Result<()> {
     retried("moving", &[from, to], || fs::rename(from, to))
 }
 
 /// `fs::remove_file`.
-pub(crate) fn remove_file(path: &Path) -> io::Result<()> {
+pub fn remove_file(path: &Path) -> io::Result<()> {
     retried("removing", &[path], || fs::remove_file(path))
 }
 

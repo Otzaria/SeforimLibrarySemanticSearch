@@ -158,9 +158,8 @@ the prefix there too.
   those globals all the same (`dllexport`): a binary that links FAISS exports 57 FAISS
   symbols (statistics and tuning knobs). Harmless; removing them would mean patching FAISS.
 * Paths: FAISS opens files with `fopen` and `CreateFileA`, which read the path in the ANSI
-  code page. `semantic::ivf::faiss` passes it in that code page when every character has
-  an exact equivalent there (a Hebrew Windows is code page 1255), or the UTF-8 bytes when
-  the process's code page is UTF-8, and otherwise the path's 8.3 short name.
+  code page. `semantic::ivf::faiss` opens the file itself by its UTF-16 path and hands
+  FAISS the stream.
 * FAISS's C API returns its error message from a copy of the exception that MSVC has
   already freed, so on MSVC the crate reports FAISS failures without it.
 

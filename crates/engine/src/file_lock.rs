@@ -8,8 +8,8 @@ use std::fs::{File, OpenOptions, TryLockError};
 use std::io;
 use std::path::Path;
 
-/// Take the lock without waiting.
-pub(crate) fn try_lock(file: &File) -> Result<(), TryLockError> {
+/// Take the lock on `file` without waiting; closing it, or [`unlock`], gives it back.
+pub fn try_lock(file: &File) -> Result<(), TryLockError> {
     #[cfg(target_os = "android")]
     {
         use std::os::fd::AsRawFd;
@@ -28,7 +28,8 @@ pub(crate) fn try_lock(file: &File) -> Result<(), TryLockError> {
     file.try_lock()
 }
 
-pub(crate) fn unlock(file: &File) -> io::Result<()> {
+/// Give back the lock on `file`.
+pub fn unlock(file: &File) -> io::Result<()> {
     #[cfg(target_os = "android")]
     {
         use std::os::fd::AsRawFd;

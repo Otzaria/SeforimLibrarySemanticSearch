@@ -9,7 +9,7 @@ removed after `62f0c44`, the last commit that has them. This document is the dec
 record: what the backend promises, why it is built the way it is, and what it measured.
 
 The production model it was written for is "Meivin Round 2"
-(`ArieLLL123/judaic-semantic-round2-onnx-zayit` @ `1ec8dc6`; CI reads the private mirror
+(`ArieLLL123/judaic-semantic-round2-onnx-zayit` @ `1ec8dc6`; private mirror
 `otzaria/judaic-semantic-round2-onnx-zayit` @ `99b8a61`, the same bytes), verified on the
 downloaded files. Of its two graphs, **the int8 graph is the default** — the one the
 application ships and the library's vectors are built with; the fp32 graph is the
@@ -62,8 +62,11 @@ Each graph has its own golden file.
 
 ### 0.1 int8 on x86: exact products, by VNNI or by `session.x64quantprecision`
 
+(`golden-onnx` and `golden-onnx-emulated` below were CI jobs of the repository this crate
+came from. No workflow here has them: the real graphs are run by hand, §8.)
+
 **What CI found.** The int8 gate's first run on an x86-64 runner (`golden-onnx`,
-ubuntu-latest; the CPU went unrecorded — the job prints it now) disagreed with the M4's
+ubuntu-latest; the CPU went unrecorded) disagreed with the M4's
 goldens on every vector: cosine 0.9809 at worst (`query_single_word`), 0.984–0.997
 typically, max |Δ| up to 4.2e-2, none of the 41 bit-identical — where two correct int8
 kernels part at about 0.999.
@@ -208,7 +211,7 @@ without an x86 CPU — measured on the M4, not on x86:
 | the int8 goldens (KleidiAI on) against the fp32 goldens | 0.999113 | 0.999438 |
 | the U8S8 clamp emulated, against the int8 goldens | 0.980947 | 0.991078 |
 
-**Measured on x86, in CI.** `golden-onnx` prints the runner's CPU, the U8S8 kernel it gets
+**Measured on x86, in CI.** `golden-onnx` printed the runner's CPU, the U8S8 kernel it gets
 and whether the backend sets the entry there — derived from the kernel's CPU flags in the
 backend's order, and handed to the tests as `OTZARIA_EXPECT_X86_INT8_PRECISION`, so that the
 backend's own detection must agree; the gate prints every int8 vector against both golden
@@ -234,7 +237,7 @@ every saturated case rather than the worst alone (the best of them reached 0.997
 adopting once a second x86 CPU type has run the gate.
 
 **Emulated, for the CPUs CI does not have.** The one runner CPU recorded so far takes the
-"set" branch. The others run in `golden-onnx-emulated`, under Intel's Software Development
+"set" branch. The others were to run in `golden-onnx-emulated`, under Intel's Software Development
 Emulator 10.13.1, which runs the same test binary as another CPU — answering CPUID and XCR0
 as that CPU would, and emulating the instructions the host lacks: Ice Lake (`-icl`, AVX-512
 with VNNI: not set), Alder Lake (`-adl`, AVX-VNNI without AVX-512: not set) and Skylake-SP
@@ -242,7 +245,7 @@ with VNNI: not set), Alder Lake (`-adl`, AVX-VNNI without AVX-512: not set) and 
 detection fails it; runs the gate, holding the backend's vectors to the cross-machine bound;
 and runs the entry's test, which on the first two must find the entry changing no vector.
 The emulator's timings measure the emulator, so that test times nothing there
-(`OTZARIA_X86_INT8_TIMED_PASSES=0`). The numbers are for its first run to fill:
+(`OTZARIA_X86_INT8_TIMED_PASSES=0`). No run of it is recorded:
 
 | emulated CPU | decision | int8 against the int8 goldens, worst | with and without the entry: vectors identical |
 |---|---|---:|---:|
@@ -469,8 +472,9 @@ API and reduced `Session::run` allocations;
 [rc.15](https://github.com/pykeio/ort/releases/tag/v2.0.0-rc.15) fixes native memory safety
 and ownership bugs. The exact crate and `ort-sys` pins change together. Their Rust MSRV
 moves from 1.88 to **1.92**, enforced by those crates and checked with the locked graph
-in CI. The same job runs the native integration suite on Microsoft's 1.17.0 runtime,
-including fresh-process refusal/retry and full session teardown/reopen. A minimum API
+in CI when the pins moved. The native integration suite, with its fresh-process
+refusal/retry and full session teardown/reopen, runs in CI on 1.28.0 only; on Microsoft's
+1.17.0 it is run by hand (`tools/fetch_onnx_runtime.py --version 1.17.0`). A minimum API
 number alone is not evidence that an older runtime safely tears down. This floor applies
 to desktop builds enabling `onnx-backend`; the optional
 dependency does not raise the floor for non-ONNX/mobile builds. This is a build-toolchain
@@ -483,19 +487,17 @@ API 17. The backend id stays `onnxruntime-sentence-v1`, because tokenization, pe
 graph optimization, exact int8 products, output selection and normalization are unchanged.
 No persisted index field or OXV format changes and no migration is required.
 
-The `golden-onnx` job also builds `examples/ort_parity.rs` twice: once against the fixed
-rc.13 baseline `7edc614c3746531b21c71ff738162223297831c6`, once against the proposed code.
-Both binaries run on the same CPU and Microsoft 1.28.0 runtime, using the same fixture,
+For such an upgrade `examples/ort_parity.rs` is built twice, by hand: once against the
+baseline (for this one rc.13, `7edc614c3746531b21c71ff738162223297831c6`), once against the
+proposed code. Both binaries run on the same CPU and Microsoft 1.28.0 runtime, using the same fixture,
 int8 graph and fp32 graph. Each run uses 25 neutral inputs, a 32-token cap, one session and
 one inference thread. `tools/compare_ort_parity.py` requires identical tokens and ordered
 nearest-five neighbours, identical vector shapes, finite values and maximum absolute
-component error at most `1e-6` for both raw and normalized vectors. The six JSON outputs
-are saved as the `ort-parity` CI artifact for 14 days; no model or tokenizer files are
-uploaded. These are regression checks on a small, fixed corpus, not a claim about retrieval
+component error at most `1e-6` for both raw and normalized vectors. These are regression checks on a small, fixed corpus, not a claim about retrieval
 quality across the whole library.
 
 The probe reports load time, p50/p95/p99 latency and Rust allocation counts over 100 warm
-queries. They are observations, not timing gates on shared CI runners; native allocations
+queries. They are observations, not timing gates; native allocations
 are explicitly not measured. The longer 256-token and real-model Python-reference cases
 remain in the existing golden tests.
 
@@ -603,7 +605,7 @@ A batch dimension is therefore only inspected (a fixed batch above 1 is refused)
 ## 6. Concurrency and tuning
 
 **Who embeds what.** The library's vectors are built on the build machine only — the
-`build`, `export-plan` and `embed-shard` commands, in CI or on Kaggle. The application never
+`build`, `plan` and `embed-shard` commands. The application never
 builds them: it opens a prebuilt artifact read-only through `OfficialSemanticIndex` and
 embeds one thing, the query (`docs/PRODUCT_CONTRACT.md` §2, §4). `SemanticEngine`'s own
 indexing API (`index_books`) is a prototype scaffold, not an application path. So:
@@ -761,14 +763,13 @@ reason the two graphs are different identities (`model_quantization`).
 | `engine::tests`, `official_index::tests` | a changed `EmbeddingDeployment` leaves an index current and an artifact's identity unchanged, and never reaches the manifest | nothing |
 
 The tests that run a graph skip loudly without `OTZARIA_ONNX_RUNTIME`, as the model-gated
-tests do without a model. **CI's `onnx-backend` job sets it to Microsoft's ONNX Runtime
-1.28.0 for each runner**, fetched by asset name and a pinned SHA-256, with only the
-library extracted: `lib/libonnxruntime.so.1.28.0` from `onnxruntime-linux-x64-1.28.0.tgz`,
-`lib/libonnxruntime.1.28.0.dylib` from `onnxruntime-osx-arm64-1.28.0.tgz`, and
-`lib/onnxruntime.dll`, with `onnxruntime_providers_shared.dll` beside it, from
-`onnxruntime-win-x64-1.28.0.zip`.
+tests do without a model. **CI (`ci.yml`, `check-and-test`) sets it to Microsoft's ONNX
+Runtime 1.28.0 on Linux, Windows and macOS**, fetched by `tools/fetch_onnx_runtime.py` with
+pinned SHA-256s.
 
-The golden tests:
+**No workflow runs the real graphs**: they are gated and cannot be fetched there, so every
+test that needs one is `#[ignore]`d and run by hand — before a release, and after a change to
+the backend, its pins or a graph. The golden tests:
 
 ```sh
 for graph in int8 fp32; do
@@ -778,12 +779,11 @@ for graph in int8 fp32; do
 done
 ```
 
-CI adds `--test-threads=1`, so the output reads in order and the timings the entry's test
-prints measure that test alone. Two variables shape these runs.
+With `--test-threads=1` the output reads in order and the timings the entry's test prints
+measure that test alone. Two variables shape these runs.
 `OTZARIA_EXPECT_X86_INT8_PRECISION` (`set` or `unset`) fails the gate, the entry's test and
 `this_machine_gets_the_x86_int8_decision_its_cpu_implies` unless the backend decides that on
-this CPU — CI derives it from the runner's flags, and its emulated legs from the CPU they
-emulate (§0.1). `OTZARIA_X86_INT8_TIMED_PASSES` sets how many timed passes the entry's test
+this CPU (§0.1). `OTZARIA_X86_INT8_TIMED_PASSES` sets how many timed passes the entry's test
 runs after its warm-up: three by default, none under an emulator.
 
 The cosine bound is per graph. For fp32 it is 0.99999 everywhere, not 1.0, because the
@@ -796,7 +796,7 @@ another, whose int8 kernels differ (§0): two correct int8 approximations, each 
 0.99911 of fp32 on these cases, can be up to 0.9964 apart. "Correct" is the operative word:
 on x86 the products are exact only through the VNNI kernels or `session.x64quantprecision`,
 and with neither the first x86 run failed the bound at 0.9809 (§0.1). The bound is to be
-revisited with the x86 numbers CI now prints; it is unchanged until then. A graph standing in
+revisited with more x86 numbers; it is unchanged until then. A graph standing in
 for another cannot pass under the looser bound, because the golden file is chosen by the
 graph's hash. Truncation and prefix errors change the ids, which are compared exactly and
 first.
@@ -814,22 +814,19 @@ references' ids for both and vectors for the first.
 ## 9. Open issues
 
 - **The x86 bound, 0.995 or 0.998** (§0.1): one x86 CPU type has run the gate (AMD EPYC
-  7763, AVX2 without VNNI: 0.99906 at worst). 0.998 once a second type has — the emulated
-  legs are three, once they have run.
+  7763, AVX2 without VNNI: 0.99906 at worst). 0.998 once a second type has.
 - **int8 on a weak PC** (§0): latency on an old x86 CPU without VNNI, through the U8U8
   kernels the entry selects. CI's EPYC 7763 pays 14% for them and still runs int8 26% faster
   than fp32; a desktop CPU of that class has not been measured. Nor has a VNNI CPU, which
-  now keeps its own kernels: the emulated legs' timings are the emulator's.
+  now keeps its own kernels.
 - **Whether the M4 should compute what x86 does.** Exact, x86 and the M4 still differ by
   KleidiAI's per-row activation quantization (§0.1): `mlas.disable_kleidiai = 1` would give
   the M4 x86's per-tensor arithmetic, at a small cost against fp32 (0.998597 at worst, against
   0.999113) and with new int8 goldens. Not decided: as measured, the two lie within 0.99906
   of each other, which no ranking is expected to notice.
 - **The cap, 256 vs 128** (§5), for retrieval-quality measurement to settle.
-- **The production graph on Windows.** CI's `onnx-backend` job runs the backend's tests on
-  Linux, macOS and Windows, all green, but against the fixture package; the production
-  graph runs here on Linux x64 only (`golden-onnx`). The plugin's real-model job
-  (`otzaria_search_engine`) is what runs it on all three.
+- **The production graph in CI.** CI runs the backend's tests on Linux, macOS and Windows,
+  but against the fixture package; the production graph is run by hand (§8).
 - **Keep the runtime preflight** (§3): rc.15 fixes the old failed-load `OnceLock` bug, but
   a version string still does not prove that `GetApi(17)` returns a usable table.
 - **Mobile.** No runtime ships for iOS or Android in v1; the gating keeps both building.

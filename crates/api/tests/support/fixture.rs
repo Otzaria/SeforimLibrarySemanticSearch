@@ -42,6 +42,9 @@ pub const LINES: [(u64, &str); 5] = [
     (2, "עד סוף האשמורה הראשונה דברי רבי אליעזר"),
 ];
 
+/// The book and line of [`Fixture::publish_base_with_a_short_line`]'s short line.
+pub const SHORT_LINE: (u64, u64) = (9, 0);
+
 /// A line v31 adds to book 2.
 pub const ADDED: (u64, &str) = (
     2,
@@ -247,15 +250,26 @@ impl Fixture {
 
     /// v`version`'s library release and its vectors base, published as the pipeline does.
     pub fn publish_base(&self, version: u32) -> ReleaseManifest {
-        self.publish_base_with(version, None)
+        self.publish_base_with(version, None, false)
     }
 
     /// [`Self::publish_base`], the index built on the quantizer at `quantizer`.
     pub fn publish_base_on(&self, version: u32, quantizer: &Path) -> ReleaseManifest {
-        self.publish_base_with(version, Some(quantizer))
+        self.publish_base_with(version, Some(quantizer), false)
     }
 
-    fn publish_base_with(&self, version: u32, quantizer: Option<&Path>) -> ReleaseManifest {
+    /// [`Self::publish_base`], its key file with a short line besides ([`SHORT_LINE`]), which
+    /// only the key extras tie to a vector: that of line 2 of book 1.
+    pub fn publish_base_with_a_short_line(&self, version: u32) -> ReleaseManifest {
+        self.publish_base_with(version, None, true)
+    }
+
+    fn publish_base_with(
+        &self,
+        version: u32,
+        quantizer: Option<&Path>,
+        short_line: bool,
+    ) -> ReleaseManifest {
         let lines = library(version);
         build_release_on(
             &self.out,
@@ -265,7 +279,7 @@ impl Fixture {
             &lines,
             quantizer,
         );
-        keys(&self.out, version, &lines, None);
+        keys(&self.out, version, &lines, None, short_line);
         self.github.publish_library(&library_tag(version));
         let dir = self.out.join(format!("release-v{version}"));
         publish(
@@ -448,7 +462,7 @@ impl Fixture {
                 &lines,
             );
         }
-        keys(&self.out, version, &lines, Some(from));
+        keys(&self.out, version, &lines, Some(from), false);
         let old = library(from);
         let added: Vec<(u64, String)> =
             lines.iter().filter(|l| !old.contains(l)).cloned().collect();
@@ -662,8 +676,15 @@ fn hex(bytes: &[u8]) -> String {
 /// The server's key file for `out/release-v<version>`, built from its segment's records
 /// (`lines` as given to [`release`]) and published against `previous`'s, at
 /// `out/keys-v<version>.olk`, and its key extras at `out/keys-v<version>.oka`; with
-/// `previous`, their deltas from it at `out/keys-v<version>.kdelta` and `.okadelta`.
-pub fn keys(out: &Path, version: u32, lines: &[(u64, String)], previous: Option<u32>) {
+/// `previous`, their deltas from it at `out/keys-v<version>.kdelta` and `.okadelta`; with
+/// `short_line`, [`SHORT_LINE`] too.
+pub fn keys(
+    out: &Path,
+    version: u32,
+    lines: &[(u64, String)],
+    previous: Option<u32>,
+    short_line: bool,
+) {
     use line_keys::{delta, Extras, KeyFile, KeyFileWriter};
     let dir = out.join(format!("release-v{version}"));
     let segment = Segment::open(&dir.join("segment.oxv")).unwrap();
@@ -671,6 +692,7 @@ pub fn keys(out: &Path, version: u32, lines: &[(u64, String)], previous: Option<
     let mut w = KeyFileWriter::create(&fresh, version).unwrap();
     let mut ids: Vec<u64> = lines.iter().map(|(b, _)| *b).collect();
     ids.dedup();
+    let mut aliases = Vec::new();
     for id in ids {
         let count = lines.iter().filter(|(b, _)| *b == id).count();
         let mut windows: Vec<Vec<(u8, u64)>> = vec![Vec::new(); count];
@@ -689,10 +711,19 @@ pub fn keys(out: &Path, version: u32, lines: &[(u64, String)], previous: Option<
         for line in &mut windows {
             line.sort_unstable();
         }
+        if short_line && id == 1 {
+            let owner = windows[2][0].1;
+            aliases.push((owner ^ 1, owner));
+        }
         let counts: Vec<u8> = windows.iter().map(|l| l.len() as u8).collect();
         let keys: Vec<u64> = windows.iter().flatten().map(|w| w.1).collect();
         let ordinals: Vec<u8> = windows.iter().flatten().map(|w| w.0).collect();
         w.add_book(id as i64, version, &counts, &keys, &ordinals)
+            .unwrap();
+    }
+    let book = SHORT_LINE.0;
+    for &(short, _) in &aliases {
+        w.add_book(book as i64, version, &[1], &[short], &[0])
             .unwrap();
     }
     w.finish().unwrap();
@@ -703,7 +734,10 @@ pub fn keys(out: &Path, version: u32, lines: &[(u64, String)], previous: Option<
         .map(|(book, _)| (*book as i64, 1000 + *book))
         .collect();
     hashes.dedup();
-    let extras = Extras::new(version, Vec::new(), hashes);
+    if short_line {
+        hashes.push((book as i64, 1000 + book));
+    }
+    let extras = Extras::new(version, aliases, hashes);
     extras
         .write(&out.join(format!("keys-v{version}.oka")))
         .unwrap();

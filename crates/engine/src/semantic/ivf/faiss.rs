@@ -4,7 +4,9 @@
 //! FAISS v1.16.1, static, built by `tools/faiss/build_faiss.sh`; `build.rs` links it.
 //! Every declaration in `sys` was checked against that tag's `c_api/*.h`.
 
-use std::ffi::{c_int, CStr, CString};
+#[cfg(any(not(windows), test))]
+use std::ffi::CString;
+use std::ffi::{c_int, CStr};
 use std::path::Path;
 use std::ptr::{self, NonNull};
 
@@ -50,8 +52,16 @@ mod sys {
     extern "C" {
         pub fn faiss_get_last_error() -> *const c_char;
 
+        #[cfg(not(windows))]
         pub fn faiss_read_index_fname(
             fname: *const c_char,
+            io_flags: c_int,
+            p_out: *mut *mut FaissIndex,
+        ) -> c_int;
+        /// `f` is the C runtime's `FILE *`, which stays the caller's to close.
+        #[cfg(windows)]
+        pub fn faiss_read_index(
+            f: *mut std::ffi::c_void,
             io_flags: c_int,
             p_out: *mut *mut FaissIndex,
         ) -> c_int;
@@ -80,6 +90,20 @@ mod sys {
         pub fn faiss_IndexIVF_cast(index: *mut FaissIndex) -> *mut FaissIndex;
         pub fn faiss_IndexIVF_nlist(index: *const FaissIndex) -> usize;
         pub fn faiss_IndexIVF_quantizer(index: *const FaissIndex) -> *mut FaissIndex;
+        pub fn faiss_IndexIVF_set_nprobe(index: *mut FaissIndex, nprobe: usize);
+        /// `assign` and `centroid_dis` hold the index's own `nprobe` entries a query; a list
+        /// of -1 is passed over.
+        pub fn faiss_IndexIVF_search_preassigned(
+            index: *const FaissIndex,
+            n: idx_t,
+            x: *const f32,
+            k: idx_t,
+            assign: *const idx_t,
+            centroid_dis: *const f32,
+            distances: *mut f32,
+            labels: *mut idx_t,
+            store_pairs: c_int,
+        ) -> c_int;
 
         pub fn faiss_SearchParametersIVF_new_with(
             p_sp: *mut *mut FaissSearchParameters,
@@ -159,15 +183,14 @@ fn check(status: c_int) -> Result<(), String> {
     }
 }
 
+#[cfg(any(not(windows), test))]
 fn path_cstring(path: &Path) -> Result<CString, String> {
     #[cfg(unix)]
     let bytes = {
         use std::os::unix::ffi::OsStrExt;
         path.as_os_str().as_bytes().to_vec()
     };
-    #[cfg(windows)]
-    let bytes = windows::narrow(path)?;
-    #[cfg(not(any(unix, windows)))]
+    #[cfg(not(unix))]
     let bytes = path
         .to_str()
         .ok_or_else(|| "the path is not valid UTF-8".to_string())?
@@ -176,107 +199,62 @@ fn path_cstring(path: &Path) -> Result<CString, String> {
     CString::new(bytes).map_err(|_| "the path contains a NUL byte".to_string())
 }
 
-/// FAISS opens files with `fopen` and `CreateFileA`, which read a path in the ANSI code
-/// page. A library under a Hebrew user name is reachable that way when the code page
-/// has the letters (1255, or UTF-8 by manifest), else through its 8.3 short name.
+/// The index at `path`, its lists views into a read-only mapping of the file.
+fn read_mapped(path: &Path) -> Result<*mut sys::FaissIndex, String> {
+    const FLAGS: c_int = sys::IO_FLAG_MMAP_IFC | sys::IO_FLAG_READ_ONLY;
+    let mut raw = ptr::null_mut();
+    #[cfg(not(windows))]
+    {
+        let fname = path_cstring(path)?;
+        // SAFETY: `fname` is NUL-terminated and `raw` is a valid out-pointer.
+        check(unsafe { sys::faiss_read_index_fname(fname.as_ptr(), FLAGS, &mut raw) })?;
+    }
+    #[cfg(windows)]
+    {
+        let file = windows::File::open(path)?;
+        // SAFETY: `file` is an open stream of the C runtime FAISS is linked with, and `raw` a
+        // valid out-pointer. FAISS maps the file and keeps nothing of the stream.
+        check(unsafe { sys::faiss_read_index(file.0, FLAGS, &mut raw) })?;
+    }
+    Ok(raw)
+}
+
+/// FAISS opens a path in the ANSI code page, which cannot name every folder (a Hebrew one on
+/// an English Windows), so it is given a file opened by its UTF-16 path.
 #[cfg(windows)]
 mod windows {
+    use std::ffi::{c_int, c_void};
     use std::os::windows::ffi::OsStrExt;
     use std::path::Path;
-    use std::ptr;
 
-    const CP_ACP: u32 = 0;
-    const CP_UTF8: u32 = 65001;
-    const WC_NO_BEST_FIT_CHARS: u32 = 0x400;
-
-    #[link(name = "kernel32")]
-    extern "system" {
-        fn GetACP() -> u32;
-        fn WideCharToMultiByte(
-            code_page: u32,
-            flags: u32,
-            wide: *const u16,
-            wide_len: i32,
-            narrow: *mut u8,
-            narrow_len: i32,
-            default_char: *const u8,
-            used_default: *mut i32,
-        ) -> i32;
-        fn GetShortPathNameW(long: *const u16, short: *mut u16, len: u32) -> u32;
+    extern "C" {
+        fn _wfopen(path: *const u16, mode: *const u16) -> *mut c_void;
+        fn fclose(file: *mut c_void) -> c_int;
     }
 
-    pub(super) fn narrow(path: &Path) -> Result<Vec<u8>, String> {
-        if let Some(text) = path.to_str() {
-            if text.is_ascii() || unsafe { GetACP() } == CP_UTF8 {
-                return Ok(text.as_bytes().to_vec());
+    /// A `FILE *`, closed on drop.
+    pub(super) struct File(pub(super) *mut c_void);
+
+    impl File {
+        pub(super) fn open(path: &Path) -> Result<Self, String> {
+            let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+            let mode: Vec<u16> = "rb\0".encode_utf16().collect();
+            // SAFETY: both strings are NUL-terminated and outlive the call.
+            let file = unsafe { _wfopen(wide.as_ptr(), mode.as_ptr()) };
+            if file.is_null() {
+                return Err(std::io::Error::last_os_error().to_string());
+            }
+            Ok(Self(file))
+        }
+    }
+
+    impl Drop for File {
+        fn drop(&mut self) {
+            // SAFETY: opened by `_wfopen` and closed once.
+            unsafe {
+                fclose(self.0);
             }
         }
-        let wide: Vec<u16> = path.as_os_str().encode_wide().collect();
-        if let Some(bytes) = in_ansi(&wide) {
-            return Ok(bytes);
-        }
-        let short = short_name(&wide).ok_or_else(|| {
-            "the path has characters outside the ANSI code page and no 8.3 short name".to_string()
-        })?;
-        in_ansi(&short).ok_or_else(|| "the path's 8.3 short name is not ANSI".to_string())
-    }
-
-    /// `wide` in the ANSI code page, if every character has an exact equivalent there.
-    fn in_ansi(wide: &[u16]) -> Option<Vec<u8>> {
-        let len = i32::try_from(wide.len()).ok()?;
-        if len == 0 {
-            return Some(Vec::new());
-        }
-        let mut lossy = 0;
-        // SAFETY: `wide` holds `len` units; a null output asks for the size.
-        let size = unsafe {
-            WideCharToMultiByte(
-                CP_ACP,
-                WC_NO_BEST_FIT_CHARS,
-                wide.as_ptr(),
-                len,
-                ptr::null_mut(),
-                0,
-                ptr::null(),
-                &mut lossy,
-            )
-        };
-        if size <= 0 || lossy != 0 {
-            return None;
-        }
-        let mut out = vec![0u8; size as usize];
-        // SAFETY: `out` holds the `size` bytes asked for above.
-        let written = unsafe {
-            WideCharToMultiByte(
-                CP_ACP,
-                WC_NO_BEST_FIT_CHARS,
-                wide.as_ptr(),
-                len,
-                out.as_mut_ptr(),
-                size,
-                ptr::null(),
-                &mut lossy,
-            )
-        };
-        (written == size && lossy == 0).then_some(out)
-    }
-
-    /// The 8.3 short form of an existing path, where the volume keeps one.
-    fn short_name(wide: &[u16]) -> Option<Vec<u16>> {
-        let long: Vec<u16> = wide.iter().copied().chain([0]).collect();
-        // SAFETY: `long` is NUL-terminated; a zero length asks for the size.
-        let size = unsafe { GetShortPathNameW(long.as_ptr(), ptr::null_mut(), 0) };
-        if size == 0 {
-            return None;
-        }
-        let mut short = vec![0u16; size as usize];
-        // SAFETY: `short` holds `size` units, the terminator included.
-        let len = unsafe { GetShortPathNameW(long.as_ptr(), short.as_mut_ptr(), size) };
-        if len == 0 || len >= size {
-            return None;
-        }
-        short.truncate(len as usize);
-        Some(short)
     }
 }
 
@@ -292,8 +270,8 @@ pub struct FaissIvf {
     ntotal: u64,
 }
 
-// SAFETY: nothing mutates the index after `open`: nprobe and the selector travel with each
-// call in its own `SearchParametersIVF`, never set on the index. FAISS's CPU indexes
+// SAFETY: nothing mutates the index after `open`: nprobe and the selector, or the lists
+// themselves, travel with each call. FAISS's CPU indexes
 // support concurrent `const` searches, the mapping is read-only, and the C API's error
 // slot is thread-local.
 unsafe impl Send for FaissIvf {}
@@ -311,17 +289,7 @@ impl FaissIvf {
         let open_failed = |reason: String| VectorStoreError::OpenFailed {
             reason: format!("IVF index {}: {reason}", path.display()),
         };
-        let fname = path_cstring(path).map_err(open_failed)?;
-        let mut raw = ptr::null_mut();
-        // SAFETY: `fname` is NUL-terminated and `raw` is a valid out-pointer.
-        check(unsafe {
-            sys::faiss_read_index_fname(
-                fname.as_ptr(),
-                sys::IO_FLAG_MMAP_IFC | sys::IO_FLAG_READ_ONLY,
-                &mut raw,
-            )
-        })
-        .map_err(open_failed)?;
+        let raw = read_mapped(path).map_err(open_failed)?;
         let owned = NonNull::new(raw).ok_or_else(|| open_failed("no index returned".into()))?;
         // From here `owned` is freed on every early return.
         let guard = IndexGuard(owned);
@@ -345,6 +313,8 @@ impl FaissIvf {
                 "nlist {nlist}, dimension {dim}, {ntotal} vectors"
             )));
         }
+        // SAFETY: the index just opened, not shared yet. `search_lists` gives this many lists.
+        unsafe { sys::faiss_IndexIVF_set_nprobe(index.as_ptr(), nlist) };
         std::mem::forget(guard);
         Ok(Self {
             index,
@@ -427,6 +397,56 @@ impl FaissIvf {
         self.check_query(query)?;
         // SAFETY: `self.index` is live, and the query was checked against its width.
         unsafe { search_ivf(self.index, query, k, nprobe.clamp(1, self.nlist), selector) }
+    }
+
+    /// The `k` best ids for `query` in `lists`, as [`Self::coarse`] gives them, best first:
+    /// [`Self::search`] without ranking the centroids again.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::coarse`].
+    pub fn search_lists(
+        &self,
+        query: &[f32],
+        k: usize,
+        lists: &[(u32, f32)],
+    ) -> Result<Vec<(i64, f32)>, VectorStoreError> {
+        self.check_query(query)?;
+        if k == 0 {
+            return Ok(Vec::new());
+        }
+        if lists.len() > self.nlist {
+            return Err(search_failed(format!(
+                "{} lists to search, and the index has {}",
+                lists.len(),
+                self.nlist
+            )));
+        }
+        let mut assign = vec![-1 as sys::idx_t; self.nlist];
+        let mut coarse = vec![0f32; self.nlist];
+        for (at, &(list, score)) in lists.iter().enumerate() {
+            assign[at] = list.into();
+            coarse[at] = score;
+        }
+        let mut scores = vec![0f32; k];
+        let mut labels = vec![-1 as sys::idx_t; k];
+        // SAFETY: the query holds `dim` floats, `assign` and `coarse` the index's nprobe
+        // (`nlist`, set at open) and both outputs `k` entries.
+        check(unsafe {
+            sys::faiss_IndexIVF_search_preassigned(
+                self.index.as_ptr(),
+                1,
+                query.as_ptr(),
+                k as sys::idx_t,
+                assign.as_ptr(),
+                coarse.as_ptr(),
+                scores.as_mut_ptr(),
+                labels.as_mut_ptr(),
+                0,
+            )
+        })
+        .map_err(search_failed)?;
+        Ok(collect(&labels, &scores))
     }
 
     fn check_query(&self, query: &[f32]) -> Result<(), VectorStoreError> {

@@ -736,6 +736,17 @@ pub(crate) fn settle_verdict(dir: &Path, id: &str, sha256: &str) -> Result<(), A
             .find(|entry| entry.id == id && entry.sha256 != sha256)
             .map(|entry| (document.generation, entry.sha256))
     });
+    settle_verdict_against(dir, id, sha256, other)
+}
+
+/// [`settle_verdict`], `other` being a generation on disk that names other bytes than
+/// `sha256` for the segment, and those bytes.
+pub(crate) fn settle_verdict_against(
+    dir: &Path,
+    id: &str,
+    sha256: &str,
+    other: Option<(u64, String)>,
+) -> Result<(), ArtifactError> {
     let Some((generation, named)) = other else {
         if clear_verdict(dir, id)? {
             log::info!("The verdict on segment {id} is withdrawn: it holds verified bytes now");
@@ -842,14 +853,34 @@ pub(crate) fn clear_verdict(dir: &Path, id: &str) -> Result<bool, ArtifactError>
 }
 
 /// Read a pointer file: `None` when there is none.
-pub(crate) fn read_pointer(dir: &Path, name: &str) -> Result<Option<Pointer>, String> {
+pub(crate) fn read_pointer(dir: &Path, name: &str) -> Result<Option<Pointer>, PointerFault> {
     let path = dir.join(name);
     match fs::read(&path) {
         Ok(bytes) => serde_json::from_slice(&bytes)
             .map(Some)
-            .map_err(|error| format!("{name} is not a pointer: {error}")),
+            .map_err(|error| PointerFault {
+                reason: format!("{name} is not a pointer: {error}"),
+                io: None,
+            }),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(format!("{name} could not be read: {error}")),
+        Err(error) => Err(PointerFault {
+            reason: format!("{name} could not be read: {error}"),
+            io: Some(error.kind()),
+        }),
+    }
+}
+
+/// Why a pointer that is there was not read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PointerFault {
+    pub reason: String,
+    /// The disk's error; none when the file holds no pointer.
+    pub io: Option<io::ErrorKind>,
+}
+
+impl std::fmt::Display for PointerFault {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.reason)
     }
 }
 

@@ -223,6 +223,16 @@ pub fn check_runtime(
             loaded: checksum.to_string(),
         });
     }
+    check_family(runtime, model)
+}
+
+/// The fields of `model` a loaded runtime can be held to, but its package. The runtime
+/// refuses a width or a pooling its backend disagrees with before this can; they are listed
+/// anyway, so the check does not depend on it.
+pub(crate) fn check_family(
+    runtime: &EmbeddingRuntime,
+    model: &ModelIdentity,
+) -> Result<(), PackError> {
     for (field, declared, loaded) in [
         (
             "tokenizer_checksum",
@@ -240,6 +250,8 @@ pub fn check_runtime(
             runtime.pooling().to_string(),
         ),
         (
+            // A backend may clamp the cap to its model's context length, and would then embed
+            // text cut shorter than the family declares.
             "max_tokens",
             model.max_tokens.to_string(),
             runtime.max_tokens().to_string(),
@@ -279,10 +291,7 @@ pub fn embed_shard(
         });
     }
     std::fs::create_dir_all(out).map_err(io_error(format!("creating {}", out.display())))?;
-    let finished = [VECTORS_FILE, KEYS_FILE, SHARD_MANIFEST_FILE]
-        .iter()
-        .all(|name| out.join(name).symlink_metadata().is_ok());
-    if finished {
+    if holds_shard(out) {
         return Err(PackError::UnusableOutput {
             path: out.display().to_string(),
             reason: "it holds a finished shard; embed into another directory, or remove it to \
@@ -305,10 +314,10 @@ pub fn embed_shard(
             return Ok(());
         }
         let texts: Vec<&str> = batch.iter().map(|(_, _, text)| text.as_str()).collect();
-        for text in &texts {
-            token_audit.observe(runtime, text)?;
+        let (embedded, counts) = runtime.embed_batch_counted(&texts)?;
+        for tokens in counts {
+            token_audit.observe(tokens, runtime.max_tokens())?;
         }
-        let embedded = runtime.embed_batch(&texts)?;
         if embedded.len() != batch.len() || embedded.iter().any(|vector| vector.len() != dim) {
             return Err(malformed(format!(
                 "{} vector(s) came back for {} text(s), and each must be {dim} wide",
@@ -361,6 +370,47 @@ pub fn embed_shard(
     write_build_token_audit(out, token_audit.finish().as_ref())?;
     write_json(&out.join(SHARD_MANIFEST_FILE), &manifest)?;
     Ok(manifest)
+}
+
+/// Whether `dir` holds all three files of a finished shard.
+fn holds_shard(dir: &Path) -> bool {
+    [VECTORS_FILE, KEYS_FILE, SHARD_MANIFEST_FILE]
+        .iter()
+        .all(|name| dir.join(name).symlink_metadata().is_ok())
+}
+
+/// Whether `dir` holds the finished shard of the window `skip..skip+take` of `plan`, its
+/// files whole: what repeating a command split among processes has not to embed again. A
+/// finished shard of anything else is refused, as [`embed_shard`] would.
+pub fn is_finished(
+    dir: &Path,
+    plan: &EmbedManifest,
+    skip: u64,
+    take: u64,
+    policy: &ShardPolicy,
+) -> Result<bool, PackError> {
+    if !holds_shard(dir) {
+        return Ok(false);
+    }
+    let manifest = ShardManifest::read(dir)?;
+    let owed = take.min(plan.records.saturating_sub(skip));
+    if manifest.plan_sha256 != plan.plan_sha256
+        || manifest.model != plan.model
+        || manifest.passage_package != plan.passage_package
+        || (manifest.skip, manifest.records) != (skip, owed)
+    {
+        return Err(PackError::UnusableOutput {
+            path: dir.display().to_string(),
+            reason: format!(
+                "it holds a finished shard of {} record(s) from {} of plan {}, not of {owed} from \
+                 {skip} of this plan; embed into another directory, or remove it",
+                manifest.records, manifest.skip, manifest.plan_sha256
+            ),
+        });
+    }
+    manifest.check(policy)?;
+    check_files(dir, &manifest)?;
+    Ok(true)
 }
 
 /// A file written under `.partial`, hashed as it goes, renamed when finished.

@@ -511,7 +511,7 @@ fn the_directory_names_each_window_s_code_and_each_dead_code() {
     let short = d.line_code(0, 4).unwrap();
     assert_eq!(Some(short), d.line_code(0, 5));
     let owner_window = (0..d.codes().len())
-        .find(|&w| d.place(w as u32) == (0, 4, 0))
+        .find(|&w| d.place(w as u32) == Some((0, 4, 0)))
         .unwrap();
     assert_eq!(d.codes()[owner_window] & ALIAS, ALIAS);
     let dead: Vec<u32> = (0..=n).filter(|&p| !d.is_live(p)).collect();

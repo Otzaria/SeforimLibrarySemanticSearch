@@ -23,15 +23,20 @@ use crate::book_id;
 use crate::extras::Extras;
 use crate::file::{bad, Error, KeyFile};
 use memmap2::Mmap;
+use otzaria_semantic_search::file_lock::try_lock;
 use otzaria_semantic_search::semantic::ivf::layout::{IvfLayout, Run};
 use otzaria_semantic_search::semantic::keyed_set::{Admitted, KeyCatalog};
 use otzaria_semantic_search::semantic::oxv::occurrence::ALIAS_WINDOW;
 use otzaria_semantic_search::semantic::resolve::BookSet;
+use otzaria_semantic_search::semantic::segment_set::retry;
 use sha2::{Digest, Sha256};
-use std::fs::File;
+use std::borrow::Cow;
+use std::fs::{File, OpenOptions, TryLockError};
 use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::SystemTime;
 
 pub const MAGIC: [u8; 8] = *b"OTZKDIR\0";
 pub const VERSION: u32 = 1;
@@ -59,11 +64,15 @@ pub struct Source<'a> {
 }
 
 /// What ties a directory to its inputs.
-pub fn binding(keys: &KeyFile, extras: &Extras, sources: &[Source<'_>]) -> [u8; 32] {
+pub(crate) fn binding(
+    keys: &KeyFile,
+    extras_sha256: &[u8; 32],
+    sources: &[Source<'_>],
+) -> [u8; 32] {
     let mut hasher = Sha256::new();
     hasher.update(b"okd-binding\n");
     hasher.update(keys.sha256());
-    hasher.update(extras.sha256());
+    hasher.update(extras_sha256);
     for source in sources {
         hasher.update(source.id.as_bytes());
         hasher.update(source.layout.ntotal().to_le_bytes());
@@ -96,19 +105,22 @@ fn window_bases(keys: &KeyFile) -> Vec<u32> {
     bases
 }
 
-/// The line of window index `window` in a block.
-fn line_of(block: &crate::file::BookBlock<'_>, window: usize) -> usize {
+/// The line of window index `window` in a block, `None` past its windows.
+fn line_of(block: &crate::file::BookBlock<'_>, window: usize) -> Option<usize> {
+    if window >= block.keys.len() {
+        return None;
+    }
     let mark = block
         .marks
         .partition_point(|&m| m as usize <= window)
-        .saturating_sub(1);
+        .checked_sub(1)?;
     let mut line = mark * 64;
-    let mut end = block.marks.get(mark).map_or(0, |&m| m as usize) + block.counts[line] as usize;
+    let mut end = block.marks[mark] as usize + *block.counts.get(line)? as usize;
     while end <= window {
         line += 1;
-        end += block.counts[line] as usize;
+        end += *block.counts.get(line)? as usize;
     }
-    line
+    Some(line)
 }
 
 /// Every id of `layout`, in position order, through `f(position, id)`.
@@ -180,6 +192,75 @@ impl OwnerTable {
     }
 }
 
+/// `out`'s name for a file being written, or set aside, beside it: no other's, in this process
+/// or another.
+fn partial_path(out: &Path) -> PathBuf {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let next = NEXT.fetch_add(1, Ordering::Relaxed);
+    out.with_extension(format!("okd.{}-{next}.partial", std::process::id()))
+}
+
+/// A file to write `out` in, locked for as long as it is open, so [`remove_partials`] takes
+/// no file that is still being written.
+fn create_partial(out: &Path) -> Result<(PathBuf, File), Error> {
+    loop {
+        let path = partial_path(out);
+        let file = File::create(&path)?;
+        match try_lock(&file) {
+            Ok(()) if path.exists() => return Ok((path, file)),
+            // Met, before its lock, by another process's `remove_partials`.
+            Ok(()) | Err(TryLockError::WouldBlock) => {}
+            // No locks here: nothing is removed here either.
+            Err(TryLockError::Error(_)) => return Ok((path, file)),
+        }
+    }
+}
+
+/// Remove the files beside `out` that a build killed while writing left, or that were set
+/// aside as damaged: those no process holds the lock of.
+fn remove_partials(out: &Path) {
+    let (Some(dir), Some(name)) = (out.parent(), out.file_name().and_then(|n| n.to_str())) else {
+        return;
+    };
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let found = entry.file_name();
+        let left = found
+            .to_str()
+            .and_then(|found| found.strip_prefix(name))
+            .is_some_and(|rest| rest.starts_with('.') && rest.ends_with(".partial"));
+        if !left {
+            continue;
+        }
+        let Ok(file) = OpenOptions::new().write(true).open(entry.path()) else {
+            continue;
+        };
+        if try_lock(&file).is_ok() {
+            // One still mapped by a reader on Windows stays until a later open.
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
+/// The binding the directory at `path` declares; `None` when there is none.
+fn binding_of(path: &Path) -> Option<[u8; 32]> {
+    let mut header = [0u8; HEADER];
+    File::open(path).ok()?.read_exact(&mut header).ok()?;
+    check_header(&header).ok()?;
+    header[24..56].try_into().ok()
+}
+
+/// Take the damaged or outdated directory at `path` out of the way, so the next open builds
+/// it again.
+pub(crate) fn set_aside(path: &Path) {
+    let aside = partial_path(path);
+    match retry::rename(path, &aside) {
+        Ok(()) => {
+            let _ = std::fs::remove_file(&aside);
+        }
+        Err(error) => log::warn!("{} could not be set aside: {error}", path.display()),
+    }
+}
+
 /// Build the directory of `sources` over `keys` and `extras` at `out` (through a temporary
 /// file beside it), holding about `budget` bytes of keys at once.
 ///
@@ -192,13 +273,18 @@ pub fn build(
     out: &Path,
     budget: usize,
 ) -> Result<DirectorySummary, Error> {
-    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let next = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let partial = out.with_extension(format!("okd.{}-{next}.partial", std::process::id()));
-    let built = write(keys, extras, sources, &partial, budget).and_then(|summary| {
-        std::fs::rename(&partial, out)
-            .map(|()| summary)
-            .map_err(Error::from)
+    let (partial, file) = create_partial(out)?;
+    let built = write(keys, extras, sources, file, budget).and_then(|(summary, file)| {
+        // An engine may still search the directory of other inputs here: Windows renames a
+        // mapped file away, and nothing over it.
+        let ours = binding(keys, &extras.sha256(), sources);
+        if binding_of(out).is_some_and(|held| held != ours) {
+            set_aside(out);
+        }
+        let renamed = retry::rename(&partial, out);
+        // Closed, and its lock with it, only once it has its name.
+        drop(file);
+        renamed.map(|()| summary).map_err(Error::from)
     });
     if built.is_err() {
         let _ = std::fs::remove_file(&partial);
@@ -210,15 +296,104 @@ fn write(
     keys: &KeyFile,
     extras: &Extras,
     sources: &[Source<'_>],
-    partial: &Path,
+    file: File,
     budget: usize,
-) -> Result<DirectorySummary, Error> {
-    let file = BufWriter::with_capacity(1 << 20, File::create(partial)?);
+) -> Result<(DirectorySummary, File), Error> {
+    let file = BufWriter::with_capacity(1 << 20, file);
     let (summary, file) = write_to(keys, extras, sources, file, budget)?;
     let file = file.into_inner().map_err(|e| Error::from(e.into_error()))?;
     file.set_len(summary.bytes)?;
     file.sync_all()?;
-    Ok(summary)
+    Ok((summary, file))
+}
+
+/// A writer that compares what it is given with a file, and fails where they differ.
+struct Compare<'a> {
+    file: File,
+    held: Vec<u8>,
+    differs: &'a std::cell::Cell<bool>,
+}
+
+impl Write for Compare<'_> {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.held.resize(bytes.len(), 0);
+        let same = match self.file.read_exact(&mut self.held) {
+            Ok(()) => self.held == bytes,
+            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => false,
+            Err(e) => return Err(e),
+        };
+        if !same {
+            self.differs.set(true);
+            return Err(std::io::Error::other("the directory differs"));
+        }
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Seek for Compare<'_> {
+    fn seek(&mut self, to: SeekFrom) -> std::io::Result<u64> {
+        self.file.seek(to)
+    }
+}
+
+/// Whether the file at `path` holds the directory a build of these inputs writes.
+pub(crate) fn is_built_from(
+    path: &Path,
+    keys: &KeyFile,
+    extras: &Extras,
+    sources: &[Source<'_>],
+) -> Result<bool, Error> {
+    let differs = std::cell::Cell::new(false);
+    let file = File::open(path)?;
+    let len = file.metadata()?.len();
+    let sink = Compare {
+        file,
+        held: Vec::new(),
+        differs: &differs,
+    };
+    let sink = BufWriter::with_capacity(1 << 20, sink);
+    let written = write_to(keys, extras, sources, sink, DEFAULT_BUDGET)
+        .and_then(|(summary, mut sink)| sink.flush().map(|()| summary).map_err(Error::from));
+    match written {
+        Ok(summary) => Ok(summary.bytes == len),
+        Err(_) if differs.get() => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+/// How many of a generation's `vectors` codes no line uses, as the directory at `path` counts
+/// them; `None` when there is none, or it is damaged or of another generation.
+pub(crate) fn dead_of(path: &Path, vectors: u64) -> Option<u64> {
+    let mut file = File::open(path).ok()?;
+    let mut header = [0u8; HEADER];
+    file.read_exact(&mut header).ok()?;
+    check_header(&header).ok()?;
+    if word(&header, 64) != vectors {
+        return None;
+    }
+    file.seek(SeekFrom::Start(word(&header, 88 + 8 * 3))).ok()?;
+    let mut bits = vec![0u8; 8 * usize::try_from(vectors.div_ceil(64)).ok()?];
+    file.read_exact(&mut bits).ok()?;
+    Some(bits.iter().map(|byte| u64::from(byte.count_ones())).sum())
+}
+
+/// Whether `b` starts with the header of a directory this build reads.
+fn check_header(b: &[u8]) -> Result<(), Error> {
+    if b.len() < HEADER || b[..8] != MAGIC {
+        return Err(bad("no key directory header"));
+    }
+    let crc = u32::from_le_bytes(b[HEADER - 4..HEADER].try_into().expect("4 bytes"));
+    if crc32fast::hash(&b[..HEADER - 4]) != crc
+        || u32::from_le_bytes(b[8..12].try_into().expect("4")) != VERSION
+        || u32::from_le_bytes(b[12..16].try_into().expect("4")) != BUCKET_BITS
+    {
+        return Err(bad("a key directory of another version, or damaged"));
+    }
+    Ok(())
 }
 
 /// The directory of these inputs written into `file` from its start; returns `file` after
@@ -410,7 +585,7 @@ fn write_to<W: Write + Seek>(
     header[..8].copy_from_slice(&MAGIC);
     header[8..12].copy_from_slice(&VERSION.to_le_bytes());
     header[12..16].copy_from_slice(&BUCKET_BITS.to_le_bytes());
-    header[24..56].copy_from_slice(&binding(keys, extras, sources));
+    header[24..56].copy_from_slice(&binding(keys, &extras.sha256(), sources));
     header[56..64].copy_from_slice(&windows.to_le_bytes());
     header[64..72].copy_from_slice(&positions.to_le_bytes());
     header[72..80].copy_from_slice(&(alias_inverse.len() as u64).to_le_bytes());
@@ -456,7 +631,10 @@ fn nearest_owner(
 ) -> (u64, u32) {
     let book = bases.partition_point(|&base| base <= ordinal) - 1;
     let block = keys.block(book);
-    let line = line_of(&block, (ordinal - bases[book]) as usize) as i64;
+    let Some(line) = line_of(&block, (ordinal - bases[book]) as usize) else {
+        return (owners[0].1, owners[0].2);
+    };
+    let line = line as i64;
     for d in [-1i64, 1, -2, 2] {
         let near = line + d;
         if near < 0 || near as usize >= block.lines() {
@@ -494,7 +672,9 @@ impl Data {
 pub struct KeyDirectory {
     data: Data,
     /// The file, when the directory is one: what a scan reads instead of the mapping.
-    path: Option<std::path::PathBuf>,
+    path: Option<PathBuf>,
+    /// When that file was written: another's by its name was built since.
+    written: Option<SystemTime>,
     keys: Arc<KeyFile>,
     bases: Vec<u32>,
     windows: usize,
@@ -507,6 +687,8 @@ pub struct KeyDirectory {
     /// Recent filters, least recently used first.
     admitted: Mutex<Vec<(Vec<u32>, Arc<Admitted>)>>,
     admitted_budget: usize,
+    /// Whether a lookup met a value no directory holds.
+    damaged: AtomicBool,
 }
 
 impl std::fmt::Debug for KeyDirectory {
@@ -520,9 +702,11 @@ impl std::fmt::Debug for KeyDirectory {
 }
 
 /// What a cached filter may hold: its books, each position's code and role, and at most
-/// one run per position, which a search derives into it.
+/// one run and one list per position, which a search derives into it.
 fn weight(books: &[u32], admitted: &Admitted) -> usize {
-    4 * books.len() + admitted.positions().len() * (4 + 1 + std::mem::size_of::<(Run, u32)>())
+    4 * books.len()
+        + admitted.positions().len()
+            * (4 + 1 + std::mem::size_of::<(Run, u32)>() + std::mem::size_of::<(u32, u32)>())
 }
 
 fn word(b: &[u8], at: usize) -> u64 {
@@ -537,11 +721,22 @@ impl KeyDirectory {
         extras: &Extras,
         sources: &[Source<'_>],
     ) -> Result<Self, Error> {
+        Self::open_bound(path, keys, &extras.sha256(), sources)
+    }
+
+    fn open_bound(
+        path: &Path,
+        keys: Arc<KeyFile>,
+        extras_sha256: &[u8; 32],
+        sources: &[Source<'_>],
+    ) -> Result<Self, Error> {
         let file = File::open(path)?;
         // SAFETY: a directory is written once, under a temporary name, and renamed.
         let map = unsafe { Mmap::map(&file)? };
-        let mut directory = Self::from_data(Data::Mapped(map), keys, extras, sources)?;
+        let written = file.metadata()?.modified().ok();
+        let mut directory = Self::from_data(Data::Mapped(map), keys, extras_sha256, sources)?;
         directory.path = Some(path.to_path_buf());
+        directory.written = written;
         Ok(directory)
     }
 
@@ -553,17 +748,33 @@ impl KeyDirectory {
         extras: &Extras,
         sources: &[Source<'_>],
     ) -> Result<Self, Error> {
-        if let Ok(directory) = Self::open(path, Arc::clone(&keys), extras, sources) {
+        let read = || Ok(Cow::Borrowed(extras));
+        Self::open_or_build_with(path, keys, &extras.sha256(), read, sources)
+    }
+
+    /// [`Self::open_or_build`] over the extras whose SHA-256 is `extras_sha256`, which `extras`
+    /// reads: only a build needs them whole.
+    pub(crate) fn open_or_build_with<'e>(
+        path: &Path,
+        keys: Arc<KeyFile>,
+        extras_sha256: &[u8; 32],
+        extras: impl FnOnce() -> Result<Cow<'e, Extras>, Error>,
+        sources: &[Source<'_>],
+    ) -> Result<Self, Error> {
+        remove_partials(path);
+        if let Ok(directory) = Self::open_bound(path, Arc::clone(&keys), extras_sha256, sources) {
             return Ok(directory);
         }
+        let extras = extras()?;
+        let extras = extras.as_ref();
         let built = build(&keys, extras, sources, path, DEFAULT_BUDGET);
         // Another app's build of the same directory may have landed first, or be the one
         // this build could not replace.
-        if let Ok(directory) = Self::open(path, Arc::clone(&keys), extras, sources) {
+        if let Ok(directory) = Self::open_bound(path, Arc::clone(&keys), extras_sha256, sources) {
             return Ok(directory);
         }
         match built {
-            Ok(_) => Self::open(path, keys, extras, sources),
+            Ok(_) => Self::open_bound(path, keys, extras_sha256, sources),
             Err(error) => {
                 log::warn!("{}: built in memory ({error})", path.display());
                 // In memory, not in a scratch file: the host chooses every folder the
@@ -586,7 +797,7 @@ impl KeyDirectory {
                 }
                 let len = bytes.len();
                 drop(bytes);
-                Self::from_data(Data::Owned(words, len), keys, extras, sources)
+                Self::from_data(Data::Owned(words, len), keys, extras_sha256, sources)
             }
         }
     }
@@ -594,21 +805,12 @@ impl KeyDirectory {
     fn from_data(
         data: Data,
         keys: Arc<KeyFile>,
-        extras: &Extras,
+        extras_sha256: &[u8; 32],
         sources: &[Source<'_>],
     ) -> Result<Self, Error> {
         let b = data.bytes();
-        if b.len() < HEADER || b[..8] != MAGIC {
-            return Err(bad("no key directory header"));
-        }
-        let crc = u32::from_le_bytes(b[HEADER - 4..HEADER].try_into().expect("4 bytes"));
-        if crc32fast::hash(&b[..HEADER - 4]) != crc
-            || u32::from_le_bytes(b[8..12].try_into().expect("4")) != VERSION
-            || u32::from_le_bytes(b[12..16].try_into().expect("4")) != BUCKET_BITS
-        {
-            return Err(bad("a key directory of another version, or damaged"));
-        }
-        if b[24..56] != binding(&keys, extras, sources) {
+        check_header(b)?;
+        if b[24..56] != binding(&keys, extras_sha256, sources) {
             return Err(bad("a key directory of other inputs"));
         }
         let (windows, positions, aliases) = (
@@ -636,6 +838,7 @@ impl KeyDirectory {
         let directory = Self {
             data,
             path: None,
+            written: None,
             keys,
             bases,
             windows,
@@ -645,11 +848,77 @@ impl KeyDirectory {
             ordinals: Mutex::new((0, Vec::new())),
             admitted: Mutex::default(),
             admitted_budget: ADMITTED_BUDGET,
+            damaged: AtomicBool::new(false),
         };
         if directory.buckets()[1 << BUCKET_BITS] as usize != windows {
             return Err(bad("the key directory's buckets do not count its entries"));
         }
         Ok(directory)
+    }
+
+    /// A lookup met `what`, which no directory holds: this one is damaged. It answers with
+    /// what it can still read, and its file is set aside, so the next open builds it again.
+    fn found_damaged(&self, what: &str) {
+        if self.damaged.swap(true, Ordering::Relaxed) {
+            return;
+        }
+        match &self.path {
+            Some(path) => {
+                log::error!(
+                    "{} is damaged ({what}); it is built again at the next open",
+                    path.display()
+                );
+                set_aside(path);
+            }
+            None => log::error!("a key directory in memory is damaged ({what})"),
+        }
+    }
+
+    /// What ties this directory to its key file, extras and indexes.
+    pub(crate) fn binding(&self) -> [u8; 32] {
+        self.data.bytes()[24..56].try_into().expect("32 bytes")
+    }
+
+    /// Whether it was built in memory, its file refused.
+    pub(crate) fn in_memory(&self) -> bool {
+        self.path.is_none()
+    }
+
+    /// Whether this is still the directory of the inputs `binding` names: undamaged, and its
+    /// file the one opened, not taken away or built again since.
+    pub(crate) fn is_current(&self, binding: &[u8; 32]) -> bool {
+        self.binding() == *binding
+            && !self.is_damaged()
+            && self
+                .path
+                .as_ref()
+                .is_none_or(|path| match std::fs::metadata(path) {
+                    Ok(file) => file.modified().ok() == self.written,
+                    Err(error) => error.kind() != std::io::ErrorKind::NotFound,
+                })
+    }
+
+    /// Whether a lookup found this directory damaged.
+    pub fn is_damaged(&self) -> bool {
+        self.damaged.load(Ordering::Relaxed)
+    }
+
+    /// Whether window `ordinal` is one of the key file's.
+    fn is_window(&self, ordinal: u32) -> bool {
+        let held = (ordinal as usize) < self.windows;
+        if !held {
+            self.found_damaged("a window past the last");
+        }
+        held
+    }
+
+    /// Whether `position` is one of the generation's.
+    fn is_position(&self, position: u32) -> bool {
+        let held = (position as usize) < self.positions;
+        if !held {
+            self.found_damaged("a code past the last");
+        }
+        held
     }
 
     fn slice<T>(&self, section: usize, len: usize) -> &[T] {
@@ -672,7 +941,7 @@ impl KeyDirectory {
         self.slice(2, self.windows)
     }
 
-    fn dead(&self) -> &[u64] {
+    fn dead_bits(&self) -> &[u64] {
         self.slice(3, self.positions.div_ceil(64))
     }
 
@@ -699,18 +968,28 @@ impl KeyDirectory {
         self.bases[book]
     }
 
-    /// `(book, line, window)` of window `ordinal`.
-    pub fn place(&self, ordinal: u32) -> (usize, u32, u8) {
+    /// `(book, line, window)` of window `ordinal`; `None` for one the key file does not hold,
+    /// or whose book's block is damaged.
+    pub fn place(&self, ordinal: u32) -> Option<(usize, u32, u8)> {
+        if !self.is_window(ordinal) {
+            return None;
+        }
         let (book, at) = self.book_of(ordinal);
         let block = self.keys.block(book);
-        (book, line_of(&block, at) as u32, block.ordinals[at])
+        Some((book, line_of(&block, at)? as u32, block.ordinals[at]))
     }
 
     /// The windows that hold `key`, by ordinal, ascending.
     pub fn windows_of(&self, key: u64) -> impl Iterator<Item = u32> + '_ {
         let bucket = (key >> (64 - BUCKET_BITS)) as usize;
         let buckets = self.buckets();
-        let entries = &self.entries()[buckets[bucket] as usize..buckets[bucket + 1] as usize];
+        let entries = self
+            .entries()
+            .get(buckets[bucket] as usize..buckets[bucket + 1] as usize)
+            .unwrap_or_else(|| {
+                self.found_damaged("a bucket out of place");
+                &[]
+            });
         let fp = u64::from((key >> 12) as u32);
         let start = entries.partition_point(|&entry| entry >> 32 < fp);
         entries[start..]
@@ -718,6 +997,9 @@ impl KeyDirectory {
             .take_while(move |&&entry| entry >> 32 == fp)
             .map(|&entry| entry as u32)
             .filter(move |&ordinal| {
+                if !self.is_window(ordinal) {
+                    return false;
+                }
                 let (book, at) = self.book_of(ordinal);
                 self.keys.block(book).keys.get(at) == Some(&key)
             })
@@ -744,6 +1026,7 @@ impl KeyDirectory {
             .map(|at| self.codes()[base + at])
             .find(|&code| code != NONE)
             .map(|code| code & !ALIAS)
+            .filter(|&position| self.is_position(position))
     }
 
     /// The first window of each position from `start` on, [`ORDINAL_CHUNK`] of them: one
@@ -821,7 +1104,7 @@ impl KeyDirectory {
                 let base = self.bases[book as usize] as usize;
                 for (at, &window) in block.ordinals.iter().enumerate() {
                     let code = codes[base + at];
-                    if code != NONE {
+                    if code != NONE && self.is_position(code & !ALIAS) {
                         let role = if code & ALIAS != 0 {
                             ALIAS_WINDOW
                         } else {
@@ -895,7 +1178,14 @@ impl KeyCatalog for KeyDirectory {
 
     fn is_live(&self, position: u32) -> bool {
         let position = position as usize;
-        position < self.positions && self.dead()[position / 64] & (1 << (position % 64)) == 0
+        position < self.positions && self.dead_bits()[position / 64] & (1 << (position % 64)) == 0
+    }
+
+    fn dead(&self) -> u64 {
+        self.dead_bits()
+            .iter()
+            .map(|word| u64::from(word.count_ones()))
+            .sum()
     }
 
     fn ordinal(&self, position: u32) -> Option<u32> {
@@ -1064,6 +1354,132 @@ mod tests {
                 .sum();
             assert!(held <= d.admitted_budget.max(weights[b]));
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The fixture's directory at `<dir>/keys.okd` again, over the same files.
+    fn reopened(dir: &Path) -> KeyDirectory {
+        let keys = Arc::new(KeyFile::open(&dir.join("keys.olk")).unwrap());
+        let layout = IvfLayout::open(&dir.join("base.ivf.faiss")).unwrap();
+        let id = format!("{:032x}", 1);
+        let sources = [Source {
+            id: &id,
+            layout: &layout,
+        }];
+        let extras = Extras::new(1, Vec::new(), Vec::new());
+        KeyDirectory::open_or_build(&dir.join("keys.okd"), keys, &extras, &sources).unwrap()
+    }
+
+    /// Damage the open does not see — it checks the header — costs the lookups that meet it
+    /// their answer, not the process, and the file is built again at the next open.
+    #[test]
+    fn a_damaged_directory_answers_without_a_panic_and_is_built_again() {
+        let dir = std::env::temp_dir().join(format!("line-keys-damaged-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let key = 3u64 << 32 | 7;
+        let sound = fixture(&dir);
+        let windows: Vec<u32> = sound.windows_of(key).collect();
+        assert_eq!(windows.len(), 1);
+        assert!(!sound.is_damaged());
+        let entry = sound
+            .entries()
+            .iter()
+            .position(|&e| e as u32 == windows[0])
+            .unwrap();
+        let [buckets_at, entries_at, codes_at, ..] = sound.at;
+        drop(sound);
+        let okd = dir.join("keys.okd");
+        let whole = std::fs::read(&okd).unwrap();
+        let bucket = (key >> (64 - BUCKET_BITS)) as usize;
+        let past = 0x7FFF_FFF0u32.to_le_bytes();
+        for (what, at) in [
+            ("an entry's window", entries_at + 8 * entry),
+            ("a bucket", buckets_at + 4 * (bucket + 1)),
+            ("a code", codes_at + 4 * windows[0] as usize),
+        ] {
+            let mut bytes = whole.clone();
+            bytes[at..at + 4].copy_from_slice(&past);
+            std::fs::write(&okd, &bytes).unwrap();
+            let damaged = reopened(&dir);
+            assert!(!damaged.is_damaged(), "{what}: the open sees nothing");
+            let _ = damaged.windows_of(key).count();
+            let _ = damaged.role(key);
+            let _ = damaged.admit(&books(&[1, 2, 3, 4, 5, 6]));
+            let _ = damaged.admit(&books(&[3]));
+            assert!(damaged.is_damaged(), "{what}");
+            drop(damaged);
+            let again = reopened(&dir);
+            assert_eq!(again.windows_of(key).collect::<Vec<_>>(), windows, "{what}");
+            drop(again);
+            assert_eq!(std::fs::read(&okd).unwrap(), whole, "{what}");
+        }
+        assert!(reopened(&dir).place(u32::MAX - 1).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A build killed while it wrote leaves a file nobody holds the lock of: the next open
+    /// removes it, and not one that is still being written.
+    #[test]
+    fn an_open_removes_what_a_killed_build_left() {
+        let dir = std::env::temp_dir().join(format!("line-keys-partial-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        drop(fixture(&dir));
+        let killed = dir.join("keys.okd.1-0.partial");
+        std::fs::write(&killed, b"half").unwrap();
+        let (writing, held) = create_partial(&dir.join("keys.okd")).unwrap();
+        drop(reopened(&dir));
+        assert!(!killed.exists() && writing.exists());
+        drop(held);
+        drop(reopened(&dir));
+        assert!(!writing.exists() && dir.join("keys.okd").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// What a scrub and an installer ask of the files without opening a set.
+    #[test]
+    fn a_directory_is_told_from_a_damaged_one_and_counts_its_dead_codes() {
+        let dir = std::env::temp_dir().join(format!("line-keys-scrub-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        drop(fixture(&dir));
+        let keys = KeyFile::open(&dir.join("keys.olk")).unwrap();
+        let layout = IvfLayout::open(&dir.join("base.ivf.faiss")).unwrap();
+        let id = format!("{:032x}", 1);
+        let sources = [Source {
+            id: &id,
+            layout: &layout,
+        }];
+        let extras = Extras::new(1, Vec::new(), Vec::new());
+        let okd = dir.join("keys.okd");
+        let same = || is_built_from(&okd, &keys, &extras, &sources).unwrap();
+        assert!(same());
+        let whole = std::fs::read(&okd).unwrap();
+        for at in [HEADER + 5, whole.len() / 2, whole.len() - 9] {
+            let mut bytes = whole.clone();
+            bytes[at] ^= 0x10;
+            std::fs::write(&okd, &bytes).unwrap();
+            assert!(!same(), "byte {at}");
+        }
+        std::fs::write(&okd, &whole[..whole.len() - 8]).unwrap();
+        assert!(!same(), "cut short");
+        std::fs::write(&okd, &whole).unwrap();
+
+        // Every code is a line's; then the key file of book 6 alone.
+        assert_eq!(dead_of(&okd, layout.ntotal()), Some(0));
+        assert_eq!(dead_of(&okd, layout.ntotal() + 1), None);
+        let fewer = dir.join("fewer.olk");
+        let mut writer = KeyFileWriter::create(&fewer, 1).unwrap();
+        let held: Vec<u64> = (0..600).map(|i| 6 << 32 | i).collect();
+        writer.add_book(6, 1, &[1; 600], &held, &[0; 600]).unwrap();
+        writer.finish().unwrap();
+        let fewer = Arc::new(KeyFile::open(&fewer).unwrap());
+        let directory = KeyDirectory::open_or_build(&okd, fewer, &extras, &sources).unwrap();
+        let dead = layout.ntotal() - 600;
+        assert_eq!(KeyCatalog::dead(&directory), dead);
+        assert_eq!(dead_of(&okd, layout.ntotal()), Some(dead));
+        drop(directory);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -12,7 +12,23 @@ use std::path::Path;
 
 /// Bytes an unprivileged writer can still put on the filesystem holding `path`.
 pub fn available(path: &Path) -> Option<u64> {
+    #[cfg(any(test, feature = "mock-embedding"))]
+    if let Some(bytes) = AVAILABLE.with(std::cell::Cell::get) {
+        return Some(bytes);
+    }
     imp::available(path)
+}
+
+#[cfg(any(test, feature = "mock-embedding"))]
+thread_local! {
+    static AVAILABLE: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
+/// Makes [`available`] on this thread answer `bytes` (`None`: the disk's own answer).
+#[cfg(any(test, feature = "mock-embedding"))]
+#[doc(hidden)]
+pub fn set_available_for_tests(bytes: Option<u64>) {
+    AVAILABLE.with(|available| available.set(bytes));
 }
 
 #[cfg(any(

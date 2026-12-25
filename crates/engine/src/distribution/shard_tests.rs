@@ -16,6 +16,42 @@ const TEXTS: [&str; 5] = [
     "אשרי יושבי ביתך עוד יהללוך סלה אשרי העם",
 ];
 
+/// What repeating a command split among processes keeps: a finished shard of its window,
+/// whole. One of another window, or damaged, is refused by name; an unfinished one is not
+/// there yet.
+#[test]
+fn a_finished_shard_of_the_same_window_is_kept() {
+    let (dir, plan_dir, plan, runtime) = fixture("finished_shard");
+    let out = dir.join("shard-000");
+    let policy = ShardPolicy {
+        allow_non_semantic: true,
+    };
+    assert!(!is_finished(&out, &plan, 1, 2, &policy).unwrap());
+    let worker = WorkerInfo {
+        name: "test".into(),
+        version: "0".into(),
+        device: "cpu".into(),
+        ep: "cpu".into(),
+        mode: MODE_MOCK.into(),
+    };
+    embed_shard(&plan_dir, &plan, 1, 2, &runtime, 2, worker, &out).unwrap();
+    assert!(is_finished(&out, &plan, 1, 2, &policy).unwrap());
+    assert!(is_finished(&out, &plan, 1, 2, &ShardPolicy::default()).is_err());
+    for (skip, take) in [(0, 2), (1, 3)] {
+        assert!(matches!(
+            is_finished(&out, &plan, skip, take, &policy),
+            Err(PackError::UnusableOutput { .. })
+        ));
+    }
+    let vectors = out.join(VECTORS_FILE);
+    let mut bytes = std::fs::read(&vectors).unwrap();
+    bytes[0] ^= 1;
+    std::fs::write(&vectors, bytes).unwrap();
+    assert!(is_finished(&out, &plan, 1, 2, &policy).is_err());
+    std::fs::remove_file(out.join(SHARD_MANIFEST_FILE)).unwrap();
+    assert!(!is_finished(&out, &plan, 1, 2, &policy).unwrap());
+}
+
 /// A plan of the five texts, the stand-in's runtime, and the directory they live in.
 fn fixture(name: &str) -> (TempDir, PathBuf, EmbedManifest, EmbeddingRuntime) {
     let dir = TempDir::new(name);

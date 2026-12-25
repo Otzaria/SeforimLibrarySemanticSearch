@@ -44,7 +44,7 @@ it between x86 and ARM belongs to the weak-PC measurement.
 |---|---|
 | Model | Meivin Round 2, the Judaic Semantic Embedding project's sentence encoder for Hebrew and Aramaic: a BERT encoder (8 layers, width 512, a 32,000-token Unigram vocabulary), masked mean pooling, a trained 512→256 projection, its LayerNorm and a final L2 normalization — all inside the graph |
 | Source | [`ArieLLL123/judaic-semantic-round2-onnx-zayit`](https://huggingface.co/ArieLLL123/judaic-semantic-round2-onnx-zayit) at `1ec8dc68888bcea774ae9f735b2fe7cd9dc7f3ca`, gated behind a manual approval |
-| Mirror | `otzaria/judaic-semantic-round2-onnx-zayit` on Hugging Face (99b8a61, the same bytes in all eight files), private: what CI's `golden-onnx` job downloads, so the `OTZARIA_HF_TOKEN` it runs with must be able to read it |
+| Mirror | `otzaria/judaic-semantic-round2-onnx-zayit` on Hugging Face (99b8a61, the same bytes in all eight files), private |
 | Vectors | 256 dimensions, unit-norm, from the graph's first output (`embedding`, `float32[1, 256]`) |
 | Inputs | `input_ids` and `attention_mask`, `int64[1, sequence_length]` — the batch is fixed at one |
 

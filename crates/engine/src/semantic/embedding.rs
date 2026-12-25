@@ -5,12 +5,13 @@
 //! [`backend`](crate::semantic::backend); what an ONNX model *is* on disk, and how it
 //! is validated and checksummed, in [`model_package`](crate::semantic::model_package).
 
-use crate::errors::EmbeddingError;
+use crate::cancellation::CancellationToken;
+use crate::errors::{EmbeddingError, SemanticSearchError};
 use crate::semantic::backend::{
     ensure_pooling_is_implemented, max_tokens_past_any_encoder, select_backend_for,
     EmbeddingBackend, Pooling,
 };
-use crate::semantic::model_package::{ensure_onnx_model_path, validate_model};
+use crate::semantic::model_package::{ensure_onnx_model_path, validate_model, OnnxPackage};
 use std::io::Read;
 use std::path::PathBuf;
 
@@ -50,7 +51,7 @@ pub struct EmbeddingConfig {
     pub pooling: Pooling,
 }
 
-/// The production model: the Meivin Round 2 int8 graph, as its identity
+/// Meivin Round 2's int8 graph, as its identity
 /// (`config/models/meivin-round2-onnx/model.json`) declares it, at a path relative to the
 /// working directory. `defaults_are_the_production_identity` holds the two together.
 impl Default for EmbeddingConfig {
@@ -182,6 +183,7 @@ pub struct EmbeddingRuntime {
     model_checksum: Option<String>,
     /// SHA-256 of the package's `tokenizer.json`, read by the same validation.
     tokenizer_checksum: Option<String>,
+    package: Option<OnnxPackage>,
 }
 
 impl EmbeddingRuntime {
@@ -201,6 +203,7 @@ impl EmbeddingRuntime {
             backend: None,
             model_checksum: None,
             tokenizer_checksum: None,
+            package: None,
         }
     }
 
@@ -220,16 +223,35 @@ impl EmbeddingRuntime {
 
         // The ONNX graph, with the package around it: every file of it whole, and the
         // checksum that names them all.
-        let validated = validate_model(&self.config.model_path)?;
+        self.load_validated(validate_model(&self.config.model_path)?)
+    }
+
+    /// [`Self::load`] with the package already validated, so its files are not hashed again:
+    /// for a caller that had to know its checksum first, or that loads one package twice.
+    /// `package` must be the one at the configured path, and its files as they were when it
+    /// was validated ([`OnnxPackage::is_unchanged`]) from then until the backend has read them.
+    pub fn load_validated(&mut self, package: OnnxPackage) -> Result<(), EmbeddingError> {
+        self.config.validate()?;
+        let invalid = |reason: &str| EmbeddingError::InvalidModelFile {
+            path: self.config.model_path.display().to_string(),
+            reason: reason.to_string(),
+        };
+        if package.graph_path() != self.config.model_path {
+            return Err(invalid("another package was validated for it"));
+        }
         let backend = select_backend_for(&self.config, &self.deployment)?;
-        let tokenizer = validated
-            .files()
-            .iter()
-            .find(|file| file.relpath == crate::semantic::model_package::ONNX_TOKENIZER_FILE)
-            .map(|file| file.sha256.clone());
-        self.adopt(backend, Some(validated.checksum().to_string()))?;
-        self.tokenizer_checksum = tokenizer;
+        if !package.is_unchanged() {
+            return Err(invalid("its files changed after they were validated"));
+        }
+        self.adopt(backend, Some(package.checksum().to_string()))?;
+        self.tokenizer_checksum = package.tokenizer_checksum().map(str::to_string);
+        self.package = Some(package);
         Ok(())
+    }
+
+    /// The package [`Self::load`] validated.
+    pub fn package(&self) -> Option<&OnnxPackage> {
+        self.package.as_ref()
     }
 
     /// Install a backend after checking it agrees with this configuration.
@@ -416,15 +438,40 @@ impl EmbeddingRuntime {
         Ok(results)
     }
 
-    /// Like [`Self::embed_batch`], but in as few runs as the backend can
-    /// ([`EmbeddingBackend::embed_padded_raw`]): for vectors compared within one call,
-    /// never for ones that are stored.
-    pub fn embed_padded(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>, EmbeddingError> {
+    /// [`Self::embed_batch`], with each text's token count before the cap, or `None` from a
+    /// backend without a tokenizer ([`EmbeddingBackend::embed_batch_counted_raw`]).
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn embed_batch_counted(
+        &self,
+        texts: &[&str],
+    ) -> Result<(Vec<Vec<f32>>, Vec<Option<usize>>), EmbeddingError> {
         let Some(backend) = self.backend.as_deref() else {
             return Err(EmbeddingError::NotLoaded);
         };
         let mut results = Vec::with_capacity(texts.len());
-        self.push_normalized(&mut results, backend.embed_padded_raw(texts)?, texts.len())?;
+        let mut counts = Vec::with_capacity(texts.len());
+        for group in texts.chunks(self.batch_size()) {
+            let (raw, group_counts) = backend.embed_batch_counted_raw(group)?;
+            self.push_normalized(&mut results, raw, group.len())?;
+            counts.extend(group_counts);
+        }
+        Ok((results, counts))
+    }
+
+    /// Like [`Self::embed_batch`], but in as few runs as the backend can, stopping between
+    /// two of them once `cancel` is set ([`EmbeddingBackend::embed_padded_raw`]): for vectors
+    /// compared within one call, never for ones that are stored.
+    pub fn embed_padded(
+        &self,
+        texts: &[&str],
+        cancel: &CancellationToken,
+    ) -> Result<Vec<Vec<f32>>, SemanticSearchError> {
+        let Some(backend) = self.backend.as_deref() else {
+            return Err(EmbeddingError::NotLoaded.into());
+        };
+        let mut results = Vec::with_capacity(texts.len());
+        let raw = backend.embed_padded_raw(texts, cancel)?;
+        self.push_normalized(&mut results, raw, texts.len())?;
         Ok(results)
     }
 
@@ -1156,6 +1203,42 @@ mod tests {
         assert_eq!(rt.embed_one("שלום עולם").unwrap().len(), 16);
     }
 
+    /// A package validated in this process is loaded without hashing it again — bytes
+    /// changed under the same size and time go unseen — and is refused once a file's time
+    /// says it changed.
+    #[test]
+    fn a_validated_package_loads_unhashed_and_a_changed_one_is_refused() {
+        let dir = TempDir::new("load_validated");
+        let graph = mock::write_stub_onnx_package(dir.path());
+        let package = validate_model(&graph).unwrap();
+        let modified = std::fs::metadata(&graph).unwrap().modified().unwrap();
+        let set_modified = |to: std::time::SystemTime| {
+            let file = std::fs::File::options().write(true).open(&graph).unwrap();
+            file.set_modified(to).unwrap();
+        };
+        let mut bytes = std::fs::read(&graph).unwrap();
+        *bytes.last_mut().unwrap() ^= 1;
+        std::fs::write(&graph, &bytes).unwrap();
+        set_modified(modified);
+
+        let mut rt = EmbeddingRuntime::new(EmbeddingConfig {
+            model_path: graph.clone(),
+            embedding_dim: 16,
+            ..Default::default()
+        });
+        rt.load_validated(package.clone()).unwrap();
+        assert_eq!(rt.model_checksum(), Some(package.checksum()));
+        assert_eq!(rt.tokenizer_checksum(), package.tokenizer_checksum());
+
+        set_modified(modified - std::time::Duration::from_secs(60));
+        let mut rt = EmbeddingRuntime::new(rt.config.clone());
+        assert!(matches!(
+            rt.load_validated(package),
+            Err(EmbeddingError::InvalidModelFile { .. })
+        ));
+        assert!(!rt.is_loaded());
+    }
+
     #[test]
     fn load_refuses_an_onnx_package_without_its_tokenizer() {
         let dir = TempDir::new("onnx_no_tokenizer");
@@ -1471,6 +1554,8 @@ mod tests {
         vector: Vec<f32>,
         /// 1 is correct; 0 and 2 are the bugs the returned-count check exists for.
         vectors_per_input: usize,
+        /// Cancelled by the first call.
+        cancels: Option<CancellationToken>,
     }
 
     impl FakeBackend {
@@ -1489,6 +1574,7 @@ mod tests {
                 max_tokens: 512,
                 vector,
                 vectors_per_input: 1,
+                cancels: None,
             }
         }
 
@@ -1524,11 +1610,36 @@ mod tests {
             Ok(vec![1, 2, 3])
         }
         fn embed_batch_raw(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>, EmbeddingError> {
+            if let Some(cancel) = &self.cancels {
+                cancel.cancel();
+            }
             Ok(
                 std::iter::repeat_n(self.vector.clone(), texts.len() * self.vectors_per_input)
                     .collect(),
             )
         }
+    }
+
+    #[test]
+    fn a_cancel_stops_a_multi_text_embedding_between_two_texts() {
+        let cancel = CancellationToken::new();
+        let backend = FakeBackend {
+            cancels: Some(cancel.clone()),
+            ..FakeBackend::healthy(16)
+        };
+        let config = EmbeddingConfig {
+            embedding_dim: 16,
+            ..Default::default()
+        };
+        let runtime = EmbeddingRuntime::with_backend(config, backend.boxed()).unwrap();
+        let result = runtime.embed_padded(&["one", "two"], &cancel);
+        assert!(
+            matches!(result, Err(SemanticSearchError::Cancelled)),
+            "{result:?}"
+        );
+        // Cancelled during the last text: it is done, and handed over.
+        let result = runtime.embed_padded(&["one"], &CancellationToken::new());
+        assert_eq!(result.unwrap().len(), 1);
     }
 
     /// A real backend reads its width from the model, so a 512-dimension model

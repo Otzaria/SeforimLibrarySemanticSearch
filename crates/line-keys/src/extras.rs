@@ -18,7 +18,7 @@
 use crate::file::{bad, Error};
 use sha2::{Digest, Sha256};
 use std::fs::File;
-use std::io::{BufWriter, Write};
+use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
 pub const MAGIC: [u8; 8] = *b"OTZKEXT\0";
@@ -48,6 +48,24 @@ fn u32_at(b: &[u8], at: usize) -> u32 {
 
 fn u64_at(b: &[u8], at: usize) -> u64 {
     u64::from_le_bytes(b[at..at + 8].try_into().expect("8 bytes"))
+}
+
+/// Whether `b` starts with the header of a key extras file of `len` bytes.
+fn check_header(b: &[u8], len: u64) -> Result<(), Error> {
+    if b.len() < HEADER || b[..8] != MAGIC {
+        return Err(bad("no key extras header"));
+    }
+    if u32_at(b, 8) != VERSION {
+        return Err(bad(format!("key extras version {}", u32_at(b, 8))));
+    }
+    let whole = u64_at(b, 16)
+        .checked_add(u64_at(b, 24))
+        .and_then(|entries| entries.checked_mul(16))
+        .and_then(|bytes| bytes.checked_add((HEADER + TRAILER) as u64));
+    if whole != Some(len) {
+        return Err(bad("the key extras are not as long as their counts"));
+    }
+    Ok(())
 }
 
 impl Extras {
@@ -116,17 +134,23 @@ impl Extras {
         Self::parse(&std::fs::read(path)?)
     }
 
+    /// The library version and the SHA-256 the file at `path` declares: its length checked,
+    /// its bytes not, which [`Self::read`] does.
+    pub fn declared(path: &Path) -> Result<(u32, [u8; 32]), Error> {
+        let mut file = File::open(path)?;
+        let len = file.metadata()?.len();
+        let mut header = Vec::with_capacity(HEADER);
+        (&mut file).take(HEADER as u64).read_to_end(&mut header)?;
+        check_header(&header, len)?;
+        file.seek(SeekFrom::End(-(TRAILER as i64)))?;
+        let mut sha256 = [0u8; TRAILER];
+        file.read_exact(&mut sha256)?;
+        Ok((u32_at(&header, 12), sha256))
+    }
+
     fn parse(b: &[u8]) -> Result<Self, Error> {
-        if b.len() < HEADER + TRAILER || b[..8] != MAGIC {
-            return Err(bad("no key extras header"));
-        }
-        if u32_at(b, 8) != VERSION {
-            return Err(bad(format!("key extras version {}", u32_at(b, 8))));
-        }
+        check_header(b, b.len() as u64)?;
         let (aliases, books) = (u64_at(b, 16) as usize, u64_at(b, 24) as usize);
-        if b.len() != HEADER + 16 * (aliases + books) + TRAILER {
-            return Err(bad("the key extras are not as long as their counts"));
-        }
         let body = &b[..b.len() - TRAILER];
         let sha256: [u8; 32] = Sha256::digest(body).into();
         if sha256[..] != b[body.len()..] {

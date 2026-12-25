@@ -41,4 +41,19 @@ fn test_cli_binary_execution() {
     assert!(output_status.status.success());
     let status_stdout = String::from_utf8_lossy(&output_status.stdout);
     assert!(status_stdout.contains("Otzaria Semantic Engine Status"));
+
+    // A folder that cannot be made: the engine does not open, and the output says so.
+    let file = std::env::temp_dir().join(format!("otzaria_cli_not_a_dir_{}", std::process::id()));
+    std::fs::write(&file, b"").unwrap();
+    for command in [&["status"][..], &["search", "שאילתה"][..]] {
+        let output = Command::new(&bin_path)
+            .args(command)
+            .arg("--dir")
+            .arg(file.join("db"))
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains("did not open"), "{command:?}: {stderr}");
+    }
+    std::fs::remove_file(&file).unwrap();
 }

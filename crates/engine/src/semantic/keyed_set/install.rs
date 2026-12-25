@@ -10,7 +10,8 @@
 //!    and the index: as many codes as the release has slots, 8-bit codes, the set's width,
 //!    and for a delta its base's quantizer and rotation;
 //! 4. **place** them in `segments/` — a download is taken only now, and given back should
-//!    anything after it fail — with the manifest as `<id>.package.json`;
+//!    anything after it fail — with the manifest as `<id>.package.json`, and withdraw a
+//!    scrub's verdict on the bytes that were there;
 //! 5. **write a new generation** and **flip** the pointers to it, then collect garbage.
 
 use super::{
@@ -22,8 +23,9 @@ use crate::distribution::package::{utc_timestamp, PackageKind};
 use crate::errors::{ArtifactError, SemanticSearchError};
 use crate::semantic::ivf::layout::IvfLayout;
 use crate::semantic::segment_set::files::{
-    self, generation_path, hash_file, io_error, next_generation, read_pointer, sha256_hex,
-    write_atomically, Pointer, SetLock, CURRENT, INCOMING_DIR, PREVIOUS, SEGMENTS_DIR, STAGING_DIR,
+    self, generation_of, generation_path, hash_file, io_error, next_generation, read_pointer,
+    sha256_hex, sync_set_dir, write_atomically, Pointer, SetLock, CURRENT, INCOMING_DIR, PREVIOUS,
+    SEGMENTS_DIR, SET_FILE, STAGING_DIR,
 };
 use crate::semantic::segment_set::install::{
     check_manifest, copy_hashing, publish_generation, reached, space_or_io, takes, Step,
@@ -41,6 +43,9 @@ pub struct IvfFiles<'a> {
     pub index: &'a Path,
     /// For an index built with a rotation, and only for one.
     pub rotation: Option<&'a Path>,
+    /// The host has checked `index`'s bytes against the release's SHA-256, while it
+    /// downloaded them: taken where it lies in `incoming/`, only its size is checked again.
+    pub index_verified: bool,
 }
 
 /// A file staged for placing: where it is, whether it is the host's download, and what it
@@ -154,6 +159,7 @@ pub fn install(
             &staging,
             &incoming,
             ivf.index,
+            ivf.index_verified,
             &format!("{id}.ivf.faiss"),
             &published.index,
             cancel,
@@ -164,6 +170,7 @@ pub fn install(
                 &staging,
                 &incoming,
                 from,
+                false,
                 &format!("{id}.ivf.rot"),
                 expected,
                 cancel,
@@ -264,10 +271,11 @@ pub fn install(
     let mut placed: Vec<(PathBuf, PathBuf)> = Vec::new();
     let outcome = (|| {
         for (file, target) in staged.iter().zip(&targets) {
-            if place(dir, &id, file, target)? {
+            if place(dir, &id, file, target, cancel)? {
                 placed.push((file.path.clone(), target.clone()));
             }
         }
+        settle(dir, &id, &entry.index.sha256)?;
         let provenance = dir.join(SEGMENTS_DIR).join(format!("{id}.package.json"));
         write_atomically(&provenance, manifest_json.as_bytes())
             .map_err(space_or_io(&provenance, 0))?;
@@ -395,19 +403,26 @@ fn check_delta(
 }
 
 /// `from`, checked against `expected`: taken where it lies when it is a download in
-/// `incoming/`, else copied to `staging/<name>`.
+/// `incoming/` — hashed here unless the host `verified` it — else copied to
+/// `staging/<name>`.
+#[allow(clippy::too_many_arguments)]
 fn stage(
     dir: &Path,
     staging: &Path,
     incoming: &Path,
     from: &Path,
+    verified: bool,
     name: &str,
     expected: &ReleaseSegment,
     cancel: &CancellationToken,
 ) -> Result<Staged, SemanticSearchError> {
     let taken = takes(incoming, from);
     let (path, sha256) = if taken {
-        (from.to_path_buf(), hash_file(from, cancel)?)
+        let sha256 = match verified {
+            true => expected.sha256.clone(),
+            false => hash_file(from, cancel)?,
+        };
+        (from.to_path_buf(), sha256)
     } else {
         if let Some(available) = space::available(dir) {
             if available < expected.size {
@@ -418,7 +433,7 @@ fn stage(
                 .into());
             }
         }
-        fs::create_dir_all(staging).map_err(io_error(format!("creating {}", staging.display())))?;
+        fs::create_dir_all(staging).map_err(space_or_io(staging, 0))?;
         let to = staging.join(name);
         let sha256 = copy_hashing(from, &to, expected.size, cancel)?;
         (to, sha256)
@@ -464,9 +479,15 @@ fn stage(
 /// Put `file` at `target`: whether it moved. A file already there with its bytes stays —
 /// mapped, perhaps; one with other bytes that a generation which opens serves refuses the
 /// install, and any other is replaced.
-fn place(dir: &Path, id: &str, file: &Staged, target: &Path) -> Result<bool, SemanticSearchError> {
+fn place(
+    dir: &Path,
+    id: &str,
+    file: &Staged,
+    target: &Path,
+    cancel: &CancellationToken,
+) -> Result<bool, SemanticSearchError> {
     if target.exists() {
-        let held = hash_file(target, &CancellationToken::new())?;
+        let held = hash_file(target, cancel)?;
         if held == file.expected.sha256 {
             return Ok(false);
         }
@@ -497,6 +518,28 @@ fn place(dir: &Path, id: &str, file: &Staged, target: &Path) -> Result<bool, Sem
     Ok(true)
 }
 
+/// The files of index `id`, whose own bytes are `sha256`, are in place and verified: flush
+/// their entries, and withdraw what a scrub said of the bytes there before them.
+pub(super) fn settle(dir: &Path, id: &str, sha256: &str) -> Result<(), SemanticSearchError> {
+    let segments = dir.join(SEGMENTS_DIR);
+    sync_set_dir(&segments).map_err(io_error(format!("flushing {}", segments.display())))?;
+    let named_otherwise = || {
+        fs::read_dir(dir).ok()?.flatten().find_map(|entry| {
+            let generation = generation_of(&entry.file_name().to_string_lossy())?;
+            let bytes = fs::read(entry.path().join(SET_FILE)).ok()?;
+            let document: KeyedDocument = serde_json::from_slice(&bytes).ok()?;
+            document.check(generation).ok()?;
+            document
+                .segments
+                .into_iter()
+                .find(|segment| segment.id == id && segment.index.sha256 != sha256)
+                .map(|segment| (generation, segment.index.sha256))
+        })
+    };
+    files::settle_verdict_against(dir, id, sha256, named_otherwise())?;
+    Ok(())
+}
+
 /// Write `document` as a new generation, numbered past every one on disk, and flip the
 /// pointers to it. `base` is the generation it was built on.
 pub(super) fn commit(
@@ -506,7 +549,7 @@ pub(super) fn commit(
 ) -> Result<KeyedDocument, SemanticSearchError> {
     let generation = next_generation(dir)?;
     let path = generation_path(dir, generation);
-    fs::create_dir(&path).map_err(io_error(format!("creating {}", path.display())))?;
+    fs::create_dir(&path).map_err(space_or_io(&path, 0))?;
     document.generation = generation;
     document.created_at = utc_timestamp(std::time::SystemTime::now());
     let bytes = serde_json::to_vec_pretty(&document).expect("a set serializes");
@@ -516,7 +559,11 @@ pub(super) fn commit(
         &bytes,
         &document.identity,
         base,
-        &|dir, pointer| read_document(dir, pointer).map(|document| document.identity),
+        &|dir, pointer| {
+            read_document(dir, pointer)
+                .map(|document| document.identity)
+                .map_err(|error| error.to_string())
+        },
         &collect_garbage,
     )?;
     Ok(document)

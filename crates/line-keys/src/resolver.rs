@@ -27,7 +27,7 @@ use otzaria_semantic_search::semantic::resolve::{
 };
 use otzaria_semantic_search::semantic::types::SearchFilters;
 use std::collections::HashSet;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 /// The most lines one hit resolves to, as today.
 pub const MAX_LINES_PER_HIT: usize = MAX_RECORDS_PER_HIT;
@@ -37,24 +37,32 @@ const ALIAS_REACH: u64 = 2;
 /// The host's filter to books: the `book.id`s `filters` admits, `None` for every book.
 pub type Admission = dyn Fn(&SearchFilters) -> Result<Option<Vec<i64>>, ResolveError> + Send + Sync;
 
+/// A filter's `book_paths`, and the books they are.
+type LastFilter = (Vec<String>, Arc<[u32]>);
+
 /// The engine's resolver over one generation's key directory and the host's books.
 pub struct KeyFileResolver {
     directory: Arc<KeyDirectory>,
     generation: u64,
     alias_penalty: f32,
     admission: Option<Box<Admission>>,
+    /// The last filter's `book_paths`, and the books they are: a search asks twice, and a
+    /// host's next search often keeps its filter. Not a host's admission, which may change.
+    last: Mutex<Option<LastFilter>>,
 }
 
 impl KeyFileResolver {
     /// Over `directory`, built for the set's generation `set_generation`.
     pub fn new(directory: Arc<KeyDirectory>, set_generation: u64) -> Self {
-        let sha = directory.key_file().sha256();
+        // The key file, its extras and the indexes: a line found through any of them.
+        let binding = directory.binding();
         Self {
-            generation: (u64::from_le_bytes(sha[..8].try_into().expect("8")) ^ set_generation)
+            generation: (u64::from_le_bytes(binding[..8].try_into().expect("8")) ^ set_generation)
                 & !(1 << 63),
             directory,
             alias_penalty: DEFAULT_ALIAS_PENALTY,
             admission: None,
+            last: Mutex::default(),
         }
     }
 
@@ -83,35 +91,43 @@ impl KeyFileResolver {
     }
 
     /// The books `filters` admits, by table index, ascending; `None` for every book.
-    fn admitted(&self, filters: Option<&SearchFilters>) -> Result<Option<Vec<u32>>, ResolveError> {
+    fn admitted(
+        &self,
+        filters: Option<&SearchFilters>,
+    ) -> Result<Option<Arc<[u32]>>, ResolveError> {
         let Some(filters) = filters.filter(|f| f.compile().is_some()) else {
             return Ok(None);
         };
-        let ids = match &self.admission {
-            Some(admission) => admission(filters)?,
-            None => {
-                if filters.facets.as_ref().is_some_and(|f| !f.is_empty()) {
-                    return Err(ResolveError::Index {
-                        reason: "facets are the host's: pass the books they admit".into(),
-                    });
-                }
-                filters
-                    .book_paths
-                    .as_ref()
-                    .filter(|p| !p.is_empty())
-                    .map(|paths| paths.iter().filter_map(|p| crate::book_id(p)).collect())
-            }
+        if let Some(admission) = &self.admission {
+            return Ok(admission(filters)?.map(|ids| self.indexes(ids)));
+        }
+        if filters.facets.as_ref().is_some_and(|f| !f.is_empty()) {
+            return Err(ResolveError::Index {
+                reason: "facets are the host's: pass the books they admit".into(),
+            });
+        }
+        let Some(paths) = filters.book_paths.as_ref().filter(|p| !p.is_empty()) else {
+            return Ok(None);
         };
-        Ok(ids.map(|ids| {
-            let mut books: Vec<u32> = ids
-                .into_iter()
-                .filter_map(|id| self.file().find(id))
-                .map(|i| i as u32)
-                .collect();
-            books.sort_unstable();
-            books.dedup();
-            books
-        }))
+        let mut last = self.last.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some((_, books)) = last.as_ref().filter(|(held, _)| held == paths) {
+            return Ok(Some(Arc::clone(books)));
+        }
+        let books = self.indexes(paths.iter().filter_map(|p| crate::book_id(p)));
+        *last = Some((paths.clone(), Arc::clone(&books)));
+        Ok(Some(books))
+    }
+
+    /// The table indexes of the books `ids` the key file holds, ascending, each once.
+    fn indexes(&self, ids: impl IntoIterator<Item = i64>) -> Arc<[u32]> {
+        let mut books: Vec<u32> = ids
+            .into_iter()
+            .filter_map(|id| self.file().find(id))
+            .map(|i| i as u32)
+            .collect();
+        books.sort_unstable();
+        books.dedup();
+        books.into()
     }
 
     fn describe(&self, hit: usize, book: usize, line: u32, window: u8) -> ResolvedLine {
@@ -190,8 +206,8 @@ impl CandidateResolver for KeyFileResolver {
     ) -> Result<Option<BookSet>, ResolveError> {
         Ok(self.admitted(filters)?.map(|books| {
             books
-                .into_iter()
-                .map(|b| book_key(self.file().books()[b as usize].id))
+                .iter()
+                .map(|&b| book_key(self.file().books()[b as usize].id))
                 .collect()
         }))
     }
@@ -216,12 +232,15 @@ impl CandidateResolver for KeyFileResolver {
             }
             let key = hit.key.column_value();
             places.clear();
-            for ordinal in self.directory.windows_of(key) {
-                places.push(self.directory.place(ordinal));
-            }
+            places.extend(
+                self.directory
+                    .windows_of(key)
+                    .filter_map(|ordinal| self.directory.place(ordinal)),
+            );
             for &ordinal in self.directory.aliases_of(key) {
-                let (book, line, _) = self.directory.place(ordinal);
-                places.push((book, line, ALIAS_WINDOW));
+                if let Some((book, line, _)) = self.directory.place(ordinal) {
+                    places.push((book, line, ALIAS_WINDOW));
+                }
             }
             places.retain(|&(book, _, _)| admits(book));
             // A line once, at its smallest window; by book, then line.

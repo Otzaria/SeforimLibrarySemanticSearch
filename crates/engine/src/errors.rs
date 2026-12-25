@@ -98,8 +98,23 @@ impl From<VectorStoreError> for SemanticSearchError {
     fn from(error: VectorStoreError) -> Self {
         match error {
             VectorStoreError::Cancelled => Self::Cancelled,
+            VectorStoreError::StorageFull { needed, available } => {
+                Self::Artifact(ArtifactError::InsufficientSpace { needed, available })
+            }
+            VectorStoreError::Unreadable { context, source } => {
+                Self::Artifact(ArtifactError::Io { context, source })
+            }
             other => Self::VectorStore(other),
         }
+    }
+}
+
+impl SemanticSearchError {
+    /// Whether what is installed is damaged — a file missing, of another size, condemned by a
+    /// scrub, or not what its set names — so installing it again repairs it. A file the system
+    /// would not give (access denied, held by another process, too many open) is not.
+    pub fn is_damage(&self) -> bool {
+        matches!(self, Self::VectorStore(VectorStoreError::Corrupted { .. }))
     }
 }
 
@@ -247,6 +262,20 @@ pub enum VectorStoreError {
 
     #[error("Store is corrupted: {reason}")]
     Corrupted { reason: String },
+
+    /// The system would not give the file or its mapping. Says nothing of its bytes: it
+    /// reaches the caller as [`ArtifactError::Io`].
+    #[error("{context}: {source}")]
+    Unreadable {
+        context: String,
+        #[source]
+        source: std::io::Error,
+    },
+
+    /// The disk filled up while an index was written. Not a fault of the store or of the
+    /// release: it reaches the caller as [`ArtifactError::InsufficientSpace`].
+    #[error("Not enough disk space: {needed} bytes needed, {available} available")]
+    StorageFull { needed: u64, available: u64 },
 
     /// The scan stopped at a checkpoint because its token was cancelled. Not a fault of
     /// the store: it reaches the caller as [`SemanticSearchError::Cancelled`].
@@ -402,11 +431,6 @@ pub enum ArtifactError {
     /// so it has to be checked against it and not only for being present.
     #[error("Artifact manifest disagrees with its payload: {reason}")]
     ManifestDisagreesWithPayload { reason: String },
-
-    /// The install target cannot be used — no parent directory, an existing
-    /// non-directory, or a path inside the package itself.
-    #[error("Invalid install target: {reason}")]
-    InvalidInstallTarget { reason: String },
 
     /// A delta that is not the next step for the vector set it was offered to.
     ///
