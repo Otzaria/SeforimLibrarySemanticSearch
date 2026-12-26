@@ -2084,32 +2084,23 @@ mod with_fixture {
             busy_retry_delay: Some(std::time::Duration::from_millis(200)),
             ..request(&vectors, &fixture, 31)
         });
-        let index = format!("/releases/download/{}/", fixture::delta_tag(31));
+        // the held set sends the check round again: its second read of the catalogue
+        let catalogue_reads = || {
+            let log = fixture.github.log();
+            log.iter().filter(|l| l.contains("catalog.test/")).count()
+        };
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
-        while !fixture
-            .github
-            .log()
-            .iter()
-            .any(|l| l.contains(&index) && !l.ends_with(".manifest.json"))
-        {
+        while catalogue_reads() < 2 {
             assert!(
                 std::time::Instant::now() < deadline,
-                "the delta was never fetched"
+                "the check was never run again"
             );
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
-        std::thread::sleep(std::time::Duration::from_millis(500));
         assert_eq!(update.progress().state, UpdateState::Running);
         lock.unlock().unwrap();
         let outcome = update.wait().unwrap();
         assert_eq!(outcome.packages[0].release_tag, fixture::delta_tag(31));
-        let catalogue_reads = fixture
-            .github
-            .log()
-            .iter()
-            .filter(|l| l.contains("catalog.test/"))
-            .count();
-        assert!(catalogue_reads >= 2, "{catalogue_reads}");
     }
 
     /// Each list's codes over a set's indexes, by key.
