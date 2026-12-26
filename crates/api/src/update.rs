@@ -57,7 +57,10 @@ pub const BUSY_RETRY_DELAY: Duration = Duration::from_secs(120);
 pub struct ReleaseSource {
     /// `https://api.github.com/repos/<owner>/<repo>`.
     pub api_base: String,
-    /// `https://github.com/<owner>/<repo>`; `None` skips the page probe.
+    /// `https://github.com/<owner>/<repo>`: whether a release is there is asked of its page
+    /// before the API, and the release is read from the pages when the API's rate limit (60
+    /// calls an hour for an address, shared by all behind it) is used up. `None` does neither,
+    /// and the limit is then [`Error::RateLimited`].
     pub web_base: Option<String>,
     /// The host's cached list of the repository's releases (GitHub's JSON, newest first),
     /// read before the API (the app's `cachedReleases`).

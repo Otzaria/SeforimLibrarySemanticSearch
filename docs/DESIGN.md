@@ -176,6 +176,14 @@ and the IVF layout it reads ids from.
   model family and chunking identity must be the profile's. Timeouts: 10 s for the catalogue,
   15 s for each request of the locator; a host client that answers from a local source has
   none, skips the cached list and the page probe, as the app's `LocalSourceClient`.
+- **When the API's rate limit is used up** (60 calls an hour for an address, which everyone behind
+  a filter or an institution shares), and only then, the locator reads the same release from the
+  repository's github.com pages, which have no such quota: a library tag from `releases?page=N`
+  (10 pages at most), the files and GitHub's SHA-256 of each from
+  `releases/expanded_assets/<tag>`, the size of each key asset and retrain file from a one-byte
+  range of its download (the page rounds sizes). The manifest and the rest are held to those
+  SHA-256s as to the API's `digest`; the release notes are not read there. A page that cannot be
+  read, or gives no SHA-256 for a file held to one, leaves the rate limit as the answer.
 - **Deltas** (`findDeltaChain`): from the target back to the installed version, each delta the
   release `<vectorReleasePrefix>delta-<library tag>` (the pipeline's naming; the app's
   catalogue families name no delta prefix), of the target's identity and chunking; at most 8,
@@ -212,7 +220,7 @@ and the IVF layout it reads ids from.
   extras must fit on the disk first; one check runs on a set at a time, a second waiting for
   it; a set another install holds is checked again 2 minutes later; a chain of deltas that
   failed is not tried again by the process. GitHub's rate limit reaches the host with when it
-  lifts. Every request goes through one client the host may replace: a mirror answers the same
+  lifts, when the pages above could not stand in for the API. Every request goes through one client the host may replace: a mirror answers the same
   URLs from somewhere else. No `file://` source is trusted.
 - **What the check repairs.** A download the network cuts off, or whose server answers 408 or 5xx,
   goes on from where it stopped, and its waits start over whenever it got further. The space check

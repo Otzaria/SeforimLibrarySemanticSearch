@@ -248,3 +248,58 @@ fn delta_chains_within_and_over_the_limits() {
     );
     assert!(locator_40.find_delta_chain(&target, 31).unwrap().is_none());
 }
+
+/// The API's rate limit used up: the pages give the tag, the release and its deltas, or say it
+/// is unpublished. The API is asked first. Without `web_base`, or once the list goes on past
+/// what is read of it, the rate limit is the answer.
+#[test]
+fn a_used_up_rate_limit_falls_to_the_pages() {
+    let github = FakeGithub::start();
+    for version in 20..=32 {
+        github.publish_library(&tag(version));
+    }
+    publish(&github, None, 32, 1000, CHUNKING);
+    publish(&github, Some(30), 31, 100, CHUNKING);
+    publish(&github, Some(31), 32, 100, CHUNKING);
+    let by_api = locator(&github, true, None)
+        .find_for_library_version(32, None, &[candidate()])
+        .unwrap()
+        .unwrap();
+    github.set_api_limited(true);
+    github.clear_log();
+    let pages = locator(&github, true, None);
+    let found = pages
+        .find_for_library_version(32, None, &[candidate()])
+        .unwrap()
+        .unwrap();
+    assert!(github.log()[0].contains(LIST), "{:?}", github.log());
+    assert_eq!(asked(&github, TAG_API), 1);
+    assert_eq!(found.files[0].download_url, by_api.files[0].download_url);
+    assert_eq!(found.files[0].sha256, by_api.files[0].sha256);
+    assert_eq!(
+        found.published_manifest_sha256,
+        by_api.published_manifest_sha256
+    );
+    let chain = pages.find_delta_chain(&found, 30).unwrap().unwrap();
+    assert_eq!(chain.len(), 2);
+
+    // Unpublished: the vectors of a version the second page names, then a version none does.
+    for version in [20, 99] {
+        let none = pages
+            .find_for_library_version(version, None, &[candidate()])
+            .unwrap();
+        assert!(none.is_none(), "{version}");
+    }
+
+    let limited = |locator: Locator, version| {
+        let error = locator
+            .find_for_library_version(version, None, &[candidate()])
+            .unwrap_err();
+        assert!(matches!(error, Failure::RateLimited { .. }), "{error}");
+    };
+    limited(locator(&github, false, None), 32);
+    for version in 100..=200 {
+        github.publish_library(&tag(version));
+    }
+    limited(locator(&github, true, None), 32);
+}

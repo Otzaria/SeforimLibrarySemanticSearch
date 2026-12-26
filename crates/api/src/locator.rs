@@ -7,8 +7,16 @@
 //! hourly quota) and then the API. The manifest is held to a SHA-256 published outside it (the
 //! release notes or the asset digest). A chain of deltas is taken over the base only within
 //! [`DELTA_CHAIN_LIMITS`].
+//!
+//! The API allows an address 60 calls an hour, which many users behind one address share. When
+//! it answers that its rate limit is used up, the same release is read from the repository's
+//! github.com pages, which have no such quota: its tag from the release list, its files and
+//! their SHA-256s from the release's list of assets, and the exact size of each file the
+//! manifest does not size from its download address. A page that does not say all of it leaves
+//! the rate limit as the answer; nothing is installed on less.
 
-use crate::http::{caller_timeout, read_body, HttpClient, HttpRequest, Method};
+use crate::http::{caller_timeout, read_body, HttpClient, HttpRequest, HttpResponse, Method};
+use crate::release_assets;
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
@@ -23,6 +31,10 @@ pub const DELTA_CHAIN_MAX_BASE_SIZE_RATIO: f64 = 0.5;
 const TIMEOUT: Duration = Duration::from_secs(15);
 const PAGE_SIZE: usize = 100;
 const MAX_PAGES: usize = 3;
+/// How many github.com pages of the release list, of 10 releases each, are read.
+const MAX_WEB_PAGES: usize = 10;
+/// The header GitHub signs its answers with: a filter's block page has none.
+const GITHUB_SIGNATURE: &str = "x-github-request-id";
 const MAX_MANIFEST_BYTES: u64 = 16 << 20;
 
 /// Why a release could not be had (`SemanticFailureKind`, as far as the locator uses it).
@@ -79,9 +91,11 @@ impl From<Failure> for crate::Error {
 
 type Found<T> = Result<T, Failure>;
 
-/// Every request goes through the app's `GithubRateLimitAwareClient`.
-fn throttled(response: &crate::http::HttpResponse, url: &str) -> Found<()> {
-    match response.rate_limit(std::time::SystemTime::now()) {
+/// Every request goes through the app's `GithubRateLimitAwareClient`. A bare 429 is a rate
+/// limit too, with no word of when it lifts.
+fn throttled(response: &HttpResponse, url: &str) -> Found<()> {
+    let bare = (response.status == 429).then_some(None);
+    match response.rate_limit(std::time::SystemTime::now()).or(bare) {
         Some(reset_at) => Err(Failure::RateLimited {
             reset_at,
             url: url.to_string(),
@@ -308,6 +322,95 @@ fn version_field(value: Option<&Value>, field: &str) -> Found<u32> {
     u32::try_from(int_field(value, field)?).map_err(|_| malformed(format!("{field} out of range")))
 }
 
+/// The files a release's github.com list of assets (`expanded_assets/<tag>`) names: each one's
+/// name, link and SHA-256, as far as the page gives one. `prefix` begins their links. `None` for
+/// a page that does not read as such a list, row by row: one file and one SHA-256 to a row.
+fn assets_of_page(html: &str, prefix: &str) -> Option<Vec<(String, String, Option<String>)>> {
+    let mut assets: Vec<(String, String, Option<String>)> = Vec::new();
+    for row in html.split("<li").skip(1) {
+        let (row, _) = row.split_once("</li>")?;
+        let mut links = links_of(row).filter(|(link, _)| link.starts_with(prefix));
+        let Some((link, _)) = links.next() else {
+            // The source archives.
+            continue;
+        };
+        let name = &link[prefix.len()..];
+        let plain = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.');
+        if links.next().is_some()
+            || !is_plain_file_name(name)
+            || !name.bytes().all(plain)
+            || assets.iter().any(|(held, _, _)| held == name)
+        {
+            return None;
+        }
+        let mut digest: Option<&str> = None;
+        for after in row.split("sha256:").skip(1) {
+            let (sha, rest) = after.split_at_checked(64)?;
+            let whole = sha.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+                && !rest.starts_with(|c: char| c.is_ascii_alphanumeric());
+            if !whole || digest.is_some_and(|held| held != sha) {
+                return None;
+            }
+            digest = Some(sha);
+        }
+        assets.push((
+            name.to_string(),
+            link.to_string(),
+            digest.map(str::to_string),
+        ));
+    }
+    (!assets.is_empty()).then_some(assets)
+}
+
+/// The links of `html`: each `href`, and the rest of its tag.
+fn links_of(html: &str) -> impl Iterator<Item = (&str, &str)> {
+    html.split("href=\"").skip(1).filter_map(|after| {
+        let (link, rest) = after.split_once('"')?;
+        Some((link, rest.split('>').next().unwrap_or_default()))
+    })
+}
+
+/// The tags a github.com page of releases heads its entries with, in its order; `prefix` begins
+/// their links. `None` when it links to releases and none is a heading.
+fn tags_of_page(html: &str, prefix: &str) -> Option<Vec<String>> {
+    let mut linked = false;
+    let mut tags = Vec::new();
+    for (link, rest) in links_of(html) {
+        let Some(tag) = link.strip_prefix(prefix) else {
+            continue;
+        };
+        linked = true;
+        // Not one the notes of a release link to.
+        if rest.contains("Link--primary") {
+            tags.push(tag.to_string());
+        }
+    }
+    (!linked || !tags.is_empty()).then_some(tags)
+}
+
+/// The size of the whole file a response is about: a range's total, or all of it.
+fn whole_size(response: &HttpResponse) -> Option<u64> {
+    let size = match response.status {
+        206 => response.header("content-range")?.rsplit_once('/')?.1,
+        200 => response.header("content-length")?,
+        _ => return None,
+    };
+    size.trim().parse().ok().filter(|&size| size > 0)
+}
+
+/// The repository's release list, as far as it was read: the host's cached one, the API's pages,
+/// then github.com's once the API's rate limit is used up.
+#[derive(Default)]
+struct Listing {
+    releases: Vec<Value>,
+    /// Pages read of the source in use.
+    pages: usize,
+    /// The last page was read.
+    ended: bool,
+    /// The API's refusal, once it refused.
+    limited: Option<Failure>,
+}
+
 /// Reads a release from GitHub's JSON for it.
 type ParseRelease<'a> = dyn Fn(&Map<String, Value>) -> Found<Option<VectorsRelease>> + 'a;
 
@@ -323,7 +426,8 @@ pub struct Locator {
 impl Locator {
     /// `api_base` is `https://api.github.com/repos/<owner>/<repo>`; `web_base`, the same
     /// repository on github.com, is probed before the API is asked for a release missing from
-    /// `cached_releases` (the release list the host keeps, newest first, as JSON).
+    /// `cached_releases` (the release list the host keeps, newest first, as JSON), and its
+    /// pages are read when the API's rate limit is used up.
     pub fn new(
         client: Arc<dyn HttpClient>,
         api_base: impl Into<String>,
@@ -363,7 +467,7 @@ impl Locator {
             Some(tag) => Some(tag.to_string()),
             None => match cached.and_then(|c| library_tag_for(c, library_version)) {
                 Some(tag) => Some(tag),
-                None => self.find_library_tag(library_version)?,
+                None => self.library_tag(&mut Listing::default(), library_version)?,
             },
         };
         let Some(tag) = tag else {
@@ -416,8 +520,10 @@ impl Locator {
         let max_bytes = target.download_size() as f64 * DELTA_CHAIN_MAX_BASE_SIZE_RATIO;
         let cached = self.cached();
         let mut chain: Vec<VectorsRelease> = Vec::new();
-        let mut scanned: Vec<Value> = cached.map(<[Value]>::to_vec).unwrap_or_default();
-        let mut scanned_pages = 0;
+        let mut listing = Listing {
+            releases: cached.map(<[Value]>::to_vec).unwrap_or_default(),
+            ..Default::default()
+        };
         let mut tag = Some(target.library_tag.clone());
         let mut to = target.to_library_version;
         let mut bytes = 0u64;
@@ -437,16 +543,7 @@ impl Locator {
             to = delta.from_library_version;
             chain.insert(0, delta);
             if to > installed_version {
-                tag = library_tag_for(&scanned, to);
-                while tag.is_none() && scanned_pages < MAX_PAGES {
-                    scanned_pages += 1;
-                    let list = self.releases_page(scanned_pages)?;
-                    if list.is_empty() {
-                        break;
-                    }
-                    tag = library_tag_for(&list, to);
-                    scanned.extend(list);
-                }
+                tag = self.library_tag(&mut listing, to)?;
             }
         }
         Ok(Some(chain))
@@ -533,10 +630,134 @@ impl Locator {
             self.api_base,
             encode_component(release_tag)
         );
-        match self.get_json(&url)? {
-            None => Ok(None),
-            Some(Value::Object(release)) => parse(&release),
-            Some(_) => Err(malformed("release JSON is not an object")),
+        match self.get_json(&url) {
+            Ok(None) => Ok(None),
+            Ok(Some(Value::Object(release))) => parse(&release),
+            Ok(Some(_)) => Err(malformed("release JSON is not an object")),
+            Err(limited @ Failure::RateLimited { .. }) => {
+                let Some(release) = self.web_release(release_tag, &limited)? else {
+                    return Ok(None);
+                };
+                parse(&release).map_err(|error| match error {
+                    Failure::ReleaseUnverified(detail) => {
+                        log::info!("the page of {release_tag}: {detail}");
+                        limited
+                    }
+                    error => error,
+                })
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    /// `web_base` as its origin and the repository's path; `None` when its pages are not read.
+    fn web_repository(&self) -> Option<(String, String)> {
+        let base = self.web_base.as_deref()?.trim_end_matches('/');
+        let path = base.find("://").and_then(|at| {
+            let host = at + "://".len();
+            base[host..].find('/').map(|slash| host + slash)
+        })?;
+        (!self.client.is_local_source())
+            .then(|| (base[..path].to_string(), base[path..].to_string()))
+    }
+
+    /// The github.com page at `url`, and whether GitHub signed it; `None` for GitHub's 404. The
+    /// API's refusal, `limited`, when it cannot be had.
+    fn web_page(&self, url: &str, limited: &Failure) -> Found<Option<(String, bool)>> {
+        let mut request = HttpRequest::get(url);
+        request.timeout = caller_timeout(self.client.as_ref(), TIMEOUT);
+        let refused = |detail: String| {
+            log::info!("the API's rate limit is used up, and {url}: {detail}");
+            limited.clone()
+        };
+        let response = self
+            .client
+            .send(&request)
+            .map_err(|e| refused(e.to_string()))?;
+        let signed = response.has_header(GITHUB_SIGNATURE);
+        match response.status {
+            404 if signed => return Ok(None),
+            200 => {}
+            status => return Err(refused(format!("HTTP {status}"))),
+        }
+        let body =
+            read_body(response, url, MAX_MANIFEST_BYTES).map_err(|e| refused(e.to_string()))?;
+        let html = String::from_utf8(body).map_err(|e| refused(e.to_string()))?;
+        Ok(Some((html, signed)))
+    }
+
+    /// `release_tag` as the API would give it, from its github.com list of assets; `None` when
+    /// it is unpublished. `limited`, the API's refusal, when the page does not give the SHA-256
+    /// or the size of a file the update holds to them.
+    fn web_release(
+        &self,
+        release_tag: &str,
+        limited: &Failure,
+    ) -> Found<Option<Map<String, Value>>> {
+        let (origin, repository) = self.web_repository().ok_or_else(|| limited.clone())?;
+        let encoded = encode_component(release_tag);
+        let url = format!("{origin}{repository}/releases/expanded_assets/{encoded}");
+        let Some((html, _)) = self.web_page(&url, limited)? else {
+            return Ok(None);
+        };
+        let prefix = format!("{repository}/releases/download/{encoded}/");
+        let refused = |detail: String| {
+            log::info!("{url}: {detail}");
+            limited.clone()
+        };
+        let listed = assets_of_page(&html, &prefix)
+            .ok_or_else(|| refused("not a list of assets this build reads".into()))?;
+        let mut assets = Vec::new();
+        for (name, link, sha256) in listed {
+            let mut asset = Map::new();
+            let link = format!("{origin}{link}");
+            if release_assets::held_to_the_listing(&name) {
+                if sha256.is_none() {
+                    return Err(refused(format!("no SHA-256 for {name}")));
+                }
+                let size = self
+                    .asset_size(&link)
+                    .ok_or_else(|| refused(format!("no size for {name}")))?;
+                asset.insert("size".into(), size.into());
+            }
+            if let Some(sha256) = sha256 {
+                asset.insert("digest".into(), format!("sha256:{sha256}").into());
+            }
+            asset.insert("name".into(), name.into());
+            asset.insert("browser_download_url".into(), link.into());
+            assets.push(Value::Object(asset));
+        }
+        let mut release = Map::new();
+        release.insert("tag_name".into(), release_tag.into());
+        release.insert("assets".into(), assets.into());
+        Ok(Some(release))
+    }
+
+    /// The exact size of the file at `url`, asked with its first byte (the page rounds sizes, and
+    /// where GitHub sends downloads to answers no `HEAD`).
+    fn asset_size(&self, url: &str) -> Option<u64> {
+        let mut request = HttpRequest::get(url).header("Range", "bytes=0-0");
+        request.timeout = caller_timeout(self.client.as_ref(), TIMEOUT);
+        whole_size(&self.client.send(&request).ok()?)
+    }
+
+    /// Page `page` of the release list on github.com, newest first; empty past the last.
+    fn web_releases_page(&self, page: usize, limited: &Failure) -> Found<Vec<Value>> {
+        let (origin, repository) = self.web_repository().ok_or_else(|| limited.clone())?;
+        let url = format!("{origin}{repository}/releases?page={page}");
+        let (html, signed) = self
+            .web_page(&url, limited)?
+            .ok_or_else(|| limited.clone())?;
+        match tags_of_page(&html, &format!("{repository}/releases/tag/")) {
+            // Only GitHub can say the list ends here, and it does not end before it begins.
+            Some(tags) if !tags.is_empty() || (signed && page > 1) => Ok(tags
+                .into_iter()
+                .map(|tag| serde_json::json!({ "tag_name": tag }))
+                .collect()),
+            _ => {
+                log::info!("{url}: not a list of releases this build reads");
+                Err(limited.clone())
+            }
         }
     }
 
@@ -557,7 +778,7 @@ impl Locator {
             timeout: Some(TIMEOUT),
         };
         match self.client.send(&request) {
-            Ok(response) => response.status != 404 || !response.has_header("x-github-request-id"),
+            Ok(response) => response.status != 404 || !response.has_header(GITHUB_SIGNATURE),
             Err(_) => true,
         }
     }
@@ -573,17 +794,35 @@ impl Locator {
         })
     }
 
-    fn find_library_tag(&self, version: u32) -> Found<Option<String>> {
-        for page in 1..=MAX_PAGES {
-            let list = self.releases_page(page)?;
-            if list.is_empty() {
-                return Ok(None);
-            }
-            if let Some(tag) = library_tag_for(&list, version) {
+    /// The library tag of `version`, `listing` read on until it names one; `None` when it does
+    /// not. Where github.com's pages were read in the API's place and the list goes on past
+    /// [`MAX_WEB_PAGES`], the API's refusal: the tag may stand further on.
+    fn library_tag(&self, listing: &mut Listing, version: u32) -> Found<Option<String>> {
+        loop {
+            if let Some(tag) = library_tag_for(&listing.releases, version) {
                 return Ok(Some(tag));
             }
+            if listing.ended {
+                return Ok(None);
+            }
+            let next = listing.pages + 1;
+            let page = match &listing.limited {
+                None if next > MAX_PAGES => return Ok(None),
+                None => match self.releases_page(next) {
+                    Err(limited @ Failure::RateLimited { .. }) => {
+                        listing.limited = Some(limited);
+                        listing.pages = 0;
+                        continue;
+                    }
+                    page => page?,
+                },
+                Some(limited) if next > MAX_WEB_PAGES => return Err(limited.clone()),
+                Some(limited) => self.web_releases_page(next, limited)?,
+            };
+            listing.pages = next;
+            listing.ended = page.is_empty();
+            listing.releases.extend(page);
         }
-        Ok(None)
     }
 
     /// JSON from the GitHub API; `None` on 404.
@@ -868,5 +1107,73 @@ mod tests {
             None
         );
         assert_eq!(encode_component("vectors-a+b-v1"), "vectors-a%2Bb-v1");
+    }
+
+    /// A row of GitHub's list of assets, as its page has it (its icons and styles left out).
+    fn row(name: &str, digest: &str) -> String {
+        format!(
+            r#"<li data-view-component="true" class="Box-row d-flex flex-column flex-md-row">
+          <a href="/o/r/releases/download/v1-2/{name}" rel="nofollow" data-turbo="false" class="wb-break-all">
+            <span class="text-bold">{name}</span>
+          </a>
+    <span data-view-component="true" class="Truncate-text">{digest}</span>
+  <clipboard-copy id="clipboard-button-{digest}" aria-label="Copy to clipboard digest for {name}" type="button" value="{digest}" class="Button">
+</clipboard-copy>
+          <span style="white-space: nowrap;" class="color-fg-muted">73.3 MB</span>
+</div></li>"#
+        )
+    }
+
+    /// Each asset with its own row's SHA-256; a row that says it otherwise than once and whole
+    /// spoils the page.
+    #[test]
+    fn a_page_of_assets_is_read_strictly() {
+        let (a, b) = ("a".repeat(64), "b".repeat(64));
+        let source = r#"<li><a href="/o/r/archive/refs/tags/v1-2.zip">Source code</a></li>"#;
+        let read = |rows: &[String]| {
+            let page = format!("<div><ul>{}{source}</ul></div>", rows.concat());
+            assets_of_page(&page, "/o/r/releases/download/v1-2/")
+        };
+        let link = |name: &str| format!("/o/r/releases/download/v1-2/{name}");
+        assert_eq!(
+            read(&[
+                row("x.json", &format!("sha256:{a}")),
+                row("z", ""),
+                row("y.olk", &format!("sha256:{b}")),
+            ]),
+            Some(vec![
+                ("x.json".into(), link("x.json"), Some(a.clone())),
+                ("z".into(), link("z"), None),
+                ("y.olk".into(), link("y.olk"), Some(b.clone())),
+            ])
+        );
+        let whole = format!("sha256:{a}");
+        for bad in [
+            row("x", &format!("sha256:{}", &a[1..])),
+            row("x", &format!("sha256:{a}0")),
+            row("x", &format!("sha256:{}", a.to_uppercase())),
+            row("x", &format!("sha256:{a} sha256:{b}")),
+            row("x%2Fy", &whole),
+            row("x", &whole) + &row("x", &whole),
+            row("x", &whole).replace("</li>", &link("y")),
+            row("x", &whole).replace("</div>", &format!(r#"<a href="{}">"#, link("y"))),
+        ] {
+            assert_eq!(read(std::slice::from_ref(&bad)), None, "{bad}");
+        }
+        assert_eq!(read(&[]), None);
+        assert_eq!(assets_of_page("<html>Blocked</html>", "/o/r/"), None);
+    }
+
+    #[test]
+    fn a_page_of_releases_gives_its_headings() {
+        let heading = |tag: &str| {
+            format!(r#"<a href="/o/r/releases/tag/{tag}" class="Link--primary Link">{tag}</a>"#)
+        };
+        let note = r#"<a href="/o/r/releases/tag/v7-7">as before</a>"#;
+        let page = format!("{}{note}{}", heading("v9-9"), heading("v8-8"));
+        let read = |html: &str| tags_of_page(html, "/o/r/releases/tag/");
+        assert_eq!(read(&page), Some(vec!["v9-9".into(), "v8-8".into()]));
+        assert_eq!(read(note), None);
+        assert_eq!(read("no releases"), Some(Vec::new()));
     }
 }

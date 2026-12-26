@@ -33,6 +33,17 @@ struct State {
     /// Every request, as `METHOD <host>/<path>[?query]`.
     log: Vec<String>,
     api_down: bool,
+    api_limited: bool,
+    page_digests: PageDigests,
+}
+
+/// The SHA-256s the github.com pages give of the assets.
+#[derive(Clone, Copy, Default, PartialEq)]
+pub enum PageDigests {
+    #[default]
+    Published,
+    Missing,
+    Wrong,
 }
 
 #[derive(Clone)]
@@ -96,6 +107,15 @@ impl FakeGithub {
 
     pub fn set_api_down(&self, down: bool) {
         self.state.lock().unwrap().api_down = down;
+    }
+
+    /// The API answers that its rate limit is used up; the rest goes on.
+    pub fn set_api_limited(&self, limited: bool) {
+        self.state.lock().unwrap().api_limited = limited;
+    }
+
+    pub fn set_page_digests(&self, digests: PageDigests) {
+        self.state.lock().unwrap().page_digests = digests;
     }
 
     pub fn log(&self) -> Vec<String> {
@@ -221,8 +241,50 @@ fn not_found(github: bool) -> Answer {
     }
 }
 
-fn answer(state: &State, target: &str, start: usize) -> Answer {
+/// A github.com page, signed as GitHub signs it.
+fn page(html: String) -> Answer {
+    Answer {
+        status: 200,
+        headers: vec![("x-github-request-id".into(), "TEST:1".into())],
+        body: html.into_bytes(),
+    }
+}
+
+/// The rows of a release's list of assets, as `expanded_assets/<tag>` gives them.
+fn assets_page(release: &Value, digests: PageDigests) -> String {
+    let rows: String = release["assets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|asset| {
+            let name = asset["name"].as_str().unwrap();
+            let url = asset["browser_download_url"].as_str().unwrap();
+            let link = url.strip_prefix("https://github.com").unwrap();
+            let digest = match (digests, asset["digest"].as_str()) {
+                (PageDigests::Published, Some(digest)) => digest.to_string(),
+                (PageDigests::Wrong, Some(_)) => format!("sha256:{}", "0".repeat(64)),
+                _ => String::new(),
+            };
+            format!(
+                r#"<li class="Box-row"><a href="{link}" rel="nofollow"><span>{name}</span></a>
+                <span class="Truncate-text">{digest}</span><span>1.2 KB</span></li>"#
+            )
+        })
+        .collect();
+    format!(
+        r#"<div><ul>{rows}<li><a href="/{OWNER_REPO}/archive/x.zip">Source code</a></li></ul></div>"#
+    )
+}
+
+/// `length` bytes from `start` of a file, all of it from there without one.
+fn answer(state: &State, target: &str, start: usize, length: Option<usize>) -> Answer {
     let (path, query) = target.split_once('?').unwrap_or((target, ""));
+    let param = |name: &str| {
+        query
+            .split('&')
+            .find_map(|kv| kv.strip_prefix(&format!("{name}=")))
+            .and_then(|v| v.parse::<usize>().ok())
+    };
     let api = "api.github.com/repos/Otzaria/otzaria-semantic-search/releases";
     if path.starts_with("api.github.com/") && state.api_down {
         return Answer {
@@ -231,13 +293,40 @@ fn answer(state: &State, target: &str, start: usize) -> Answer {
             body: Vec::new(),
         };
     }
-    if path == api {
-        let param = |name: &str| {
-            query
-                .split('&')
-                .find_map(|kv| kv.strip_prefix(&format!("{name}=")))
-                .and_then(|v| v.parse::<usize>().ok())
+    if path.starts_with("api.github.com/") && state.api_limited {
+        return Answer {
+            status: 403,
+            headers: vec![
+                ("x-ratelimit-remaining".into(), "0".into()),
+                ("x-ratelimit-reset".into(), "1900000000".into()),
+            ],
+            body: Vec::new(),
         };
+    }
+    if path == format!("github.com/{OWNER_REPO}/releases") {
+        let entries: String = state
+            .releases
+            .iter()
+            .skip(10 * (param("page").unwrap_or(1) - 1))
+            .take(10)
+            .map(|r| r["tag_name"].as_str().unwrap())
+            .map(|tag| {
+                format!(
+                    r#"<h2><a href="/{OWNER_REPO}/releases/tag/{tag}" class="Link--primary Link">{tag}</a></h2>"#
+                )
+            })
+            .collect();
+        return page(format!("<html>{entries}</html>"));
+    }
+    let expanded = format!("github.com/{OWNER_REPO}/releases/expanded_assets/");
+    if let Some(tag) = path.strip_prefix(&expanded) {
+        let tag = percent_decode(tag);
+        return match state.releases.iter().find(|r| r["tag_name"] == *tag) {
+            Some(release) => page(assets_page(release, state.page_digests)),
+            None => not_found(true),
+        };
+    }
+    if path == api {
         let (per_page, page) = (param("per_page").unwrap_or(30), param("page").unwrap_or(1));
         let list: Vec<Value> = state
             .releases
@@ -285,6 +374,17 @@ fn answer(state: &State, target: &str, start: usize) -> Answer {
             headers: Vec::new(),
             body: Vec::new(),
         },
+        Some(bytes) if length.is_some_and(|n| start + n <= bytes.len()) => {
+            let end = start + length.unwrap();
+            Answer {
+                status: 206,
+                headers: vec![(
+                    "content-range".into(),
+                    format!("bytes {start}-{}/{}", end - 1, bytes.len()),
+                )],
+                body: bytes[start..end].to_vec(),
+            }
+        }
         Some(bytes) => Answer {
             status: if start > 0 { 206 } else { 200 },
             headers: Vec::new(),
@@ -299,13 +399,16 @@ fn handle(stream: TcpStream, state: &Mutex<State>) -> std::io::Result<()> {
     let mut first = String::new();
     reader.read_line(&mut first)?;
     let mut start = 0usize;
+    let mut length = None;
     loop {
         let mut line = String::new();
         if reader.read_line(&mut line)? == 0 || line == "\r\n" {
             break;
         }
         if let Some(range) = line.to_ascii_lowercase().strip_prefix("range: bytes=") {
-            start = range.trim().trim_end_matches('-').parse().unwrap_or(0);
+            let (from, to) = range.trim().split_once('-').unwrap_or_default();
+            start = from.parse().unwrap_or(0);
+            length = to.parse::<usize>().ok().map(|to| to + 1 - start);
         }
     }
     let mut parts = first.split(' ');
@@ -318,13 +421,14 @@ fn handle(stream: TcpStream, state: &Mutex<State>) -> std::io::Result<()> {
     let found = {
         let mut state = state.lock().unwrap();
         state.log.push(format!("{method} {target}"));
-        answer(&state, &target, start)
+        answer(&state, &target, start, length)
     };
     let mut stream = stream;
     let reason = match found.status {
         200 => "OK",
         206 => "Partial Content",
         416 => "Range Not Satisfiable",
+        403 => "Forbidden",
         404 => "Not Found",
         _ => "Unavailable",
     };

@@ -5,7 +5,8 @@
 //!
 //! The manifest does not list the key assets, so each is held, as the app holds the manifest,
 //! to a SHA-256 published outside it: the release notes' value after its name or the GitHub
-//! asset's `digest`, both when both are given; and to the asset's `size`. Their own headers
+//! asset's `digest`, both when both are given; and to the asset's `size` (read from github.com
+//! when the API's rate limit is used up, the digest from the page of assets). Their own headers
 //! (library versions, and the SHA-256 a delta names for its result) are checked when they are
 //! staged. The rotation is held to the size and SHA-256 the verified manifest states. A
 //! retrain's three files are held as the key assets are.
@@ -116,6 +117,25 @@ pub fn has_keys(release: &VectorsRelease) -> bool {
     [KEY_FILE_ASSET, KEY_EXTRAS_ASSET]
         .iter()
         .all(|name| release.assets.iter().any(|(n, _)| n == name))
+}
+
+/// Whether asset `name` is one whose size and SHA-256 only the release's list of assets gives:
+/// those [`published`] reads, which the manifest does not list.
+pub(crate) fn held_to_the_listing(name: &str) -> bool {
+    [
+        KEY_FILE_ASSET,
+        KEY_EXTRAS_ASSET,
+        KEY_DELTA_ASSET,
+        KEY_EXTRAS_DELTA_ASSET,
+    ]
+    .contains(&name)
+        || [
+            RETRAIN_MANIFEST_SUFFIX,
+            RETRAIN_CENTROIDS_SUFFIX,
+            RETRAIN_ASSIGNMENT_SUFFIX,
+        ]
+        .iter()
+        .any(|suffix| name.ends_with(suffix))
 }
 
 /// The asset `name`, held to its published SHA-256 and size.

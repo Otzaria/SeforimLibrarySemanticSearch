@@ -1982,6 +1982,62 @@ mod with_fixture {
         assert!(!second.join().unwrap().unwrap().updated);
     }
 
+    /// With the API's rate limit used up (everyone behind one address shares it), the first
+    /// install and a delta come through github.com's pages, the library's tag found there too.
+    #[test]
+    fn a_used_up_rate_limit_is_passed_by_the_pages() {
+        let scratch = Scratch::new("pages");
+        let fixture = fixture::write(&scratch.0.join("fixture"));
+        let vectors = scratch.0.join("vectors");
+        fixture.github.set_api_limited(true);
+        let first = run(&request(&vectors, &fixture, 30)).unwrap();
+        assert_eq!(first.packages[0].release_tag, fixture::release_tag(30));
+        assert!(!run(&request(&vectors, &fixture, 30)).unwrap().updated);
+
+        fixture.publish_base(31);
+        fixture.publish_delta(30, 31);
+        let newer = run(&request(&vectors, &fixture, 31)).unwrap();
+        assert_eq!(newer.packages.len(), 1);
+        assert_eq!(newer.packages[0].release_tag, fixture::delta_tag(31));
+        let engine = open(&vectors).unwrap();
+        assert_eq!(hits(&engine, fixture::ADDED.1)[0].0, 2);
+
+        // The sizes are the API's, to the byte: what a check plans is the same through both.
+        let plan = |name: &str| {
+            let fresh = scratch.0.join(name);
+            let only = UpdateRequest {
+                check_only: true,
+                ..request(&fresh, &fixture, 31)
+            };
+            run(&only).unwrap().plan.unwrap().bytes
+        };
+        let through_pages = plan("pages-plan");
+        fixture.github.set_api_limited(false);
+        assert_eq!(through_pages, plan("api-plan"));
+    }
+
+    /// The pages stand in for the API only with the SHA-256s: without them the rate limit is the
+    /// answer, and a file that is not what they say is refused.
+    #[test]
+    fn a_page_without_the_right_digests_installs_nothing() {
+        let scratch = Scratch::new("page-digests");
+        let fixture = fixture::write(&scratch.0.join("fixture"));
+        let vectors = scratch.0.join("vectors");
+        fixture.github.set_api_limited(true);
+        fixture
+            .github
+            .set_page_digests(github::PageDigests::Missing);
+        let error = run(&request(&vectors, &fixture, 30)).unwrap_err();
+        assert!(matches!(error, Error::RateLimited { .. }), "{error:?}");
+        fixture.github.set_page_digests(github::PageDigests::Wrong);
+        let error = run(&request(&vectors, &fixture, 30)).unwrap_err();
+        assert!(
+            matches!(&error, Error::Update(m) if m.contains("not the published artifact")),
+            "{error:?}"
+        );
+        assert!(Engine::vectors_info(&vectors).unwrap().is_none());
+    }
+
     /// Answers GitHub's API with its rate limit, everything else through `inner`.
     struct Throttled(std::sync::Arc<dyn HttpClient>);
 
@@ -2001,16 +2057,18 @@ mod with_fixture {
         }
     }
 
-    /// GitHub's rate limit reaches the host with when it lifts, for "in N minutes".
+    /// GitHub's rate limit, with no pages to pass it by, reaches the host with when it lifts, for
+    /// "in N minutes".
     #[test]
     fn a_rate_limit_says_when_it_lifts() {
         let scratch = Scratch::new("rate-limit");
         let fixture = fixture::write(&scratch.0.join("fixture"));
         let vectors = scratch.0.join("vectors");
-        let request = UpdateRequest {
+        let mut request = UpdateRequest {
             client: Some(std::sync::Arc::new(Throttled(fixture.github.client()))),
             ..request(&vectors, &fixture, 30)
         };
+        request.releases.web_base = None;
         let error = run(&request).unwrap_err();
         let reset = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_900_000_000);
         assert!(
