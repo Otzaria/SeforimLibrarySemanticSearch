@@ -59,7 +59,7 @@
     },
     {
       "id": "nikud_bereshit",
-      "text": "בְּרֵאשִׁית בָּרָא אֱלֹהִים אֵת הַשָּׁמַיִם וְאֵת הָאָרֶץ. וְהָאָרֶץ הָיְתָה תֹהוּ וָבֹהוּ, וְחֹשֶׁךְ עַל־פְּנֵי תְהוֹם.",
+      "text": "וַיְשַׁלַּח אֶת־הַיּוֹנָה מֵאִתּוֹ, לִרְאוֹת הֲקַלּוּ הַמַּיִם מֵעַל פְּנֵי הָאֲדָמָה.",
       "tags": [
         "hebrew",
         "nikud",
@@ -80,8 +80,8 @@
       "notes": "Contains U+05C7 HEBREW POINT QAMATS QATAN (כׇּל) plus shin/sin dots and dagesh. Rare codepoints are exactly where a hand-rolled tokenizer diverges from the GGUF vocabulary."
     },
     {
-      "id": "teamim_shema",
-      "text": "שְׁמַ֖ע יִשְׂרָאֵ֑ל יְהוָ֥ה אֱלֹהֵ֖ינוּ יְהוָ֥ה ׀ אֶחָֽד׃",
+      "id": "teamim_paseq",
+      "text": "לְהַנְחִ֖יל אֹהֲבַ֥י ׀ יֵ֑שׁ וְאֹצְרֹ֖תֵיהֶ֣ם אֲמַלֵּֽא׃",
       "tags": [
         "hebrew",
         "nikud",
@@ -90,11 +90,11 @@
         "paseq",
         "sof-pasuq"
       ],
-      "notes": "Cantillation marks (tipcha, etnachta, merkha, silluq) plus U+05C0 PASEQ and U+05C3 SOF PASUQ. Densest combining-mark stack in real Tanakh data."
+      "notes": "Cantillation marks (tipcha, etnachta, merkha, munach, silluq) plus U+05C0 PASEQ and U+05C3 SOF PASUQ. Several combining marks on one letter, as in real Tanakh data."
     },
     {
       "id": "teamim_bereshit",
-      "text": "בְּרֵאשִׁ֖ית בָּרָ֣א אֱלֹהִ֑ים אֵ֥ת הַשָּׁמַ֖יִם וְאֵ֥ת הָאָֽרֶץ׃",
+      "text": "וַיְשַׁלַּ֥ח אֶת־הַיּוֹנָ֖ה מֵאִתּ֑וֹ לִרְאוֹת֙ הֲקַ֣לּוּ הַמַּ֔יִם מֵעַ֖ל פְּנֵ֥י הָֽאֲדָמָֽה׃",
       "tags": [
         "hebrew",
         "nikud",
@@ -102,7 +102,7 @@
         "cantillation",
         "sof-pasuq"
       ],
-      "notes": "Second cantillated verse. Paired with nikud_bereshit and heb_prose_mishneh_torah it isolates the effect of marks alone on the same underlying words."
+      "notes": "Second cantillated verse. The same words as nikud_bereshit, so the pair isolates the effect of marks alone."
     },
     {
       "id": "punct_hebrew_abbrev",

@@ -4518,7 +4518,7 @@ mod tests {
     }
 
     const BASE_BOOK: &str = "otzaria/base/onkelos.txt";
-    const BASE_LINE: &str = "בקדמין ברא יי ית שמיא וית ארעא";
+    const BASE_LINE: &str = "בקדמין ברא ית שמיא וית ארעא";
 
     /// A book among the foundational ones, beside [`mock_book`].
     fn base_book() -> BookForIndexing {

@@ -51,7 +51,8 @@ tokenizer.json                     2,191,362 bytes  sha256 0664287976ecb078bdfd8
 From `ArieLLL123/judaic-semantic-round2-onnx-zayit` at
 `1ec8dc68888bcea774ae9f735b2fe7cd9dc7f3ca` on HuggingFace, gated behind a manual approval;
 the project's private mirror is `otzaria/judaic-semantic-round2-onnx-zayit`
-(99b8a61, the same bytes in all eight files). The int8 graph is the default identity and the
+(99b8a61, the same bytes in all eight files). The int8 graph and the tokenizer are also in
+the public release `model-meivin-round2-int8-v1` of `Otzaria/otzaria-semantic-search`. The int8 graph is the default identity and the
 fp32 graph the reference it was quantized from: two models, each with its own golden file.
 Keep a graph and the tokenizer together in one directory — the tokenizer is found beside
 the graph — anywhere outside the repository, and pass the graph as `--model` or through
@@ -111,6 +112,10 @@ The pipeline is in the script's docstring: the role prefix and the text, the mod
 the total, special tokens and the role token included — one text per run, and the
 graph's first output stored raw. The same inputs on the same machine produce a
 byte-identical file.
+
+The committed int8 file is from Linux x86_64 (2026-12-26). The fp32 file is from Darwin arm64
+and lacks three cases whose texts changed that day (`passage_normalizer_classes`,
+`raw_nikud_bereshit`, `raw_teamim_paseq`): regenerate it with the gated graph to add them.
 
 Measured with `--diagnostics` on 2026-09-30 (Apple M4, onnxruntime 1.28.0, all 41 cases):
 

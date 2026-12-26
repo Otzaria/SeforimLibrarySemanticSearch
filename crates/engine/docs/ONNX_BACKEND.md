@@ -736,7 +736,8 @@ cases — 26 passages, 11 queries, 4 raw, including niqqud, cantillation, bidi m
 literal specials and the 256/257-token boundaries — every input's bytes, every id and the
 package checksum equal, and, for **each** graph, **41 of 41 vectors bit-identical**
 (cosine 1.0000000000, max |Δ| 0); batched equal to single, and four concurrent callers
-over two sessions equal to serial.
+over two sessions equal to serial. The int8 file was regenerated on Linux x86_64 on
+2026-12-26, after three cases' texts changed (the fp32 file lacks those three until it is regenerated); the numbers here are of the earlier files.
 
 **What moves an int8 vector** (the generator's `--diagnostics` on the int8 graph): repeat
 runs, fresh sessions and 1/2/4/8 threads, nothing — bit-identical; `ORT_ENABLE_EXTENDED`

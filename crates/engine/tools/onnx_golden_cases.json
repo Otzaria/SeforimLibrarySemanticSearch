@@ -147,7 +147,7 @@
   {
    "name": "passage_normalizer_classes",
    "role": "passage",
-   "text": "אמר לו \u2018כך מקובלני\u2019 והשיב \u201cואני כך\u201d \u2013 בסימן \uff13\u2212\uff11, כנזכר ב`ספר` \u202bלעיל\u202c ו\u2066להלן\u2069 מילה\u2060בתוך\ufeffמילה\u200bאחת, \ufb2aבת ו\ufb4fהים \ufb20ל הכל \u05c6 נון הפוכה.",
+   "text": "אמר לו \u2018כך מקובלני\u2019 והשיב \u201cואני כך\u201d \u2013 בסימן \uff13\u2212\uff11, כנזכר ב`ספר` \u202bלעיל\u202c ו\u2066להלן\u2069 מילה\u2060בתוך\ufeffמילה\u200bאחת, \ufb2aבת ו\ufb4fה \ufb20ל הכל \u05c6 נון הפוכה.",
    "notes": "One character from each class the normalizer rewrites that the corpus lines do not already hold: curly single and double quotes and a backtick (to ' and \"), an en dash and a minus sign (to -), bidi embedding and isolate controls, a word joiner, a zero-width space and a BOM (removed), a nun hafukha (U+05C6, removed with the pointing), fullwidth digits and Hebrew presentation forms (NFKC: the precomposed shin with its dot, whose dot the pointing rule then removes, the alef-lamed ligature, the alternative ayin). The rewrites are regular expressions, and the backend's tokenizer is built with a different regex engine (fancy-regex) from the Python reference's (onig): these ids are where the two would part."
   },
   {
@@ -182,9 +182,9 @@
    "notes": "Nikud as combining marks, with no role token. The normalizer removes the pointing, so the ids are those of the unpointed text."
   },
   {
-   "name": "raw_teamim_shema",
+   "name": "raw_teamim_paseq",
    "role": "raw",
-   "corpus_id": "teamim_shema",
+   "corpus_id": "teamim_paseq",
    "notes": "Cantillation marks, paseq and sof pasuq, with no role token. All are removed -- the paseq leaves two spaces behind, hence a lone '\u2581' id -- and sof pasuq goes with the pointing, before the rule that would have turned it into ':' sees it."
   },
   {
