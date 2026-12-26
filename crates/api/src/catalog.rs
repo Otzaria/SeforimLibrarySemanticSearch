@@ -613,14 +613,27 @@ fn upsert(history: &mut Vec<(String, Value)>, id: String, raw: Value) {
     }
 }
 
-/// Every profile of `catalog` into `history`, refused when it changes one already there or
-/// when two profiles of the history share a model family.
+/// Whether two catalogue entries describe the same profile: all of it but where its vector
+/// releases are found (`vectorReleasePrefix`), which a later revision may change.
+fn same_profile(a: &Value, b: &Value) -> bool {
+    let without_prefix = |entry: &Value| {
+        let mut entry = entry.clone();
+        if let Some(fields) = entry.as_object_mut() {
+            fields.remove("vectorReleasePrefix");
+        }
+        entry
+    };
+    without_prefix(a) == without_prefix(b)
+}
+
+/// Every profile of `catalog` into `history`, refused when it changes one already there
+/// ([`same_profile`]) or when two profiles of the history share a model family.
 fn check_history(catalog: &Catalog, history: &mut Vec<(String, Value)>) -> Result<()> {
     let raw: Value = serde_json::from_str(&catalog.raw).map_err(|e| bad(&e.to_string()))?;
     for entry in raw["profiles"].as_array().into_iter().flatten() {
         let id = entry["id"].as_str().unwrap_or_default().to_string();
         if let Some((_, existing)) = history.iter().find(|(i, _)| *i == id) {
-            if existing != entry {
+            if !same_profile(existing, entry) {
                 return Err(bad("a catalogue profile ID is immutable"));
             }
         }
@@ -843,9 +856,21 @@ mod tests {
             .unwrap_err()
             .to_string()
             .contains("immutable"));
+        // Only its releases' prefix: taken, and kept for the next read from disk.
+        store
+            .refresh(&revised(2, |j| {
+                j["profiles"][0]["vectorReleasePrefix"] = "vectors-moved-".into()
+            }))
+            .unwrap();
+        let mut again = CatalogStore::new(&dir, "u");
+        again.load().unwrap();
+        assert_eq!(
+            again.preferred().unwrap().vector_release_prefix,
+            "vectors-moved-"
+        );
         // A new ID for the same family.
         assert!(store
-            .refresh(&revised(2, |j| j["profiles"][0]["id"] = "daas-again".into()))
+            .refresh(&revised(3, |j| j["profiles"][0]["id"] = "daas-again".into()))
             .is_err());
         // A catalogue that drops the profile keeps it in the history.
         store

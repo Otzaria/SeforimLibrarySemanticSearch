@@ -1066,8 +1066,9 @@ mod with_fixture {
         assert!(Engine::vectors_info(&vectors).unwrap().is_none());
     }
 
+    /// A release of the earlier format, or one whose key files are not up yet.
     #[test]
-    fn a_release_without_its_key_file_is_refused() {
+    fn a_release_without_its_key_file_is_not_offered() {
         let scratch = Scratch::new("no-keys");
         let fixture = fixture::write(&scratch.0.join("fixture"));
         let vectors = scratch.0.join("vectors");
@@ -1079,11 +1080,9 @@ mod with_fixture {
                     .unwrap()
                     .retain(|a| a["name"] != line_keys::FILE_NAME);
             });
-        let error = run(&request(&vectors, &fixture, 30)).unwrap_err();
-        assert!(
-            matches!(&error, Error::Update(m) if m.contains("keys.olk")),
-            "{error}"
-        );
+        let outcome = run(&request(&vectors, &fixture, 30)).unwrap();
+        assert_eq!(outcome.unpublished_version, Some(30));
+        assert!(!outcome.updated);
         assert!(Engine::vectors_info(&vectors).unwrap().is_none());
     }
 

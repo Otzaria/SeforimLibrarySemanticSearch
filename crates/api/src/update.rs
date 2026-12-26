@@ -1688,6 +1688,14 @@ pub fn check_for_updates(
         )?;
         match found {
             None => unpublished_version = Some(version),
+            // A release of the earlier format, which holds no key file: none this library reads.
+            Some(r) if !release_assets::has_keys(&r) => {
+                log::warn!(
+                    "{} has no key files: not a release this library reads",
+                    r.release_tag
+                );
+                unpublished_version = Some(version);
+            }
             // `_isInstalledRelease`.
             Some(r)
                 if !repair

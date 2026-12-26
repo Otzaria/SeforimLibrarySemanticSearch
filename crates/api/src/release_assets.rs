@@ -110,6 +110,14 @@ fn asset_file(
     })
 }
 
+/// Whether the base `release` carries a key file and key extras at all (their hashes and sizes
+/// are [`extras`]' to check).
+pub fn has_keys(release: &VectorsRelease) -> bool {
+    [KEY_FILE_ASSET, KEY_EXTRAS_ASSET]
+        .iter()
+        .all(|name| release.assets.iter().any(|(n, _)| n == name))
+}
+
 /// The asset `name`, held to its published SHA-256 and size.
 fn published(release: &VectorsRelease, name: &str) -> Result<VectorsFile, Failure> {
     let asset = release
